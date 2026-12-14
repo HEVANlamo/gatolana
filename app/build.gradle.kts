@@ -10,7 +10,7 @@ fun escapeBuildConfigString(value: String): String =
 val workerBaseUrl = (project.findProperty("GATOLANA_WORKER_BASE_URL") as String?)
     ?.takeIf { it.isNotBlank() }
     ?: System.getenv("GATOLANA_WORKER_BASE_URL")?.takeIf { it.isNotBlank() }
-    ?: "https://gatolana-worker.workers.dev"
+    ?: "https://gatolana-worker.hiehie3829.workers.dev"
 
 val devnetRpcUrl = (project.findProperty("GATOLANA_DEVNET_RPC_URL") as String?)
     ?.takeIf { it.isNotBlank() }

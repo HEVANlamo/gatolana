@@ -56,6 +56,7 @@ export interface MarketCacheOptions {
 
 export interface CacheableEnv {
   MARKET_CACHE_KV?: MarketKvNamespace;
+  GATOLANA_KV?: MarketKvNamespace;
 }
 
 const EDGE_CACHE_ORIGIN = 'https://cache.gatolana.internal';
@@ -83,7 +84,8 @@ export function extractMarketKv(env: unknown): MarketKvNamespace | null {
   if (!env || typeof env !== 'object') {
     return null;
   }
-  const candidate = (env as CacheableEnv).MARKET_CACHE_KV;
+  const cacheEnv = env as CacheableEnv;
+  const candidate = cacheEnv.MARKET_CACHE_KV ?? cacheEnv.GATOLANA_KV;
   if (
     candidate &&
     typeof candidate.get === 'function' &&

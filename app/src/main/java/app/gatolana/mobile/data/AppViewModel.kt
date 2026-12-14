@@ -98,6 +98,7 @@ class AppViewModel(
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     private var demoPollJob: Job? = null
+    private var lastRequestedVoteAction: Pair<VoteAction, Boolean>? = null
 
     init {
         walletManager.walletState
@@ -281,6 +282,45 @@ class AppViewModel(
             }
             is ApiResult.Failure -> Unit
         }
+    }
+
+    fun refreshDemoSessionStatus() {
+        val sessionId = _uiState.value.demoSession?.sessionId ?: return
+        scope.launch(workDispatcher) {
+            when (val res = proxyApiClient.getDemoSessionStatus(sessionId)) {
+                is ApiResult.Success -> {
+                    val status = res.data
+                    _uiState.update {
+                        it.copy(
+                            demoSession = status,
+                            isStartingDemo = !status.ready && status.stage != DemoProvisionStage.FAILED,
+                            demoError = if (status.stage == DemoProvisionStage.FAILED) {
+                                status.errorMessage ?: "Demo provisioning failed."
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
+                is ApiResult.Failure -> {
+                    _uiState.update { it.copy(demoError = res.error.message) }
+                }
+            }
+        }
+    }
+
+    fun refreshActiveReview() {
+        val current = _uiState.value.activeReview ?: return
+        openSquadsProposal(
+            multisigPda = current.multisigPda,
+            transactionIndex = current.transactionIndex,
+            cluster = current.cluster,
+        )
+    }
+
+    fun retryLastProposalSubmission(host: ComponentActivity) {
+        val last = lastRequestedVoteAction ?: return
+        submitProposalDecision(host = host, action = last.first, allowCombinedExecute = last.second)
     }
 
     private suspend fun pollDemoSessionUntilReady(sessionId: String) {
@@ -632,6 +672,7 @@ class AppViewModel(
         allowCombinedExecute: Boolean = true,
     ) {
         val review = _uiState.value.activeReview ?: return
+        lastRequestedVoteAction = action to allowCombinedExecute
         val workerSnapshot = _uiState.value.workerReviewSnapshot
         scope.launch {
             val actionLabel = when {

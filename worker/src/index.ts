@@ -28,7 +28,11 @@ export type AppBindings = WorkerEnv &
   CacheableEnv &
   WellKnownEnv &
   DemoWorkerEnv &
-  ReviewWorkerEnv;
+  ReviewWorkerEnv & {
+    ASSETS?: {
+      fetch: typeof fetch;
+    };
+  };
 
 export function createApp(): Hono<{ Bindings: AppBindings }> {
   const app = new Hono<{ Bindings: AppBindings }>();

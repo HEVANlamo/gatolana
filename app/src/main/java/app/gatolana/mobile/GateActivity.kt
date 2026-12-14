@@ -62,6 +62,8 @@ import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SolanaRpcClient
 import app.gatolana.mobile.data.TokenReviewResponse
 import app.gatolana.mobile.data.wireName
+import app.gatolana.mobile.ui.theme.SunlitPalette
+import app.gatolana.mobile.ui.theme.SunlitTheme
 import app.gatolana.mobile.wallet.IndependentVerificationGate
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import kotlinx.coroutines.Dispatchers
@@ -174,7 +176,7 @@ class GateActivity : ComponentActivity() {
         val parsedTarget = GateIntentParser.parse(rawPayload)
 
         setContent {
-            GateSunlitTheme {
+            SunlitTheme {
                 var sheetState by remember(rawPayload) { mutableStateOf<GateSheetState>(GateSheetState.Loading) }
 
                 LaunchedEffect(parsedTarget) {
@@ -343,32 +345,15 @@ class GateActivity : ComponentActivity() {
 }
 
 private object GateColors {
-    val Canvas = Color(0xFFF5F7FB)
-    val Surface = Color(0xFFFFFFFF)
-    val PrimaryText = Color(0xFF111827)
-    val SecondaryText = Color(0xFF64748B)
-    val Action = Color(0xFF2457E6)
-    val Positive = Color(0xFF087F5B)
-    val Warning = Color(0xFFA16207)
-    val Critical = Color(0xFFC62828)
-    val Border = Color(0xFFE2E8F0)
-}
-
-@Composable
-private fun GateSunlitTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = lightColorScheme(
-            primary = GateColors.Action,
-            background = GateColors.Canvas,
-            surface = GateColors.Surface,
-            onPrimary = Color.White,
-            onBackground = GateColors.PrimaryText,
-            onSurface = GateColors.PrimaryText,
-            error = GateColors.Critical,
-            outline = GateColors.Border,
-        ),
-        content = content,
-    )
+    val Canvas = SunlitPalette.Canvas
+    val Surface = SunlitPalette.Surface
+    val PrimaryText = SunlitPalette.TextPrimary
+    val SecondaryText = SunlitPalette.TextSecondary
+    val Action = SunlitPalette.Action
+    val Positive = SunlitPalette.Positive
+    val Warning = SunlitPalette.Warning
+    val Critical = SunlitPalette.Critical
+    val Border = SunlitPalette.Border
 }
 
 @Composable
