@@ -1,0 +1,30 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+.dev.vars
+*.jks
+*.keystore
+keystore.properties
+local.properties
+
+# Android / Gradle
+.gradle/
+build/
+app/build/
+*/build/
+.idea/
+*.iml
+captures/
+.cxx/
+
+# Node / Cloudflare Worker
+node_modules/
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+
+# OS / Misc
+.DS_Store
+Thumbs.db
+*.log
