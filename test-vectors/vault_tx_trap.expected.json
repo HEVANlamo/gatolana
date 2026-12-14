@@ -1,0 +1,62 @@
+{
+  "accountType": "VaultTransaction",
+  "discriminatorHex": "a8faa264510ea2cf",
+  "vaultTransactionPdaDerived": "GCMqQ9eUZikC39RBhsrxYkwyuwnJYqvjKGhKAKnNKBbV",
+  "multisig": "GmZ9LmVj8SKsLFRLXdG21LZsHM8z7F8yWtioGAjFsHDB",
+  "creator": "CxEBhiw7fdGiV4pRPKJaDVuw7CJrDUmggxPP7HzbuQjq",
+  "index": "2",
+  "bump": 255,
+  "vaultIndex": 0,
+  "vaultBump": 250,
+  "vaultPdaDerived": "AQpnYWP2z4HKAusQDrgVAjsUaG1mD6yMhH6jb2XEfZ8H",
+  "ephemeralSignerBumps": [
+    251
+  ],
+  "messageOffset": 88,
+  "message": {
+    "numSigners": 1,
+    "numWritableSigners": 1,
+    "numWritableNonSigners": 2,
+    "accountKeys": [
+      "AQpnYWP2z4HKAusQDrgVAjsUaG1mD6yMhH6jb2XEfZ8H",
+      "B8GvMYabuJmeaASmVDQn3faE2YPnuhCUCawVAHiFcPqn",
+      "GNRgpkCKPjTZBhD2pUwPTvLKEqr7VaquEMdHVwqd8y8b",
+      "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+      "AW3AAFESYX76A4HXnyzccxaWpL5ngHZGM5pGbRpCG1z5",
+      "FabUqrtFSyokUpjMipGeMudp7NfeYy5rBPY4XK3Zy4W1"
+    ],
+    "instructions": [
+      {
+        "programIdIndex": 3,
+        "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "accountIndexes": [
+          1,
+          4,
+          2,
+          0
+        ],
+        "dataHex": "0c00ca9a3b0000000006"
+      },
+      {
+        "programIdIndex": 3,
+        "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "accountIndexes": [
+          1,
+          5,
+          0
+        ],
+        "dataHex": "0400f2052a01000000"
+      }
+    ],
+    "addressTableLookups": []
+  },
+  "semanticSummary": {
+    "category": "MULTI_ACTION",
+    "mint": "AW3AAFESYX76A4HXnyzccxaWpL5ngHZGM5pGbRpCG1z5",
+    "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "transferRawAmount": "1000000000",
+    "decimals": 6,
+    "approveDelegate": "FabUqrtFSyokUpjMipGeMudp7NfeYy5rBPY4XK3Zy4W1",
+    "approveRawAmount": "5000000000"
+  }
+}

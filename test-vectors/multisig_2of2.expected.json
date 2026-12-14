@@ -1,0 +1,29 @@
+{
+  "accountType": "Multisig",
+  "discriminatorHex": "e07479ba44a14fec",
+  "multisigPdaDerived": "GmZ9LmVj8SKsLFRLXdG21LZsHM8z7F8yWtioGAjFsHDB",
+  "createKey": "5LkCH2XojNZ5wSxDaMtsX9JikDHfE1K92MJMEqHsQ1cp",
+  "configAuthority": "11111111111111111111111111111111",
+  "threshold": 2,
+  "timeLock": 300,
+  "transactionIndex": "4",
+  "staleTransactionIndex": "1",
+  "rentCollector": null,
+  "bump": 255,
+  "members": [
+    {
+      "key": "CxEBhiw7fdGiV4pRPKJaDVuw7CJrDUmggxPP7HzbuQjq",
+      "permissionMask": 7,
+      "canInitiate": true,
+      "canVote": true,
+      "canExecute": true
+    },
+    {
+      "key": "CoEyC3RHa3x8oMQ51GsM49oDDzb2LdgnxP4Rf9sirZJz",
+      "permissionMask": 6,
+      "canInitiate": false,
+      "canVote": true,
+      "canExecute": true
+    }
+  ]
+}

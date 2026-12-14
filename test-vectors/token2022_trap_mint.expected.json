@@ -1,0 +1,46 @@
+{
+  "accountType": "Token2022Mint",
+  "mintAddress": "AW3AAFESYX76A4HXnyzccxaWpL5ngHZGM5pGbRpCG1z5",
+  "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "accountTypeOffset": 165,
+  "accountTypeByte": 1,
+  "tlvStartOffset": 166,
+  "mintAuthority": "5nVxAXJ8JTLBjr6YeTaShT2Qi7TSr1oXMBsnGaRsvMMZ",
+  "freezeAuthority": "6w64gdXHkjryGt8BqR4GVrcZsxT2otd5Gh6WuNB8kWuM",
+  "supply": "1000000000000",
+  "decimals": 6,
+  "isInitialized": true,
+  "extensions": [
+    {
+      "tag": 1,
+      "name": "TransferFeeConfig",
+      "byteLength": 108,
+      "transferFeeConfigAuthority": "9j3y3zFRMMSCUodhcVzd7P26FYJwChMTFbck7u2R1r5P",
+      "withdrawWithheldAuthority": "44S8YbJw6e93hC7chDgpW3aBRcMMjRzvTLqHf7bkEjnZ",
+      "withheldAmount": "0",
+      "olderTransferFee": {
+        "epoch": "10",
+        "transferFeeBasisPoints": 500,
+        "maximumFee": "50000000"
+      },
+      "newerTransferFee": {
+        "epoch": "20",
+        "transferFeeBasisPoints": 500,
+        "maximumFee": "50000000"
+      }
+    },
+    {
+      "tag": 12,
+      "name": "PermanentDelegate",
+      "byteLength": 32,
+      "delegate": "8K2J4f8jETiUXZjMbqaGrFTWLQnhDVMQZuBwm2ujfhDy"
+    },
+    {
+      "tag": 6,
+      "name": "DefaultAccountState",
+      "byteLength": 1,
+      "state": 2,
+      "stateName": "Frozen"
+    }
+  ]
+}

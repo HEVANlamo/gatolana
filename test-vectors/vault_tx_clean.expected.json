@@ -1,0 +1,42 @@
+{
+  "accountType": "VaultTransaction",
+  "discriminatorHex": "a8faa264510ea2cf",
+  "vaultTransactionPdaDerived": "AAmf5AatahRFckmN3AjqsfKStQYUpBDRdRTM7CZpvuBk",
+  "multisig": "GmZ9LmVj8SKsLFRLXdG21LZsHM8z7F8yWtioGAjFsHDB",
+  "creator": "CxEBhiw7fdGiV4pRPKJaDVuw7CJrDUmggxPP7HzbuQjq",
+  "index": "3",
+  "bump": 255,
+  "vaultIndex": 0,
+  "vaultBump": 250,
+  "vaultPdaDerived": "AQpnYWP2z4HKAusQDrgVAjsUaG1mD6yMhH6jb2XEfZ8H",
+  "ephemeralSignerBumps": [],
+  "messageOffset": 87,
+  "message": {
+    "numSigners": 1,
+    "numWritableSigners": 1,
+    "numWritableNonSigners": 1,
+    "accountKeys": [
+      "AQpnYWP2z4HKAusQDrgVAjsUaG1mD6yMhH6jb2XEfZ8H",
+      "24ANjwxXG4s8qrqfxGTV7v8Q4qJjpqsodb8qawvevsmh",
+      "11111111111111111111111111111111"
+    ],
+    "instructions": [
+      {
+        "programIdIndex": 2,
+        "programId": "11111111111111111111111111111111",
+        "accountIndexes": [
+          0,
+          1
+        ],
+        "dataHex": "0200000080b2e60e00000000"
+      }
+    ],
+    "addressTableLookups": []
+  },
+  "semanticSummary": {
+    "category": "TRANSFER",
+    "lamports": "250000000",
+    "from": "AQpnYWP2z4HKAusQDrgVAjsUaG1mD6yMhH6jb2XEfZ8H",
+    "to": "24ANjwxXG4s8qrqfxGTV7v8Q4qJjpqsodb8qawvevsmh"
+  }
+}

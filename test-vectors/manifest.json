@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "generatedBy": "scripts/generate-test-vectors.mjs",
+  "sdkVersions": {
+    "@sqds/multisig": "2.1.4",
+    "@solana/web3.js": "1.99.0",
+    "@solana/spl-token": "0.4.15"
+  },
+  "vectors": [
+    {
+      "name": "multisig_2of2",
+      "binFile": "multisig_2of2.bin",
+      "expectedFile": "multisig_2of2.expected.json",
+      "byteLength": 166,
+      "sha256": "537d710e5a63849d8ad7742307f2509d2c30e55db01c0ccb0a5eb1ae5795a39f",
+      "expectedSha256": "27fd54d0acee5c3c49d0ea97d9a32c1307c9124efe0dea61498183504505947f"
+    },
+    {
+      "name": "proposal_active",
+      "binFile": "proposal_active.bin",
+      "expectedFile": "proposal_active.expected.json",
+      "byteLength": 102,
+      "sha256": "0cdb56dac077dc137d6af178d96967c242a42f6d4e1b17ab24d7fe70016d8dbe",
+      "expectedSha256": "d8bc51b408870df73de270a7ad150478ddd95b5f1163f803ee411cbc389e7a86"
+    },
+    {
+      "name": "proposal_approved",
+      "binFile": "proposal_approved.bin",
+      "expectedFile": "proposal_approved.expected.json",
+      "byteLength": 134,
+      "sha256": "acee461876f3e23cbe6839e5d7d4a5624f42272a5805e37b81a910e71940c438",
+      "expectedSha256": "54a5df9702af1a6cc2501590ba52e6d787c09187c10b0b325f838a81c6d03058"
+    },
+    {
+      "name": "proposal_rejected",
+      "binFile": "proposal_rejected.bin",
+      "expectedFile": "proposal_rejected.expected.json",
+      "byteLength": 134,
+      "sha256": "51179911e80c1feae29a90defb67b84ac63d54d7203d1e3bfccff8e3963cb10e",
+      "expectedSha256": "527a2d991297a373605cbf60aa90b3190d5aefd85e70144bc212d65bcb2bebfd"
+    },
+    {
+      "name": "vault_tx_clean",
+      "binFile": "vault_tx_clean.bin",
+      "expectedFile": "vault_tx_clean.expected.json",
+      "byteLength": 221,
+      "sha256": "b227dd3ef5f70b9979537502de387188cb9a07483d82c846e2d68e7b7ae033be",
+      "expectedSha256": "e457d0eb46eaaeca6f4b9ad8feb6e248249131732fc97b1cac053cc788fde341"
+    },
+    {
+      "name": "vault_tx_trap",
+      "binFile": "vault_tx_trap.bin",
+      "expectedFile": "vault_tx_trap.expected.json",
+      "byteLength": 339,
+      "sha256": "16ae589d8814ac00b6829e59a4a0fc33a97d190d343dee8d3a3f4dd50c0a4a30",
+      "expectedSha256": "39791821dc5ad2a3dc22c655353deee4e319bd970d377dadf72b4d5a714eeac3"
+    },
+    {
+      "name": "token2022_trap_mint",
+      "binFile": "token2022_trap_mint.bin",
+      "expectedFile": "token2022_trap_mint.expected.json",
+      "byteLength": 319,
+      "sha256": "c8b564145d043a53fdd729cf161b61f889fca52e0535917e2cabcf63543fec84",
+      "expectedSha256": "c7b8187f70cca7fdc4d1d70ee888a5098371978e40241f74c9f7bc72241e2f50"
+    },
+    {
+      "name": "wire_legacy_tx",
+      "binFile": "wire_legacy_tx.bin",
+      "expectedFile": "wire_legacy_tx.expected.json",
+      "byteLength": 215,
+      "sha256": "fc7a327f0eac48e4d81eb3c56769c196ba8d5aec4054913bd26517f000fd8c0b",
+      "expectedSha256": "b294381adfc66e89355632699c605824744789be31cb886fbc497f75e5ce2ffe"
+    },
+    {
+      "name": "wire_v0_tx",
+      "binFile": "wire_v0_tx.bin",
+      "expectedFile": "wire_v0_tx.expected.json",
+      "byteLength": 218,
+      "sha256": "d012731fbbf556bed1709dc145875a3937d9025617cb40bbebe581ec33e79529",
+      "expectedSha256": "16fbbe4d30ebfad601a69dd23f606588fba6c4e9d6b77bd4c9318b0db613ff5d"
+    }
+  ]
+}

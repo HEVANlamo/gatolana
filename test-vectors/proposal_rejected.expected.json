@@ -1,0 +1,17 @@
+{
+  "accountType": "Proposal",
+  "discriminatorHex": "1a5ebdbb74883521",
+  "proposalPdaDerived": "5GyUbpF62anhfDbocbWHVqLEtoMD5co1zj2vokkA82YE",
+  "multisig": "GmZ9LmVj8SKsLFRLXdG21LZsHM8z7F8yWtioGAjFsHDB",
+  "transactionIndex": "4",
+  "status": "REJECTED",
+  "statusTimestampSec": 1735689600,
+  "bump": 254,
+  "approved": [
+    "CxEBhiw7fdGiV4pRPKJaDVuw7CJrDUmggxPP7HzbuQjq"
+  ],
+  "rejected": [
+    "CoEyC3RHa3x8oMQ51GsM49oDDzb2LdgnxP4Rf9sirZJz"
+  ],
+  "cancelled": []
+}

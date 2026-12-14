@@ -1,0 +1,47 @@
+{
+  "wireFormat": "v0",
+  "versionPrefixByteHex": "80",
+  "signatureCount": 1,
+  "signaturesHex": [
+    "47ba69dcd0a4a62dd33e333d13456e5d82971260a50690f714fd3cca1b96cd722ccce6f49944bbf30b7d2e6d2d82a33d4382d0690a44c45c4c5621e7b2b137ca"
+  ],
+  "messageOffset": 65,
+  "header": {
+    "numRequiredSignatures": 1,
+    "numReadonlySignedAccounts": 0,
+    "numReadonlyUnsignedAccounts": 1
+  },
+  "recentBlockhash": "HC24zQpXCTTL5NXjXdoETKgmxHh3NSXNqq2Fj72Q19os",
+  "staticAccountKeys": [
+    "FVhZQ6KseJeGA237ya5bpeJP2jZsZpRtprvJd9YeuShE",
+    "DNL6nd2ZDTNhv2y45xXt22TvdqAzBCqnH59pEsEmYY7t"
+  ],
+  "compiledInstructions": [
+    {
+      "programIdIndex": 1,
+      "accountKeyIndexes": [
+        0,
+        2,
+        3
+      ],
+      "dataHex": "01020304aabbccdd"
+    }
+  ],
+  "addressTableLookups": [
+    {
+      "accountKey": "9wc7ScBWUuJGYDrYPyhkR4f8HJHFLV5rTtnCacqy2UFu",
+      "writableIndexes": [
+        1
+      ],
+      "readonlyIndexes": [
+        2
+      ],
+      "resolvedWritableAddresses": [
+        "EYnhcQSfSr3t9R341gUd7SkFBB87EcHFpD5xuC5iRQHC"
+      ],
+      "resolvedReadonlyAddresses": [
+        "7YCz38dfqwVr6ajEmYM9qd7EZDLcD3PTkW2uYiUcCswB"
+      ]
+    }
+  ]
+}
