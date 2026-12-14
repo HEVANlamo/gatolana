@@ -1,0 +1,380 @@
+package app.gatolana.mobile.data
+
+import app.gatolana.mobile.BuildConfig
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.URLEncoder
+import java.net.UnknownHostException
+
+enum class ProxyErrorKind {
+    OFFLINE,
+    TIMEOUT,
+    RATE_LIMITED,
+    INVALID_REQUEST,
+    NOT_FOUND,
+    DEVNET_ONLY_VIOLATION,
+    RPC_UNAVAILABLE,
+    MARKET_DATA_UNAVAILABLE,
+    PROVISIONING_FAILED,
+    NOT_IMPLEMENTED,
+    SERVER_ERROR,
+    PARSE_ERROR,
+    UNKNOWN,
+}
+
+data class ProxyApiError(
+    val kind: ProxyErrorKind,
+    val message: String,
+    val httpStatus: Int? = null,
+    val apiCode: String? = null,
+    val retryable: Boolean = false,
+)
+
+sealed interface ApiResult<out T> {
+    data class Success<T>(val data: T) : ApiResult<T>
+    data class Failure(val error: ProxyApiError) : ApiResult<Nothing>
+
+    val isSuccess: Boolean get() = this is Success
+    fun getOrNull(): T? = (this as? Success)?.data
+    fun errorOrNull(): ProxyApiError? = (this as? Failure)?.error
+}
+
+data class ProxyHttpResponse(
+    val statusCode: Int,
+    val body: String,
+)
+
+interface ProxyHttpTransport {
+    suspend fun request(
+        method: String,
+        url: String,
+        jsonBody: String? = null,
+        readTimeoutMs: Int = 25_000,
+    ): ProxyHttpResponse
+}
+
+class HttpURLConnectionProxyTransport(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val connectTimeoutMs: Int = 10_000,
+) : ProxyHttpTransport {
+    override suspend fun request(
+        method: String,
+        url: String,
+        jsonBody: String?,
+        readTimeoutMs: Int,
+    ): ProxyHttpResponse = withContext(ioDispatcher) {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = connectTimeoutMs
+            this.readTimeout = readTimeoutMs
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", "Gatolana-Android/${BuildConfig.VERSION_NAME}")
+            if (jsonBody != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+        }
+        try {
+            if (jsonBody != null) {
+                connection.outputStream.use { out ->
+                    out.write(jsonBody.toByteArray(Charsets.UTF_8))
+                }
+            }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            ProxyHttpResponse(statusCode = code, body = body)
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+
+/**
+ * HTTP client for the Gatolana Cloudflare Worker proxy.
+ * Base URL is configured via BuildConfig.GATOLANA_WORKER_BASE_URL (zero API keys in APK).
+ * Enforces Amendment v1.1 market honesty: unavailable prices never collapse to $0.00.
+ */
+class ProxyApiClient(
+    baseUrl: String = BuildConfig.GATOLANA_WORKER_BASE_URL,
+    private val transport: ProxyHttpTransport = HttpURLConnectionProxyTransport(),
+    private val json: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    },
+) {
+    val resolvedBaseUrl: String = baseUrl
+        .trim()
+        .ifBlank { DEFAULT_WORKER_BASE_URL }
+        .trimEnd('/')
+
+    companion object {
+        const val DEFAULT_WORKER_BASE_URL = "https://gatolana-worker.workers.dev"
+        const val MAX_MARKET_BATCH_SIZE = 30
+    }
+
+    suspend fun getHealth(): ApiResult<HealthResponse> =
+        execute("GET", "$resolvedBaseUrl/health") { body ->
+            json.decodeFromString<HealthResponse>(body)
+        }
+
+    suspend fun createDemoSession(
+        judgeWallet: String,
+        cluster: SolanaCluster = SolanaCluster.DEVNET,
+    ): ApiResult<DemoSessionStatus> {
+        val payload = json.encodeToString(
+            CreateDemoSessionRequest(judgeWallet = judgeWallet, cluster = cluster),
+        )
+        return execute(
+            method = "POST",
+            url = "$resolvedBaseUrl/v1/demo/session",
+            jsonBody = payload,
+            readTimeoutMs = 45_000,
+        ) { body ->
+            json.decodeFromString<DemoSessionStatus>(body)
+        }
+    }
+
+    suspend fun getDemoSessionStatus(sessionId: String): ApiResult<DemoSessionStatus> {
+        val encodedId = encodeSegment(sessionId)
+        return execute("GET", "$resolvedBaseUrl/v1/demo/status/$encodedId") { body ->
+            json.decodeFromString<DemoSessionStatus>(body)
+        }
+    }
+
+    suspend fun reviewToken(
+        mint: String,
+        cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
+    ): ApiResult<TokenReviewResponse> {
+        val encodedMint = encodeSegment(mint.trim())
+        val clusterParam = cluster.wireName()
+        return execute(
+            method = "GET",
+            url = "$resolvedBaseUrl/v1/review/token/$encodedMint?cluster=$clusterParam",
+        ) { body ->
+            sanitizeTokenReview(json.decodeFromString<TokenReviewResponse>(body))
+        }
+    }
+
+    suspend fun reviewProposal(request: ProposalReviewRequest): ApiResult<ProposalReviewResponse> {
+        val payload = json.encodeToString(request)
+        return execute(
+            method = "POST",
+            url = "$resolvedBaseUrl/v1/review/proposal",
+            jsonBody = payload,
+        ) { body ->
+            val decoded = json.decodeFromString<ProposalReviewResponse>(body)
+            decoded.copy(review = sanitizeReviewModel(decoded.review))
+        }
+    }
+
+    suspend fun getMarketTokens(mints: List<String>): ApiResult<MarketTokensResponse> {
+        val cleaned = mints.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_MARKET_BATCH_SIZE)
+        if (cleaned.isEmpty()) {
+            return ApiResult.Success(
+                MarketTokensResponse(
+                    ok = true,
+                    tier = "keyless",
+                    tokens = emptyMap(),
+                    attribution = CoinGeckoAttribution(),
+                ),
+            )
+        }
+        val joined = URLEncoder.encode(cleaned.joinToString(","), Charsets.UTF_8.name())
+        return execute("GET", "$resolvedBaseUrl/v1/market/tokens?mints=$joined") { body ->
+            val decoded = json.decodeFromString<MarketTokensResponse>(body)
+            decoded.copy(
+                tokens = decoded.tokens.mapValues { (_, info) -> sanitizeMarketQuality(info) },
+                attribution = ensureAttribution(decoded.attribution),
+            )
+        }
+    }
+
+    suspend fun buildVoteTransaction(request: BuildVoteRequest): ApiResult<BuildVoteResponse> {
+        val payload = json.encodeToString(request)
+        return execute(
+            method = "POST",
+            url = "$resolvedBaseUrl/v1/proposal/build-vote",
+            jsonBody = payload,
+        ) { body ->
+            json.decodeFromString<BuildVoteResponse>(body)
+        }
+    }
+
+    suspend fun verifySeeker(wallet: String): ApiResult<SeekerVerifyResponse> {
+        val encodedWallet = URLEncoder.encode(wallet.trim(), Charsets.UTF_8.name())
+        return execute("GET", "$resolvedBaseUrl/v1/seeker/verify?wallet=$encodedWallet") { body ->
+            json.decodeFromString<SeekerVerifyResponse>(body)
+        }
+    }
+
+    private suspend fun <T> execute(
+        method: String,
+        url: String,
+        jsonBody: String? = null,
+        readTimeoutMs: Int = 25_000,
+        decoder: (String) -> T,
+    ): ApiResult<T> {
+        val response = try {
+            transport.request(
+                method = method,
+                url = url,
+                jsonBody = jsonBody,
+                readTimeoutMs = readTimeoutMs,
+            )
+        } catch (e: UnknownHostException) {
+            return ApiResult.Failure(
+                ProxyApiError(
+                    kind = ProxyErrorKind.OFFLINE,
+                    message = "Device appears offline or Worker host is unreachable.",
+                    retryable = true,
+                ),
+            )
+        } catch (e: SocketTimeoutException) {
+            return ApiResult.Failure(
+                ProxyApiError(
+                    kind = ProxyErrorKind.TIMEOUT,
+                    message = "Request to Gatolana Worker timed out. Please retry.",
+                    retryable = true,
+                ),
+            )
+        } catch (e: IOException) {
+            return ApiResult.Failure(
+                ProxyApiError(
+                    kind = ProxyErrorKind.OFFLINE,
+                    message = "Network error communicating with Gatolana Worker: ${e.message ?: "connection failed"}",
+                    retryable = true,
+                ),
+            )
+        } catch (e: Exception) {
+            return ApiResult.Failure(
+                ProxyApiError(
+                    kind = ProxyErrorKind.UNKNOWN,
+                    message = e.message ?: "Unexpected request error",
+                    retryable = false,
+                ),
+            )
+        }
+
+        if (response.statusCode !in 200..299) {
+            return ApiResult.Failure(mapHttpError(response.statusCode, response.body))
+        }
+
+        return try {
+            ApiResult.Success(decoder(response.body))
+        } catch (e: Exception) {
+            ApiResult.Failure(
+                ProxyApiError(
+                    kind = ProxyErrorKind.PARSE_ERROR,
+                    message = "Failed to parse Worker response: ${e.message ?: "malformed JSON"}",
+                    httpStatus = response.statusCode,
+                    retryable = false,
+                ),
+            )
+        }
+    }
+
+    private fun mapHttpError(statusCode: Int, body: String): ProxyApiError {
+        val envelope = runCatching { json.decodeFromString<ApiErrorResponse>(body) }.getOrNull()
+        val apiCode = envelope?.error?.code
+        val apiMsg = envelope?.error?.message
+        val retryable = envelope?.error?.retryable ?: (statusCode == 429 || statusCode >= 500)
+
+        val kind = when (apiCode) {
+            "RATE_LIMITED" -> ProxyErrorKind.RATE_LIMITED
+            "INVALID_REQUEST" -> ProxyErrorKind.INVALID_REQUEST
+            "NOT_FOUND" -> ProxyErrorKind.NOT_FOUND
+            "DEVNET_ONLY_VIOLATION" -> ProxyErrorKind.DEVNET_ONLY_VIOLATION
+            "RPC_UNAVAILABLE" -> ProxyErrorKind.RPC_UNAVAILABLE
+            "MARKET_DATA_UNAVAILABLE" -> ProxyErrorKind.MARKET_DATA_UNAVAILABLE
+            "PROVISIONING_FAILED" -> ProxyErrorKind.PROVISIONING_FAILED
+            "NOT_IMPLEMENTED" -> ProxyErrorKind.NOT_IMPLEMENTED
+            else -> when (statusCode) {
+                400, 422 -> ProxyErrorKind.INVALID_REQUEST
+                404 -> ProxyErrorKind.NOT_FOUND
+                429 -> ProxyErrorKind.RATE_LIMITED
+                in 500..599 -> ProxyErrorKind.SERVER_ERROR
+                else -> ProxyErrorKind.UNKNOWN
+            }
+        }
+
+        val fallbackMessage = when (kind) {
+            ProxyErrorKind.RATE_LIMITED -> "Rate limit reached. Wait a moment and try again."
+            ProxyErrorKind.NOT_FOUND -> "Requested resource was not found."
+            ProxyErrorKind.SERVER_ERROR -> "Gatolana Worker returned HTTP $statusCode."
+            else -> "Worker request failed (HTTP $statusCode)."
+        }
+
+        return ProxyApiError(
+            kind = kind,
+            message = apiMsg?.takeIf { it.isNotBlank() } ?: fallbackMessage,
+            httpStatus = statusCode,
+            apiCode = apiCode,
+            retryable = retryable,
+        )
+    }
+
+    private fun sanitizeTokenReview(response: TokenReviewResponse): TokenReviewResponse =
+        response.copy(
+            marketQuality = sanitizeMarketQuality(response.marketQuality),
+            attribution = ensureAttribution(response.attribution),
+        )
+
+    private fun sanitizeReviewModel(model: NormalizedReviewModel): NormalizedReviewModel {
+        val cleanMarket = model.marketQuality.map(::sanitizeMarketQuality)
+        val cleanAssets = model.assetChanges.map { asset ->
+            if (asset.referenceUsdValue == null) {
+                asset.copy(
+                    priceUnavailableReason = asset.priceUnavailableReason
+                        ?.takeIf { it.isNotBlank() }
+                        ?: GatolanaContract.PRICE_UNAVAILABLE_MESSAGE,
+                )
+            } else {
+                asset
+            }
+        }
+        return model.copy(
+            // Server-supplied review is NEVER marked verified locally until Android independently verifies on-chain.
+            verifiedLocallyOnDevice = false,
+            assetChanges = cleanAssets,
+            marketQuality = cleanMarket,
+            attribution = ensureAttribution(model.attribution),
+        )
+    }
+
+    private fun sanitizeMarketQuality(info: MarketQualityInfo): MarketQualityInfo {
+        val validPrice = info.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
+        val honestStatus = if (validPrice == null) {
+            GatolanaContract.PRICE_UNAVAILABLE_MESSAGE
+        } else {
+            info.priceStatusMessage.takeIf { it.isNotBlank() } ?: "Reference price available"
+        }
+        return info.copy(
+            referencePriceUsd = validPrice,
+            priceStatusMessage = honestStatus,
+            attribution = ensureAttribution(info.attribution),
+        )
+    }
+
+    private fun ensureAttribution(attribution: CoinGeckoAttribution): CoinGeckoAttribution =
+        CoinGeckoAttribution(
+            text = attribution.text.ifBlank { GatolanaContract.COINGECKO_ATTRIBUTION_TEXT },
+            url = attribution.url.ifBlank { GatolanaContract.COINGECKO_ATTRIBUTION_URL },
+        )
+
+    private fun encodeSegment(value: String): String =
+        URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
+}
+
+fun SolanaCluster.wireName(): String = when (this) {
+    SolanaCluster.DEVNET -> "devnet"
+    SolanaCluster.MAINNET_BETA -> "mainnet-beta"
+}

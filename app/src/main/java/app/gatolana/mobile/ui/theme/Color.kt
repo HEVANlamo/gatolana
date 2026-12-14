@@ -2,10 +2,12 @@ package app.gatolana.mobile.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val Purple80 = Color(0xFFD0BCFF)
-val PurpleGrey80 = Color(0xFFCCC2DC)
-val Pink80 = Color(0xFFEFB8C8)
-
-val Purple40 = Color(0xFF6650a4)
-val PurpleGrey40 = Color(0xFF625b71)
-val Pink40 = Color(0xFF7D5260)
+val SunlitCanvas: Color = SunlitPalette.Canvas
+val SunlitSurface: Color = SunlitPalette.Surface
+val SunlitTextPrimary: Color = SunlitPalette.TextPrimary
+val SunlitTextSecondary: Color = SunlitPalette.TextSecondary
+val SunlitAction: Color = SunlitPalette.Action
+val SunlitPositive: Color = SunlitPalette.Positive
+val SunlitWarning: Color = SunlitPalette.Warning
+val SunlitCritical: Color = SunlitPalette.Critical
+val SunlitBorder: Color = SunlitPalette.Border

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Gatolana app icon">
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#2457E6"/>
+  <path d="M256 96L392 152V252C392 334 333.6 395.2 256 420C178.4 395.2 120 334 120 252V152L256 96Z" fill="#FFFFFF"/>
+  <path d="M256 140L352 180V252C352 310.4 310 355.2 256 376C202 355.2 160 310.4 160 252V180L256 140Z" fill="#EEF2FF"/>
+  <path d="M204 258L240 294L312 222" fill="none" stroke="#087F5B" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

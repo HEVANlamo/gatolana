@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Gatolana icon">
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#2457E6"/>
+  <path d="M64 24L98 38V63C98 83.5 83.4 98.8 64 105C44.6 98.8 30 83.5 30 63V38L64 24Z" fill="#FFFFFF"/>
+  <path d="M64 35L88 45V63C88 77.6 77.5 88.8 64 94C50.5 88.8 40 77.6 40 63V45L64 35Z" fill="#EEF2FF"/>
+  <path d="M51 64.5L60 73.5L78 55.5" fill="none" stroke="#087F5B" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gatolana Privacy Policy</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark" src="/icon.svg" alt="Gatolana mark" width="34" height="34" />
+        <div>
+          <p class="brand-title">Gatolana</p>
+          <p class="brand-sub">Privacy Policy · app.gatolana.mobile</p>
+        </div>
+      </a>
+      <div class="topbar-meta">
+        <a class="btn btn-sm" href="/">Desktop QR Companion</a>
+        <a class="btn btn-sm" href="/terms">Terms of Use</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="legal-main">
+    <h1>Gatolana Privacy Policy</h1>
+    <p class="hint">Package ID: <code>app.gatolana.mobile</code> · Non-custodial Solana transaction review · Updated 2026-12-14</p>
+
+    <section class="card">
+      <h2>1. Non-Custodial Architecture &amp; Zero Private Key Handling</h2>
+      <p>Gatolana never generates, imports, receives, logs, or stores user private keys, recovery phrases, or keystore credentials. All transaction approvals and rejections are delegated strictly to external Solana wallets through Mobile Wallet Adapter (MWA 2.0 / Seeker Connect).</p>
+    </section>
+
+    <section class="card">
+      <h2>2. Independent On-Chain Verification</h2>
+      <p>Desktop Companion QR codes encode Squads v4 proposal identifiers only (<code>multisig</code>, <code>index</code>, and <code>cluster</code>). The Gatolana Android app fetches and decodes on-chain Squads accounts and SPL / Token-2022 mint accounts directly from Solana RPC to reconstruct asset changes and permission flags locally before presenting a signing decision.</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Worker Proxy &amp; Ephemeral Devnet Demo Session Data</h2>
+      <p>The Gatolana Cloudflare Worker serves as a stateless market-data proxy and Devnet Demo Vault coordinator so no API keys are embedded in the Android APK. When you start a Devnet Demo Session, the Worker temporarily stores:</p>
+      <ul>
+        <li>Your submitted public Solana wallet address (used solely as Member 2 on a Devnet Squads v4 demo multisig).</li>
+        <li>Derived Devnet Squads v4 multisig, vault, and proposal PDAs plus provisioning stage status.</li>
+        <li>Short-lived IP and wallet rate-limit counters to protect Devnet funding resources from abuse.</li>
+      </ul>
+      <p>Gatolana does not sell user data, run advertising SDKs, or attach personal identity profiles to wallet addresses.</p>
+    </section>
+
+    <section class="card">
+      <h2>4. On-Device Storage &amp; Camera Permission</h2>
+      <p>On Android, transaction review history is stored locally on your device so you can inspect past decisions and open Solana Explorer links. Camera permission is used exclusively on demand to scan QR codes (CameraX + local ZXing decoding); images are processed in memory and never uploaded or saved.</p>
+    </section>
+
+    <section class="card">
+      <h2>5. Third-Party Services &amp; Market Data Attribution</h2>
+      <p>Gatolana queries configured Solana RPC endpoints for public blockchain state and queries CoinGecko / GeckoTerminal APIs via the Worker proxy for token market quality metrics (reference price, pool liquidity, pool age, 24h volume, and top holder concentration when enabled). <a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">Data provided by CoinGecko</a>.</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span><a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">Data provided by CoinGecko</a></span>
+    <nav class="footer-links">
+      <a href="/">Desktop Companion</a>
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Use</a>
+    </nav>
+  </footer>
+</body>
+</html>

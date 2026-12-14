@@ -1,0 +1,189 @@
+package app.gatolana.mobile.data
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.util.UUID
+
+@Serializable
+enum class HistoryEntryType {
+    PROPOSAL_VOTE,
+    PROPOSAL_EXECUTE,
+    DEVNET_TRANSFER,
+    TOKEN_INSPECTION,
+}
+
+@Serializable
+data class HistoryEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val timestampEpochMs: Long = System.currentTimeMillis(),
+    val cluster: SolanaCluster,
+    val entryType: HistoryEntryType,
+    val title: String,
+    val subtitle: String,
+    val actionTaken: String,
+    val multisigPda: String? = null,
+    val proposalPda: String? = null,
+    val transactionIndex: String? = null,
+    val mint: String? = null,
+    val signature: String? = null,
+    val submissionState: SubmissionState = SubmissionState.IDLE,
+    val verifiedLocallyOnDevice: Boolean = false,
+    val confirmedReceivedUi: String? = null,
+    val errorMessage: String? = null,
+) {
+    fun explorerUrl(): String? {
+        val clusterQuery = when (cluster) {
+            SolanaCluster.DEVNET -> "?cluster=devnet"
+            SolanaCluster.MAINNET_BETA -> ""
+        }
+        return when {
+            !signature.isNullOrBlank() -> "https://explorer.solana.com/tx/$signature$clusterQuery"
+            !proposalPda.isNullOrBlank() -> "https://explorer.solana.com/address/$proposalPda$clusterQuery"
+            !mint.isNullOrBlank() -> "https://explorer.solana.com/address/$mint$clusterQuery"
+            !multisigPda.isNullOrBlank() -> "https://explorer.solana.com/address/$multisigPda$clusterQuery"
+            else -> null
+        }
+    }
+}
+
+interface KeyValueStorage {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String?)
+}
+
+class SharedPreferencesStorage(
+    context: Context,
+    prefsName: String = "gatolana_history_v1",
+) : KeyValueStorage {
+    private val prefs = context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putString(key: String, value: String?) {
+        prefs.edit().apply {
+            if (value == null) remove(key) else putString(key, value)
+        }.apply()
+    }
+}
+
+class InMemoryKeyValueStorage : KeyValueStorage {
+    private val map = LinkedHashMap<String, String>()
+
+    override fun getString(key: String): String? = map[key]
+
+    override fun putString(key: String, value: String?) {
+        if (value == null) map.remove(key) else map[key] = value
+    }
+}
+
+/**
+ * Persists reviewed proposals, signing decisions, confirmed signatures, token inspections,
+ * and active Devnet demo session metadata locally on device (zero secrets stored).
+ */
+class HistoryStore(
+    private val storage: KeyValueStorage,
+    private val maxEntries: Int = 100,
+    private val json: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    },
+) {
+    constructor(context: Context) : this(SharedPreferencesStorage(context))
+
+    companion object {
+        private const val KEY_ENTRIES = "history_entries_json"
+        private const val KEY_DEMO_SESSION_ID = "last_demo_session_id"
+        private const val KEY_DEMO_SESSION_WALLET = "last_demo_session_wallet"
+    }
+
+    private val lock = Any()
+    private val _entries = MutableStateFlow(loadEntries())
+    val entries: StateFlow<List<HistoryEntry>> = _entries.asStateFlow()
+
+    fun record(entry: HistoryEntry): HistoryEntry {
+        synchronized(lock) {
+            val updated = (listOf(entry) + _entries.value.filterNot { it.id == entry.id })
+                .sortedByDescending { it.timestampEpochMs }
+                .take(maxEntries)
+            persistEntries(updated)
+            _entries.value = updated
+            return entry
+        }
+    }
+
+    fun updateSubmission(
+        id: String,
+        submissionState: SubmissionState,
+        signature: String? = null,
+        confirmedReceivedUi: String? = null,
+        errorMessage: String? = null,
+    ): HistoryEntry? {
+        synchronized(lock) {
+            var target: HistoryEntry? = null
+            val updated = _entries.value.map { existing ->
+                if (existing.id == id) {
+                    val next = existing.copy(
+                        submissionState = submissionState,
+                        signature = signature ?: existing.signature,
+                        confirmedReceivedUi = confirmedReceivedUi ?: existing.confirmedReceivedUi,
+                        errorMessage = errorMessage,
+                    )
+                    target = next
+                    next
+                } else {
+                    existing
+                }
+            }
+            if (target != null) {
+                persistEntries(updated)
+                _entries.value = updated
+            }
+            return target
+        }
+    }
+
+    fun clearHistory() {
+        synchronized(lock) {
+            storage.putString(KEY_ENTRIES, null)
+            _entries.value = emptyList()
+        }
+    }
+
+    fun saveLastDemoSession(sessionId: String, judgeWallet: String) {
+        synchronized(lock) {
+            storage.putString(KEY_DEMO_SESSION_ID, sessionId)
+            storage.putString(KEY_DEMO_SESSION_WALLET, judgeWallet)
+        }
+    }
+
+    fun getLastDemoSession(forJudgeWallet: String): String? = synchronized(lock) {
+        val savedWallet = storage.getString(KEY_DEMO_SESSION_WALLET)
+        if (savedWallet == forJudgeWallet) storage.getString(KEY_DEMO_SESSION_ID) else null
+    }
+
+    fun clearLastDemoSession() {
+        synchronized(lock) {
+            storage.putString(KEY_DEMO_SESSION_ID, null)
+            storage.putString(KEY_DEMO_SESSION_WALLET, null)
+        }
+    }
+
+    private fun loadEntries(): List<HistoryEntry> {
+        val raw = storage.getString(KEY_ENTRIES) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString<List<HistoryEntry>>(raw)
+                .sortedByDescending { it.timestampEpochMs }
+                .take(maxEntries)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistEntries(list: List<HistoryEntry>) {
+        val encoded = json.encodeToString(list)
+        storage.putString(KEY_ENTRIES, encoded)
+    }
+}

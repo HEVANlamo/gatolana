@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gatolana — Desktop QR Companion</title>
+  <meta name="description" content="Generate identifier-only Squads v4 proposal QR codes for Gatolana on Solana Seeker, monitor proposal status, and preview CoinGecko Mainnet token quality." />
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark" src="/icon.svg" alt="Gatolana mark" width="34" height="34" />
+        <div>
+          <p class="brand-title">Gatolana</p>
+          <p class="brand-sub">Desktop QR Companion · Squads v4 &amp; Token Review</p>
+        </div>
+      </a>
+      <div class="topbar-meta">
+        <span id="health-badge" class="badge">
+          <span class="dot"></span>
+          <span>Checking worker…</span>
+        </span>
+        <span id="tier-badge" class="badge">Market tier: —</span>
+        <span class="badge badge-accent">Default cluster: Devnet</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="intro-strip">
+      <div>
+        <h1>Your laptop proposes. Your Seeker verifies. You decide.</h1>
+        <p>Start a per-judge Devnet Demo Vault or enter an existing Squads v4 proposal to render an identifier-only QR code for independent on-device review.</p>
+      </div>
+      <div class="worker-config">
+        <label for="worker-base-input">Worker API</label>
+        <input id="worker-base-input" type="url" placeholder="https://gatolana-worker.workers.dev" autocomplete="off" />
+        <button id="worker-connect-btn" type="button" class="btn btn-sm">Check</button>
+      </div>
+    </section>
+
+    <div class="grid-main">
+      <!-- LEFT COLUMN: Wallet + Demo Vault + Manual Proposal + Mainnet Token Preview -->
+      <div class="stack">
+        <!-- 1. Wallet & Devnet Demo Vault -->
+        <section class="card" aria-labelledby="demo-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="demo-heading" class="card-title">1. Devnet Demo Vault Session (2-of-2)</h2>
+              <p class="card-subtitle">Creates a real Devnet Squads v4 multisig with <code>DemoProposer</code> + your wallet and stages two proposals (Token-2022 trap &amp; clean SOL transfer).</p>
+            </div>
+            <span class="badge badge-accent">Solana Devnet</span>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="judge-wallet-input">Judge / Reviewer Wallet Public Key (Base58)</label>
+            <input
+              id="judge-wallet-input"
+              type="text"
+              class="mono"
+              placeholder="Connect a browser wallet or paste your Seeker / FakeWallet address"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <p class="hint">Read-only address lookup. Your browser wallet is never asked to sign on this page — signing happens on Android via MWA 2.0 / Seeker Connect.</p>
+          </div>
+
+          <div class="btn-row">
+            <button id="connect-wallet-btn" type="button" class="btn">Connect Browser Wallet</button>
+            <button id="start-demo-btn" type="button" class="btn btn-primary">Start Devnet Demo Session</button>
+          </div>
+
+          <div id="wallet-status" class="notice" hidden></div>
+          <div id="demo-error" class="notice notice-error" hidden></div>
+
+          <div id="demo-session-box" hidden>
+            <div class="kv-grid">
+              <div class="metric-box">
+                <div class="metric-label">Session Stage</div>
+                <div id="demo-stage-text" class="metric-value">—</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">Squads Multisig PDA (Devnet)</div>
+                <div id="demo-multisig-text" class="metric-value mono">—</div>
+              </div>
+            </div>
+
+            <div id="demo-stage-pills" class="stage-list" aria-label="Provisioning progress"></div>
+
+            <div id="demo-proposals-container" class="proposal-list"></div>
+
+            <p class="hint">
+              2-of-2 is used for clear two-device review (laptop proposer + Seeker reviewer). For production Mainnet funds, use a 2-of-3 multisig with an independent cold recovery key.
+            </p>
+          </div>
+        </section>
+
+        <!-- 2. Existing Squads v4 Proposal -->
+        <section class="card" aria-labelledby="manual-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="manual-heading" class="card-title">2. Open Existing Squads v4 Proposal</h2>
+              <p class="card-subtitle">Enter any Squads v4 multisig PDA and transaction index to generate its QR handoff URI and poll status.</p>
+            </div>
+            <span class="badge">Identifier-Only QR</span>
+          </div>
+
+          <form id="manual-proposal-form" novalidate>
+            <div class="field">
+              <label class="field-label" for="multisig-input">Multisig PDA (Base58)</label>
+              <input
+                id="multisig-input"
+                type="text"
+                class="mono"
+                placeholder="e.g. 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label class="field-label" for="tx-index-input">Transaction Index (u64)</label>
+                <input
+                  id="tx-index-input"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value="1"
+                  required
+                />
+              </div>
+              <div class="field">
+                <label class="field-label" for="cluster-select">Cluster</label>
+                <select id="cluster-select">
+                  <option value="devnet" selected>devnet</option>
+                  <option value="mainnet-beta">mainnet-beta</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="member-wallet-input">Optional Member Wallet (for Vote/Execute permission check)</label>
+              <input
+                id="member-wallet-input"
+                type="text"
+                class="mono"
+                placeholder="Optional Base58 member address"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary">Generate QR &amp; Inspect</button>
+              <button id="clear-proposal-btn" type="button" class="btn">Clear</button>
+            </div>
+            <div id="manual-error" class="notice notice-error" hidden></div>
+          </form>
+        </section>
+
+        <!-- 3. CoinGecko Mainnet Token Preview Widget -->
+        <section class="card" aria-labelledby="market-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="market-heading" class="card-title">CoinGecko Mainnet Token Preview</h2>
+              <p class="card-subtitle">Read-only Solana Mainnet market quality &amp; on-chain SPL / Token-2022 mint permissions. Strictly separated from Devnet demo assets.</p>
+            </div>
+            <span class="badge badge-positive">Solana Mainnet Reference</span>
+          </div>
+
+          <div class="chip-row" aria-label="Sample Mainnet mints">
+            <button type="button" class="chip" data-mint="So11111111111111111111111111111111111111112">SOL (Wrapped)</button>
+            <button type="button" class="chip" data-mint="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v">USDC</button>
+            <button type="button" class="chip" data-mint="JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN">JUP</button>
+            <button type="button" class="chip" data-mint="DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263">BONK</button>
+          </div>
+
+          <form id="token-preview-form" class="field" novalidate>
+            <label class="field-label" for="token-mint-input">Mainnet Token Mint Address (Base58)</label>
+            <div class="btn-row">
+              <input
+                id="token-mint-input"
+                type="text"
+                class="mono"
+                style="flex: 1 1 240px;"
+                value="So11111111111111111111111111111111111111112"
+                placeholder="Enter Solana Mainnet mint address"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="token-lookup-btn" type="submit" class="btn btn-primary">Inspect Token</button>
+            </div>
+          </form>
+
+          <div id="token-error" class="notice notice-error" hidden></div>
+          <div id="token-result" hidden></div>
+
+          <div class="attribution-row">
+            <span>Presence on CoinGecko does not imply a token is safe. Missing prices are never shown as $0.00.</span>
+            <a id="market-attribution-link" href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">Data provided by CoinGecko</a>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: QR Code + Live Proposal Polling -->
+      <div class="stack">
+        <section class="card" aria-labelledby="qr-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="qr-heading" class="card-title">Proposal QR Handoff</h2>
+              <p class="card-subtitle">Scan from Gatolana on Android / Seeker. Encodes only <code>multisig</code>, <code>index</code>, and <code>cluster</code>.</p>
+            </div>
+            <span id="qr-cluster-badge" class="badge">No proposal</span>
+          </div>
+
+          <div class="qr-stage">
+            <div id="qr-frame" class="qr-frame">
+              <div class="qr-placeholder">
+                Start a Devnet Demo Session or enter a Squads v4 Multisig PDA and Transaction Index to generate a scannable QR code.
+              </div>
+            </div>
+
+            <div id="qr-uri-box" class="uri-box" hidden></div>
+
+            <div id="qr-actions" class="btn-row" style="margin-top: 12px;" hidden>
+              <button id="copy-uri-btn" type="button" class="btn btn-sm">Copy URI</button>
+              <button id="download-svg-btn" type="button" class="btn btn-sm">Download SVG</button>
+              <a id="explorer-multisig-link" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer">View on Explorer</a>
+            </div>
+          </div>
+
+          <div class="notice">
+            <strong>Independent on-device verification:</strong> This QR carries proposal identifiers only. No amounts, recipients, or unsigned transaction bytes are encoded in the QR — Gatolana on Android fetches and decodes on-chain Squads accounts directly from Solana RPC.
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="status-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="status-heading" class="card-title">Live Proposal Status &amp; Review Preview</h2>
+              <p id="poll-meta" class="card-subtitle">Polls <code>POST /v1/review/proposal</code> while a proposal is selected.</p>
+            </div>
+            <div class="btn-row">
+              <button id="toggle-poll-btn" type="button" class="btn btn-sm" disabled>Auto-poll: On</button>
+              <button id="refresh-proposal-btn" type="button" class="btn btn-sm" disabled>Refresh</button>
+            </div>
+          </div>
+
+          <div id="proposal-error" class="notice notice-error" hidden></div>
+
+          <div id="proposal-empty" class="notice">
+            Select a Demo Vault proposal or submit a Squads v4 proposal to monitor live approval votes, execution state, asset changes, and token permissions.
+          </div>
+
+          <div id="proposal-status-body" hidden></div>
+
+          <div class="attribution-row">
+            <span>Server preview is informational; Android performs independent local verification.</span>
+            <a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">Data provided by CoinGecko</a>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>
+      Gatolana (<code>app.gatolana.mobile</code>) · Non-custodial Solana review companion ·
+      <a href="https://www.coingecko.com" target="_blank" rel="noopener noreferrer">Data provided by CoinGecko</a>
+    </span>
+    <nav class="footer-links" aria-label="Legal and diagnostics">
+      <a href="/privacy">Privacy Policy</a>
+      <a href="/terms">Terms of Use</a>
+      <a href="/health" target="_blank" rel="noopener noreferrer">Worker Health</a>
+      <a href="/.well-known/assetlinks.json" target="_blank" rel="noopener noreferrer">Asset Links</a>
+    </nav>
+  </footer>
+
+  <script src="/qr.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
