@@ -5,17 +5,41 @@
 # For more details, see
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep debug line numbers and generic signatures/annotations for Kotlinx Serialization & Compose
+-keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Kotlinx Serialization
+-keepattributes *Annotation*,InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
+-keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep,includedescriptorclasses class app.gatolana.mobile.data.**$$serializer { *; }
+-keepclassmembers class app.gatolana.mobile.data.** {
+    *** Companion;
+}
+-keepclasseswithmembers class app.gatolana.mobile.data.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-if @kotlinx.serialization.Serializable class **
+-keepclassmembers class <1> {
+    static <1>$Companion Companion;
+}
+-if @kotlinx.serialization.Serializable class **
+-keepclassmembers class <1>$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Solana Mobile / Seeker Connect / Mobile Wallet Adapter 2.0
+-keep class com.solanamobile.** { *; }
+-keep class com.solana.mobilewalletadapter.** { *; }
+-dontwarn com.solanamobile.**
+-dontwarn com.solana.mobilewalletadapter.**
+
+# Base58 / multimult
+-keep class com.funkatronics.** { *; }
+-keep class io.github.funkatronics.** { *; }
+
+# CameraX & ZXing QR decoder
+-keep class androidx.camera.** { *; }
+-keepclassmembers class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+-keep class com.google.zxing.** { *; }

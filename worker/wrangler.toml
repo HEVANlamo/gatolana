@@ -11,6 +11,7 @@ binding = "ASSETS"
 SOLANA_DEVNET_RPC_URL = "https://solana-devnet.api.onfinality.io/public"
 SOLANA_MAINNET_RPC_URL = "https://solana-rpc.publicnode.com"
 COINGECKO_API_TIER = "keyless"
+ANDROID_APP_SHA256 = "4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66"
 
 [[kv_namespaces]]
 binding = "GATOLANA_KV"

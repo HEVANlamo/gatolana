@@ -186,17 +186,17 @@ node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/debug
 
 Expected passing output: `PASS: 0 secrets matched (...)`.
 
-### 4. Signed ABI-Split Release APKs (`arm64-v8a` & `x86_64`)
+### 4. Signed ABI-Split Release APKs (`arm64-v8a`, `x86_64`, `universal`)
 
-Keep your release keystore strictly outside the repository (`.gitignore` excludes `*.jks`, `*.keystore`, `.env`, `.dev.vars`, `keystore.properties`):
+Keep your release keystore strictly outside the repository (`.gitignore` excludes `*.jks`, `*.keystore`, `.env`, `.dev.vars`, `keystore.properties`). `app/build.gradle.kts` reads `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD` (with `GATOLANA_KEYSTORE_*` fallback for GitHub Actions), and builds `arm64-v8a`, `x86_64`, and `universal` APKs by default (`-PenableAbiSplits=false` disables splits):
 
 ```bash
-GATOLANA_WORKER_BASE_URL="https://<your-worker-domain>" \
-GATOLANA_KEYSTORE_PATH="/path/outside/repo/gatolana-release.jks" \
-GATOLANA_KEYSTORE_PASSWORD="<store-password>" \
-GATOLANA_KEY_ALIAS="<key-alias>" \
-GATOLANA_KEY_PASSWORD="<key-password>" \
-./gradlew assembleRelease -PenableAbiSplits=true
+GATOLANA_WORKER_BASE_URL="https://gatolana-worker.hiehie3829.workers.dev" \
+RELEASE_STORE_FILE="/path/outside/repo/gatolana-release.jks" \
+RELEASE_STORE_PASSWORD="<store-password>" \
+RELEASE_KEY_ALIAS="<key-alias>" \
+RELEASE_KEY_PASSWORD="<key-password>" \
+./gradlew testDebugUnitTest assembleRelease
 
 node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/release
 ```
@@ -218,7 +218,39 @@ npx wrangler deploy
 node scripts/generate-test-vectors.mjs
 ```
 
-### Current Verification Scope
+---
 
-- Automated build, JUnit byte-vector tests, Worker Vitest suite, and binary APK secret scanning run headless on Linux/CI.
-- Interactive on-device QA (clean-install signing on Android Emulator with `FakeWallet` and/or Solana Seeker hardware, real dApp Store screenshots in `dapp-store/assets/screenshots/`, and walkthrough video recording) is tracked separately for physical/emulator QA — no fabricated screenshots are included in this repository.
+## Live Deployment & Verified Release Artifacts
+
+- **Cloudflare Worker URL:** [https://gatolana-worker.hiehie3829.workers.dev](https://gatolana-worker.hiehie3829.workers.dev) (Version ID `ccb013e6-24c8-456f-99f8-000a8bb508a0`)
+  - `/health` — HTTP 200 (`clusterDefault: "devnet"`, `marketDataTier: "pro"`, `demoProposerConfigured: true`)
+  - `/.well-known/assetlinks.json` — HTTP 200 (`app.gatolana.mobile`, SHA-256 `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`)
+  - `/privacy` and `/terms` — HTTP 200
+- **Verified Automated Test Suites:**
+  - **Cloudflare Worker (`cd worker && npm run typecheck && npm test`):** `tsc --noEmit` clean; Vitest **4 test files, 38 tests passed** (`proposalService.test.ts`: 11, `demoVault.test.ts`: 9, `marketDataProvider.test.ts`: 16, `health.test.ts`: 2).
+  - **Android Unit Tests (`./gradlew testDebugUnitTest`):** **10 test suites, 47 tests passed, 0 failed, 0 skipped** (including cross-language binary vector checks against `test-vectors/`).
+  - **Secret & Binary Scan (`node scripts/verify-apk-no-secrets.mjs`):** `PASS: 0 secrets matched (scanned 117 repo files, 4 APK(s), 1690 APK entries)`.
+- **Signed Release APKs (R8 minified + resource-shrunk, APK Signature Scheme v2 RSA-4096):**
+
+| Artifact | Target ABI | Size (bytes) | Size (MB) | SHA-256 |
+|---|---|---:|---:|---|
+| `gatolana-arm64-release.apk` | `arm64-v8a` | `2,638,967` | `2.52 MiB` | `a91931831e3c7875f405412b116b3922abbf43fd447e76fb95299388f31dea43` |
+| `gatolana-x86_64-release.apk` | `x86_64` | `2,655,438` | `2.53 MiB` | `2d4d967717190392d12a8e2a08edd01fc489b2ed4b5f2a4cae587b90dbfae39d` |
+| `gatolana-universal-release.apk` | `arm64-v8a` + `x86_64` | `2,869,201` | `2.74 MiB` | `ed096266b29c05c750a7e32ade2138dfb4d1234431817ca4baecc74fa69a0483` |
+
+---
+
+## Remaining Manual QA on Device/PC
+
+Automated builds, byte-vector tests, Worker Vitest, live Cloudflare deployment, release signing, and secret scanning ran on headless Linux VPS. The following interactive steps require an Android Emulator (with `FakeWallet`) or physical Solana Seeker hardware and a PC:
+
+1. **Interactive `FakeWallet` QA (Gates G1, G4 & G6):**
+   - Clean-install `gatolana-x86_64-release.apk` (Emulator) or `gatolana-arm64-release.apk` (Seeker).
+   - **G1:** Connect a fresh `FakeWallet` via MWA 2.0 / Seeker Connect.
+   - **G4:** Tap `Start Devnet Demo Session` -> inspect Proposal A (Token-2022 trap) -> sign `Reject` -> verify on Solana Devnet Explorer -> inspect Proposal B (clean SOL transfer) -> sign `Approve` (+ `Execute`) -> verify on Solana Devnet Explorer.
+   - **G6 & Edge Cases:** Scan QR from the Desktop QR Companion (`https://gatolana-worker.hiehie3829.workers.dev/`), test Mobile Gate (`ACTION_PROCESS_TEXT` / `ACTION_SEND`), and verify offline/RPC-error/wallet-rejection/missing-CoinGecko-price handling.
+2. **Real dApp Store Media Capture:**
+   - Capture 4 real screenshots on Seeker/Emulator (`dapp-store/assets/screenshots/01-home-scan.png` through `04-confirmation-history.png`) and create `dapp-store/assets/banner-1200x600.png` before running `dapp-store validate`.
+3. **Demo Video & Distribution:**
+   - Record a ≤3-minute demo walkthrough ending with *"Your laptop proposes. Your Seeker verifies. You decide."*
+   - Create the GitHub Release attaching the 3 signed release APKs + `SHA256SUMS.txt` and complete the Superteam Earn submission.

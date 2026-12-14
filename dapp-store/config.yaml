@@ -15,7 +15,7 @@
 
 publisher:
   name: Gatolana Contributors
-  website: https://gatolana-worker.your-subdomain.workers.dev
+  website: https://gatolana-worker.hiehie3829.workers.dev
   email: security@gatolana.app
 
 app:
@@ -23,10 +23,10 @@ app:
   address: "" # Populated automatically by `npx dapp-store create app`
   android_package: app.gatolana.mobile
   urls:
-    license_url: https://gatolana-worker.your-subdomain.workers.dev/terms
-    copyright_url: https://gatolana-worker.your-subdomain.workers.dev/terms
-    privacy_policy_url: https://gatolana-worker.your-subdomain.workers.dev/privacy
-    website: https://gatolana-worker.your-subdomain.workers.dev
+    license_url: https://gatolana-worker.hiehie3829.workers.dev/terms
+    copyright_url: https://gatolana-worker.hiehie3829.workers.dev/terms
+    privacy_policy_url: https://gatolana-worker.hiehie3829.workers.dev/privacy
+    website: https://gatolana-worker.hiehie3829.workers.dev
   media:
     - purpose: icon
       uri: ./assets/icon-512.png

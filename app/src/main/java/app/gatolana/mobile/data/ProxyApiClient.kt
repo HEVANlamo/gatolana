@@ -117,7 +117,7 @@ class ProxyApiClient(
         .trimEnd('/')
 
     companion object {
-        const val DEFAULT_WORKER_BASE_URL = "https://gatolana-worker.workers.dev"
+        const val DEFAULT_WORKER_BASE_URL = "https://gatolana-worker.hiehie3829.workers.dev"
         const val MAX_MARKET_BATCH_SIZE = 30
     }
 

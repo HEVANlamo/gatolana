@@ -24,11 +24,44 @@ val dappIdentityUri = (project.findProperty("GATOLANA_IDENTITY_URI") as String?)
     ?.takeIf { it.isNotBlank() }
     ?: workerBaseUrl
 
-val enableAbiSplits = (project.findProperty("enableAbiSplits") as String?)?.toBoolean() == true
+val enableAbiSplits = (project.findProperty("enableAbiSplits") as String?)
+    ?.toBooleanStrictOrNull()
+    ?: true
 
-val releaseKeystorePath = (project.findProperty("GATOLANA_KEYSTORE_PATH") as String?)
-    ?.takeIf { it.isNotBlank() }
-    ?: System.getenv("GATOLANA_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+fun resolveConfigValue(envKeys: List<String>, propKeys: List<String>): String? {
+    for (envKey in envKeys) {
+        val v = System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        if (v != null) return v
+    }
+    for (propKey in propKeys) {
+        val v = (project.findProperty(propKey) as String?)?.takeIf { it.isNotBlank() }
+        if (v != null) return v
+    }
+    return null
+}
+
+val releaseStoreFile = resolveConfigValue(
+    envKeys = listOf("RELEASE_STORE_FILE", "GATOLANA_KEYSTORE_PATH"),
+    propKeys = listOf("RELEASE_STORE_FILE", "GATOLANA_KEYSTORE_PATH"),
+)
+val releaseStorePassword = resolveConfigValue(
+    envKeys = listOf("RELEASE_STORE_PASSWORD", "GATOLANA_KEYSTORE_PASSWORD"),
+    propKeys = listOf("RELEASE_STORE_PASSWORD", "GATOLANA_KEYSTORE_PASSWORD"),
+)
+val releaseKeyAlias = resolveConfigValue(
+    envKeys = listOf("RELEASE_KEY_ALIAS", "GATOLANA_KEY_ALIAS"),
+    propKeys = listOf("RELEASE_KEY_ALIAS", "GATOLANA_KEY_ALIAS"),
+)
+val releaseKeyPassword = resolveConfigValue(
+    envKeys = listOf("RELEASE_KEY_PASSWORD", "GATOLANA_KEY_PASSWORD"),
+    propKeys = listOf("RELEASE_KEY_PASSWORD", "GATOLANA_KEY_PASSWORD"),
+)
+
+val hasReleaseSigning = !releaseStoreFile.isNullOrBlank() &&
+    file(releaseStoreFile).exists() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "app.gatolana.mobile"
@@ -55,19 +88,13 @@ android {
         buildConfigField("String", "DAPP_IDENTITY_URI", "\"$escapedIdentityUri\"")
     }
 
-    if (releaseKeystorePath != null) {
+    if (hasReleaseSigning) {
         signingConfigs {
             create("release") {
-                storeFile = file(releaseKeystorePath)
-                storePassword = (project.findProperty("GATOLANA_KEYSTORE_PASSWORD") as String?)
-                    ?: System.getenv("GATOLANA_KEYSTORE_PASSWORD")
-                    ?: ""
-                keyAlias = (project.findProperty("GATOLANA_KEY_ALIAS") as String?)
-                    ?: System.getenv("GATOLANA_KEY_ALIAS")
-                    ?: ""
-                keyPassword = (project.findProperty("GATOLANA_KEY_PASSWORD") as String?)
-                    ?: System.getenv("GATOLANA_KEY_PASSWORD")
-                    ?: ""
+                storeFile = file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -76,7 +103,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            if (releaseKeystorePath != null) {
+            if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
@@ -86,14 +113,12 @@ android {
         }
     }
 
-    if (enableAbiSplits) {
-        splits {
-            abi {
-                isEnable = true
-                reset()
-                include("arm64-v8a", "x86_64")
-                isUniversalApk = false
-            }
+    splits {
+        abi {
+            isEnable = enableAbiSplits
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = true
         }
     }
 

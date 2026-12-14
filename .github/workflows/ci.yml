@@ -76,7 +76,7 @@ jobs:
 
       - name: Run Android unit tests & assemble debug APK
         env:
-          GATOLANA_WORKER_BASE_URL: ${{ vars.GATOLANA_WORKER_BASE_URL || 'https://gatolana-worker.workers.dev' }}
+          GATOLANA_WORKER_BASE_URL: ${{ vars.GATOLANA_WORKER_BASE_URL || 'https://gatolana-worker.hiehie3829.workers.dev' }}
         run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
 
       - name: Verify debug APK contains zero secrets
@@ -124,7 +124,7 @@ jobs:
       - name: Assemble signed ABI-split release APKs (arm64-v8a & x86_64)
         if: steps.release_check.outputs.enabled == 'true' && (github.event_name != 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.build_release == true)
         env:
-          GATOLANA_WORKER_BASE_URL: ${{ vars.GATOLANA_WORKER_BASE_URL || 'https://gatolana-worker.workers.dev' }}
+          GATOLANA_WORKER_BASE_URL: ${{ vars.GATOLANA_WORKER_BASE_URL || 'https://gatolana-worker.hiehie3829.workers.dev' }}
           GATOLANA_KEYSTORE_PATH: ${{ runner.temp }}/gatolana-release.jks
           GATOLANA_KEYSTORE_PASSWORD: ${{ secrets.GATOLANA_KEYSTORE_PASSWORD }}
           GATOLANA_KEY_ALIAS: ${{ secrets.GATOLANA_KEY_ALIAS }}
