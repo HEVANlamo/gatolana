@@ -7,14 +7,20 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.History
@@ -27,6 +33,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -78,7 +85,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+        )
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -243,7 +259,11 @@ fun GatolanaNavigationHost(
 ) {
     Scaffold(
         containerColor = SunlitPalette.Canvas,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        contentWindowInsets = if (state.isQrScannerOpen) {
+            WindowInsets(0, 0, 0, 0)
+        } else {
+            WindowInsets.safeDrawing
+        },
         bottomBar = {
             if (!state.isQrScannerOpen) {
                 GatolanaBottomBar(
@@ -390,11 +410,21 @@ private fun GatolanaBottomBar(
     currentDestination: AppDestination,
     onSelectDestination: (AppDestination) -> Unit,
 ) {
-    HorizontalDivider(color = SunlitPalette.Border, thickness = 1.dp)
-    NavigationBar(
-        containerColor = SunlitPalette.Surface,
-        tonalElevation = 0.dp,
-    ) {
+    Surface(color = SunlitPalette.Surface) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+        ) {
+            HorizontalDivider(color = SunlitPalette.Border, thickness = 1.dp)
+            NavigationBar(
+                containerColor = SunlitPalette.Surface,
+                tonalElevation = 0.dp,
+                windowInsets = WindowInsets(0, 0, 0, 0),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp),
+            ) {
         val itemColors = NavigationBarItemDefaults.colors(
             selectedIconColor = SunlitPalette.Action,
             selectedTextColor = SunlitPalette.Action,
@@ -430,6 +460,8 @@ private fun GatolanaBottomBar(
             label = { Text("History", style = MaterialTheme.typography.labelSmall) },
             colors = itemColors,
         )
+            }
+        }
     }
 }
 
