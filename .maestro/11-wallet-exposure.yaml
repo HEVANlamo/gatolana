@@ -1,0 +1,13 @@
+appId: app.gatolana.mobile
+---
+# Gatolana v2.1 — Wallet Exposure Scanner Flow
+# Launches Gatolana, locates the Wallet Exposure card on Home, and verifies
+# active delegate / Token-2022 exposure summary and CoinGecko attribution
+# (or wallet-connect prompt when no wallet is connected yet).
+- launchApp
+- assertVisible: "Gatolana"
+- scrollUntilVisible:
+    element: ".*Wallet exposure.*"
+    direction: DOWN
+- assertVisible: ".*Wallet exposure.*"
+- assertVisible: ".*(Balance exposed|Connect wallet|Active delegates|Scan).*"

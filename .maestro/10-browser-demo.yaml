@@ -1,0 +1,25 @@
+appId: app.gatolana.mobile
+---
+# Gatolana v2.1 — Embedded Web3 Browser & Demo dApp Flow
+# Opens the native-first Web3 browser, verifies hostname-only privacy controls,
+# launches the local Devnet Demo dApp (WebViewAssetLoader), and verifies
+# read-only risk demo access without invoking MWA signing on risk fixtures.
+- launchApp
+- tapOn: "Browser"
+- assertVisible: "Quick access"
+- assertVisible: "Demo dApp"
+- assertVisible: "Save browsing history"
+- assertVisible: "Try demo →"
+- tapOn: "Demo dApp"
+- extendedWaitUntil:
+    visible: "Gatolana Devnet dApp"
+    timeout: 10000
+- assertVisible: "Demo · Devnet"
+- assertVisible: "1. Connect Wallet"
+- assertVisible: "2. Sign Harmless Message"
+- assertVisible: "3. Send 0.0001 SOL Self-Transfer (Devnet)"
+- back
+- tapOn: "Try demo →"
+- extendedWaitUntil:
+    visible: ".*(Unlimited|Phishing|Blind|Fake token).*"
+    timeout: 10000

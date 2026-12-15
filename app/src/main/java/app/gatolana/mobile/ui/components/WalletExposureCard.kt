@@ -1,0 +1,863 @@
+package app.gatolana.mobile.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.gatolana.mobile.data.CoinGeckoAttribution
+import app.gatolana.mobile.data.GatolanaContract
+import app.gatolana.mobile.data.SolanaCluster
+import app.gatolana.mobile.ui.theme.SunlitMonoStyle
+import app.gatolana.mobile.ui.theme.SunlitPalette
+
+data class ExposedTokenRowUi(
+    val tokenAccount: String,
+    val mint: String,
+    val symbol: String,
+    val balanceUi: String,
+    val balanceUsd: Double? = null,
+    val exposedUsd: Double? = null,
+    val isUnlimitedDelegate: Boolean = false,
+    val delegateAddress: String? = null,
+    val delegatedAmountUi: String? = null,
+    val hasPermanentDelegate: Boolean = false,
+    val permanentDelegateAddress: String? = null,
+    val isToken2022: Boolean = false,
+    val canRevoke: Boolean = !delegateAddress.isNullOrBlank(),
+    val isRevoking: Boolean = false,
+) {
+    val hasActiveDelegate: Boolean
+        get() = !delegateAddress.isNullOrBlank()
+}
+
+data class WalletExposureUiState(
+    val isWalletConnected: Boolean = false,
+    val isLoading: Boolean = false,
+    val cluster: SolanaCluster = SolanaCluster.DEVNET,
+    val portfolioUsd: Double? = null,
+    val hasUnpricedAssets: Boolean = false,
+    val activeDelegateCount: Int = 0,
+    val permanentDelegateCount: Int = 0,
+    val balanceExposedUsd: Double? = null,
+    val tokenRows: List<ExposedTokenRowUi> = emptyList(),
+    val errorMessage: String? = null,
+    val attribution: CoinGeckoAttribution = CoinGeckoAttribution(),
+    val dataTier: String? = null,
+)
+
+@Composable
+fun WalletExposureCard(
+    state: WalletExposureUiState,
+    onRevokeDelegate: (ExposedTokenRowUi) -> Unit,
+    modifier: Modifier = Modifier,
+    onReviewPermissions: (() -> Unit)? = null,
+    onRefresh: (() -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    var showPermissionsSheet by remember { mutableStateOf(false) }
+
+    val hasExposureRisk = state.activeDelegateCount > 0 || state.permanentDelegateCount > 0
+
+    if (showPermissionsSheet) {
+        WalletPermissionsModalSheet(
+            state = state,
+            onDismiss = { showPermissionsSheet = false },
+            onRevokeDelegate = onRevokeDelegate,
+            onOpenUrl = onOpenUrl,
+        )
+    }
+
+    SunlitCard(
+        modifier = modifier,
+        borderColor = if (hasExposureRisk) {
+            SunlitPalette.Critical.copy(alpha = 0.40f)
+        } else {
+            SunlitPalette.Border
+        },
+    ) {
+        SunlitSectionHeader(
+            title = "Wallet exposure",
+            icon = Icons.Rounded.Security,
+            iconTint = if (hasExposureRisk) SunlitPalette.Critical else SunlitPalette.Action,
+            trailing = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (onRefresh != null && state.isWalletConnected) {
+                        IconButton(
+                            onClick = onRefresh,
+                            enabled = !state.isLoading,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            if (state.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = SunlitPalette.Action,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh wallet exposure",
+                                    tint = SunlitPalette.TextPrimary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                    ClusterBadge(cluster = state.cluster)
+                }
+            },
+        )
+
+        if (!state.isWalletConnected) {
+            Text(
+                text = "Connect a wallet to check portfolio value, active SPL delegates, and Token-2022 permissions.",
+                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+            )
+            return@SunlitCard
+        }
+
+        if (state.isLoading && state.tokenRows.isEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(vertical = 4.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = SunlitPalette.Action,
+                )
+                Text(
+                    text = "Scanning token accounts and delegates...",
+                    style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                )
+            }
+            return@SunlitCard
+        }
+
+        if (!state.errorMessage.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = SunlitPalette.WarningSoft,
+                border = BorderStroke(1.dp, SunlitPalette.Warning.copy(alpha = 0.30f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = SunlitPalette.Warning,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = state.errorMessage,
+                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Warning),
+                    )
+                }
+            }
+        }
+
+        // 3-Metric Summary Row: Portfolio | Active delegates | Balance exposed
+        val portfolioDisplay = when {
+            state.portfolioUsd != null -> formatUsdPrice(state.portfolioUsd)
+            state.tokenRows.isEmpty() && !state.hasUnpricedAssets -> "$0.00"
+            else -> "Price unavailable"
+        }
+        val exposedDisplay = when {
+            state.balanceExposedUsd != null -> formatUsdPrice(state.balanceExposedUsd)
+            !hasExposureRisk -> "$0.00"
+            else -> "Price unavailable"
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ExposureSummaryTile(
+                label = "Portfolio",
+                value = portfolioDisplay,
+                valueColor = if (state.portfolioUsd == null && state.tokenRows.isNotEmpty()) {
+                    SunlitPalette.Warning
+                } else {
+                    SunlitPalette.TextPrimary
+                },
+                containerColor = SunlitPalette.SurfaceSubtle,
+                borderColor = SunlitPalette.Border,
+                modifier = Modifier.weight(1f),
+            )
+            ExposureSummaryTile(
+                label = "Active delegates",
+                value = state.activeDelegateCount.toString(),
+                valueColor = if (state.activeDelegateCount > 0) {
+                    SunlitPalette.Critical
+                } else {
+                    SunlitPalette.Positive
+                },
+                containerColor = if (state.activeDelegateCount > 0) {
+                    SunlitPalette.CriticalSoft
+                } else {
+                    SunlitPalette.SurfaceSubtle
+                },
+                borderColor = if (state.activeDelegateCount > 0) {
+                    SunlitPalette.Critical.copy(alpha = 0.30f)
+                } else {
+                    SunlitPalette.Border
+                },
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (hasExposureRisk) SunlitPalette.CriticalSoft else SunlitPalette.PositiveSoft,
+            border = BorderStroke(
+                1.dp,
+                if (hasExposureRisk) SunlitPalette.Critical.copy(alpha = 0.35f) else SunlitPalette.Positive.copy(alpha = 0.25f),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Balance exposed",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = if (hasExposureRisk) SunlitPalette.Critical else SunlitPalette.Positive,
+                        ),
+                    )
+                    Text(
+                        text = exposedDisplay,
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            color = when {
+                                hasExposureRisk && state.balanceExposedUsd == null -> SunlitPalette.Warning
+                                hasExposureRisk -> SunlitPalette.Critical
+                                else -> SunlitPalette.Positive
+                            },
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
+
+                if (state.permanentDelegateCount > 0) {
+                    SunlitPillBadge(
+                        text = "${state.permanentDelegateCount} Token-2022",
+                        textColor = SunlitPalette.Warning,
+                        containerColor = SunlitPalette.WarningSoft,
+                    )
+                } else if (!hasExposureRisk) {
+                    SunlitPillBadge(
+                        text = "No delegates",
+                        textColor = SunlitPalette.Positive,
+                        containerColor = SunlitPalette.Surface,
+                        icon = Icons.Rounded.VerifiedUser,
+                    )
+                }
+            }
+        }
+
+        // Token Rows Preview (prioritize delegated accounts, then highest value)
+        val previewRows = remember(state.tokenRows) {
+            state.tokenRows
+                .sortedWith(
+                    compareByDescending<ExposedTokenRowUi> { it.hasActiveDelegate }
+                        .thenByDescending { it.hasPermanentDelegate }
+                        .thenByDescending { it.balanceUsd ?: -1.0 },
+                )
+                .take(4)
+        }
+
+        if (previewRows.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = SunlitPalette.SurfaceSubtle,
+                border = BorderStroke(1.dp, SunlitPalette.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    previewRows.forEachIndexed { idx, row ->
+                        if (idx > 0) {
+                            HorizontalDivider(color = SunlitPalette.Border)
+                        }
+                        ExposureTokenCompactRow(row = row)
+                    }
+                    if (state.tokenRows.size > previewRows.size) {
+                        Text(
+                            text = "+${state.tokenRows.size - previewRows.size} more token accounts",
+                            style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Clickable CoinGecko attribution row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        val url = state.attribution.url.ifBlank { GatolanaContract.COINGECKO_ATTRIBUTION_URL }
+                        openExternalUrlSafely(context, uriHandler, url, onOpenUrl)
+                    }
+                    .padding(vertical = 2.dp),
+            ) {
+                Text(
+                    text = "Data by CoinGecko",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = SunlitPalette.Action,
+                        textDecoration = TextDecoration.Underline,
+                    ),
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = "Open CoinGecko",
+                    tint = SunlitPalette.Action,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            if (state.hasUnpricedAssets) {
+                Text(
+                    text = "Some tokens unpriced",
+                    style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.Warning),
+                )
+            }
+        }
+
+        // Action Button: [ Review permissions ]
+        val openModal = {
+            if (onReviewPermissions != null) {
+                onReviewPermissions()
+            } else {
+                showPermissionsSheet = true
+            }
+        }
+
+        if (hasExposureRisk) {
+            Button(
+                onClick = openModal,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(vertical = 12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SunlitPalette.Action,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Text(
+                    text = "Review permissions",
+                    style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                )
+            }
+        } else {
+            OutlinedButton(
+                onClick = openModal,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(vertical = 12.dp),
+                border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+            ) {
+                Text(
+                    text = "Review permissions",
+                    style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExposureSummaryTile(
+    label: String,
+    value: String,
+    valueColor: Color,
+    containerColor: Color,
+    borderColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = valueColor,
+                    fontWeight = FontWeight.Bold,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExposureTokenCompactRow(row: ExposedTokenRowUi) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = row.symbol.ifBlank { truncateAddress(row.mint, 4, 4) },
+                    style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (row.hasActiveDelegate) {
+                    SunlitPillBadge(
+                        text = if (row.isUnlimitedDelegate) "Unlimited" else "Delegate",
+                        textColor = SunlitPalette.Critical,
+                        containerColor = SunlitPalette.CriticalSoft,
+                    )
+                } else if (row.hasPermanentDelegate) {
+                    SunlitPillBadge(
+                        text = "Permanent delegate",
+                        textColor = SunlitPalette.Warning,
+                        containerColor = SunlitPalette.WarningSoft,
+                    )
+                }
+            }
+            Text(
+                text = "${row.balanceUi} ${row.symbol}",
+                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Text(
+            text = row.balanceUsd?.let(::formatUsdPrice) ?: "Price unavailable",
+            style = MaterialTheme.typography.labelMedium.copy(
+                color = if (row.balanceUsd != null) SunlitPalette.TextPrimary else SunlitPalette.Warning,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Permissions Modal Sheet with [ Revoke ] per Active Delegate
+// -----------------------------------------------------------------------------
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WalletPermissionsModalSheet(
+    state: WalletExposureUiState,
+    onDismiss: () -> Unit,
+    onRevokeDelegate: (ExposedTokenRowUi) -> Unit,
+    onOpenUrl: ((String) -> Unit)? = null,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val revocableDelegates = remember(state.tokenRows) {
+        state.tokenRows.filter { it.hasActiveDelegate }
+    }
+    val permanentDelegates = remember(state.tokenRows) {
+        state.tokenRows.filter { it.hasPermanentDelegate }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SunlitPalette.Surface,
+        scrimColor = Color(0x66111827),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(
+                width = 36.dp,
+                height = 4.dp,
+                color = SunlitPalette.BorderStrong,
+            )
+        },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Sheet Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Wallet permissions",
+                        style = MaterialTheme.typography.titleLarge.copy(color = SunlitPalette.TextPrimary),
+                    )
+                    Text(
+                        text = "${state.activeDelegateCount} active delegate(s)",
+                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                    )
+                }
+                ClusterBadge(cluster = state.cluster)
+            }
+
+            HorizontalDivider(color = SunlitPalette.Border)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (revocableDelegates.isEmpty() && permanentDelegates.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SunlitPalette.PositiveSoft,
+                        border = BorderStroke(1.dp, SunlitPalette.Positive.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = SunlitPalette.Positive,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "No active SPL token delegates or Token-2022 permanent delegates detected on this wallet.",
+                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Positive),
+                            )
+                        }
+                    }
+                }
+
+                if (revocableDelegates.isNotEmpty()) {
+                    Text(
+                        text = "Active SPL delegates",
+                        style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                    )
+                    revocableDelegates.forEach { row ->
+                        DelegatePermissionCard(
+                            row = row,
+                            onRevoke = { onRevokeDelegate(row) },
+                        )
+                    }
+                }
+
+                if (permanentDelegates.isNotEmpty()) {
+                    Text(
+                        text = "Existing Token-2022 mint permissions",
+                        style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                    )
+                    permanentDelegates.forEach { row ->
+                        PermanentDelegateInfoCard(row = row)
+                    }
+                }
+
+                CoinGeckoAttributionBadge(
+                    attribution = state.attribution,
+                    dataTier = state.dataTier,
+                    onOpenUrl = onOpenUrl,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(vertical = 12.dp),
+                border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+            ) {
+                Text(
+                    text = "Close",
+                    style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DelegatePermissionCard(
+    row: ExposedTokenRowUi,
+    onRevoke: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = SunlitPalette.CriticalSoft,
+        border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = SunlitPalette.Critical,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "${row.symbol.ifBlank { truncateAddress(row.mint, 4, 4) }} · ${row.balanceUi}",
+                        style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                SunlitPillBadge(
+                    text = if (row.isUnlimitedDelegate) "Unlimited" else (row.delegatedAmountUi ?: "Delegated"),
+                    textColor = SunlitPalette.Critical,
+                    containerColor = SunlitPalette.Surface,
+                    borderColor = SunlitPalette.Critical.copy(alpha = 0.35f),
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = SunlitPalette.Surface,
+                border = BorderStroke(1.dp, SunlitPalette.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    row.delegateAddress?.takeIf { it.isNotBlank() }?.let { delegate ->
+                        CopyableAddressRow(label = "Delegate", address = delegate)
+                    }
+                    HorizontalDivider(color = SunlitPalette.Border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Balance exposed",
+                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                        )
+                        Text(
+                            text = row.exposedUsd?.let(::formatUsdPrice) ?: "Price unavailable",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = if (row.exposedUsd != null) SunlitPalette.Critical else SunlitPalette.Warning,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Token account",
+                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                        )
+                        Text(
+                            text = truncateAddress(row.tokenAccount, 6, 4),
+                            style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
+                        )
+                    }
+                }
+            }
+
+            Button(
+                onClick = onRevoke,
+                enabled = row.canRevoke && !row.isRevoking,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SunlitPalette.Critical,
+                    contentColor = Color.White,
+                    disabledContainerColor = SunlitPalette.Border,
+                    disabledContentColor = SunlitPalette.TextSecondary,
+                ),
+            ) {
+                if (row.isRevoking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = SunlitPalette.TextSecondary,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Preparing revoke...",
+                        style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextSecondary),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Block,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Revoke",
+                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermanentDelegateInfoCard(row: ExposedTokenRowUi) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = SunlitPalette.WarningSoft,
+        border = BorderStroke(1.dp, SunlitPalette.Warning.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${row.symbol.ifBlank { truncateAddress(row.mint, 4, 4) }} · ${row.balanceUi}",
+                    style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                )
+                SunlitPillBadge(
+                    text = "Token-2022",
+                    textColor = SunlitPalette.Warning,
+                    containerColor = SunlitPalette.Surface,
+                )
+            }
+            Text(
+                text = "Mint-level Permanent Delegate set by the token issuer. This permission cannot be revoked by token holders.",
+                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+            )
+            row.permanentDelegateAddress?.takeIf { it.isNotBlank() }?.let { addr ->
+                CopyableAddressRow(label = "Permanent delegate", address = addr)
+            }
+        }
+    }
+}

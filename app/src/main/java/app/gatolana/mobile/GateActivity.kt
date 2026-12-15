@@ -72,6 +72,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.gatolana.mobile.browser.DomainRiskLabel
+import app.gatolana.mobile.browser.DomainStatusBadge
+import app.gatolana.mobile.browser.TokenIdentityMismatchCard
+import app.gatolana.mobile.browser.TokenIdentityMismatchInfo
 import app.gatolana.mobile.data.ApiResult
 import app.gatolana.mobile.data.AssetChangeDirection
 import app.gatolana.mobile.data.AssetChangeItem
@@ -92,6 +96,9 @@ import app.gatolana.mobile.data.SolanaRpcClient
 import app.gatolana.mobile.data.SubmissionState
 import app.gatolana.mobile.data.TokenReviewResponse
 import app.gatolana.mobile.data.wireName
+import app.gatolana.mobile.security.DomainAnalysisResult
+import app.gatolana.mobile.security.DomainTrustLabel
+import app.gatolana.mobile.security.LocalDomainAnalyzer
 import app.gatolana.mobile.solana.review.AssetChangeAnalyzer
 import app.gatolana.mobile.solana.review.InstructionResolver
 import app.gatolana.mobile.solana.review.MintPermissionSnapshot
@@ -101,6 +108,7 @@ import app.gatolana.mobile.solana.squads.SquadsAddressTableLookup
 import app.gatolana.mobile.solana.squads.SquadsCompiledInstruction
 import app.gatolana.mobile.solana.wire.DecodedWireEnvelope
 import app.gatolana.mobile.solana.wire.VersionedMessageDecoder
+import app.gatolana.mobile.ui.components.GatolanaSymbolCanvas
 import app.gatolana.mobile.ui.theme.SunlitPalette
 import app.gatolana.mobile.ui.theme.SunlitTheme
 import app.gatolana.mobile.wallet.IndependentVerificationGate
@@ -277,6 +285,10 @@ private sealed interface GateSheetState {
     ) : GateSheetState
     data class RawTxReady(
         val preview: DecodedRawTxPreview,
+    ) : GateSheetState
+    data class WebsiteReady(
+        val target: GateTarget.WebsiteCheck,
+        val analysis: DomainAnalysisResult,
     ) : GateSheetState
     data class Error(
         val title: String,
@@ -461,6 +473,7 @@ class GateActivity : ComponentActivity() {
         is GateTarget.SquadsProposal -> "Loading proposal on-chain…"
         is GateTarget.SolanaPayRequest -> "Checking payment request…"
         is GateTarget.RawTransactionReview -> "Decoding transaction…"
+        is GateTarget.WebsiteCheck -> "Checking website domain…"
         else -> "Checking input…"
     }
 
@@ -519,6 +532,14 @@ class GateActivity : ComponentActivity() {
 
             is GateTarget.RawTransactionReview -> analyzeRawTransaction(target)
 
+            is GateTarget.WebsiteCheck -> {
+                val analysis = target.analysis ?: LocalDomainAnalyzer.analyze(target.url)
+                GateSheetState.WebsiteReady(
+                    target = target,
+                    analysis = analysis,
+                )
+            }
+
             is GateTarget.Unsupported -> GateSheetState.Error(
                 title = "Unsupported link or input",
                 message = target.reason,
@@ -569,6 +590,10 @@ class GateActivity : ComponentActivity() {
         val platformLabel = when (poolTarget.dex.lowercase()) {
             "dexscreener" -> "dexscreener.com"
             "geckoterminal" -> "geckoterminal.com"
+            "raydium" -> "raydium.io"
+            "axiom" -> "axiom.trade"
+            "photon" -> "photon-sol.tinyastro.io"
+            "gmgn" -> "gmgn.ai"
             else -> poolTarget.dex
         }
 
@@ -1505,10 +1530,12 @@ private fun GateModalBottomSheet(
         is GateSheetState.ProposalReady -> state.preview?.headline ?: "Proposal #${state.target.transactionIndex}"
         is GateSheetState.SolanaPayReady -> state.target.label?.takeIf { it.isNotBlank() } ?: "Payment request"
         is GateSheetState.RawTxReady -> "Transaction review"
+        is GateSheetState.WebsiteReady -> state.analysis.normalizedHost.ifBlank { "Website check" }
         is GateSheetState.Loading -> when (target) {
             is GateTarget.TokenInspection, is GateTarget.PoolUrlTarget -> "Token review"
             is GateTarget.SolanaPayRequest -> "Payment request"
             is GateTarget.RawTransactionReview, is GateTarget.SquadsProposal -> "Transaction review"
+            is GateTarget.WebsiteCheck -> "Website check"
             else -> "Gatolana"
         }
         is GateSheetState.Error -> "Gatolana"
@@ -1555,43 +1582,53 @@ private fun GateModalBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(
+                Row(
                     modifier = Modifier
                         .weight(1f)
                         .padding(end = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = headerTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = GateColors.PrimaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    GatolanaSymbolCanvas(
+                        modifier = Modifier.size(24.dp),
+                        contentDescription = null,
                     )
-                    if (headerSubAddress != null) {
-                        var copied by remember(headerSubAddress) { mutableStateOf(false) }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.clickable {
-                                copied = copyToClipboard(context, "Solana address", headerSubAddress)
-                            },
-                        ) {
-                            Text(
-                                text = if (copied) "Copied" else truncateShort(headerSubAddress),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = if (copied) GateColors.Positive else GateColors.SecondaryText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Icon(
-                                imageVector = if (copied) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
-                                contentDescription = "Copy address",
-                                tint = if (copied) GateColors.Positive else GateColors.SecondaryText,
-                                modifier = Modifier.size(12.dp),
-                            )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = headerTitle,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = GateColors.PrimaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (headerSubAddress != null) {
+                            var copied by remember(headerSubAddress) { mutableStateOf(false) }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.clickable {
+                                    copied = copyToClipboard(context, "Solana address", headerSubAddress)
+                                },
+                            ) {
+                                Text(
+                                    text = if (copied) "Copied" else truncateShort(headerSubAddress),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (copied) GateColors.Positive else GateColors.SecondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = if (copied) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy address",
+                                    tint = if (copied) GateColors.Positive else GateColors.SecondaryText,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1646,6 +1683,12 @@ private fun GateModalBottomSheet(
                     is GateSheetState.RawTxReady -> {
                         RawTxReviewContent(
                             preview = state.preview,
+                        )
+                    }
+
+                    is GateSheetState.WebsiteReady -> {
+                        WebsiteCheckContent(
+                            analysis = state.analysis,
                         )
                     }
 
@@ -1853,6 +1896,21 @@ private fun TokenReviewCompactContent(
             "DEFAULT_ACCOUNT_STATE_FROZEN",
             "NON_TRANSFERABLE",
         ) || it.severity == RiskSeverity.CRITICAL
+    }
+
+    val tokenMismatch = remember(review.mint, mq.symbol, mq.name, mq.largestPoolLiquidityUsd, mq.poolAgeDays, review.cluster) {
+        detectGateTokenIdentityMismatch(
+            mint = review.mint,
+            symbol = mq.symbol,
+            name = mq.name,
+            cluster = review.cluster,
+            poolLiquidityUsd = mq.largestPoolLiquidityUsd,
+            poolAgeDays = mq.poolAgeDays,
+        )
+    }
+
+    if (tokenMismatch != null) {
+        TokenIdentityMismatchCard(info = tokenMismatch)
     }
 
     // 1. Price + 24h change row
@@ -2236,6 +2294,22 @@ private fun SolanaPayReviewContent(
         }
     }
 
+    if (tokenReview != null) {
+        val payMismatch = remember(tokenReview.mint, tokenReview.marketQuality.symbol, tokenReview.marketQuality.name, tokenReview.cluster) {
+            detectGateTokenIdentityMismatch(
+                mint = tokenReview.mint,
+                symbol = tokenReview.marketQuality.symbol,
+                name = tokenReview.marketQuality.name,
+                cluster = tokenReview.cluster,
+                poolLiquidityUsd = tokenReview.marketQuality.largestPoolLiquidityUsd,
+                poolAgeDays = tokenReview.marketQuality.poolAgeDays,
+            )
+        }
+        if (payMismatch != null) {
+            TokenIdentityMismatchCard(info = payMismatch)
+        }
+    }
+
     if (tokenReview != null && tokenReview.existingTokenPermissions.isNotEmpty()) {
         PermissionRiskListCard(
             title = "Existing token permissions",
@@ -2487,6 +2561,41 @@ private fun GateActionBar(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         when {
+            // Blocklisted website -> Go back primary (never default to continuing)
+            state is GateSheetState.WebsiteReady && state.analysis.trustLabel == DomainTrustLabel.BLOCKLISTED -> {
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = GateColors.Critical),
+                ) {
+                    Text("Go back", color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }
+
+            // Website check (SUSPICIOUS / UNKNOWN / KNOWN_DOMAIN) -> Go back + Open in browser / Continue
+            state is GateSheetState.WebsiteReady -> {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, GateColors.BorderStrong),
+                ) {
+                    Text("Go back", color = GateColors.PrimaryText, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = { onContinueToWebsite(state.target.url) },
+                    modifier = Modifier.weight(1.45f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.analysis.trustLabel == DomainTrustLabel.SUSPICIOUS) {
+                            GateColors.Warning
+                        } else {
+                            GateColors.Action
+                        },
+                    ),
+                ) {
+                    Text("Continue to website", color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }
+
             // LINK_CLICK -> Cancel + Continue to website (always available for valid http(s) links)
             invocationSource == GateInvocationSource.LINK_CLICK && httpOriginalUrl != null -> {
                 OutlinedButton(
@@ -2684,4 +2793,177 @@ private fun copyToClipboard(context: Context, label: String, text: String): Bool
         manager.setPrimaryClip(ClipData.newPlainText(label, text))
         true
     }.getOrDefault(false)
+}
+
+@Composable
+private fun WebsiteCheckContent(
+    analysis: DomainAnalysisResult,
+) {
+    val riskLabel = when (analysis.trustLabel) {
+        DomainTrustLabel.KNOWN_DOMAIN -> DomainRiskLabel.KNOWN_DOMAIN
+        DomainTrustLabel.UNKNOWN -> DomainRiskLabel.UNKNOWN
+        DomainTrustLabel.SUSPICIOUS -> DomainRiskLabel.SUSPICIOUS
+        DomainTrustLabel.BLOCKLISTED -> DomainRiskLabel.BLOCKLISTED
+    }
+    val cardBg = when (analysis.trustLabel) {
+        DomainTrustLabel.BLOCKLISTED -> GateColors.CriticalSoft
+        DomainTrustLabel.SUSPICIOUS -> GateColors.WarningSoft
+        else -> GateColors.SurfaceSubtle
+    }
+    val cardBorder = when (analysis.trustLabel) {
+        DomainTrustLabel.BLOCKLISTED -> GateColors.Critical.copy(alpha = 0.35f)
+        DomainTrustLabel.SUSPICIOUS -> GateColors.Warning.copy(alpha = 0.35f)
+        else -> GateColors.Border
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DomainStatusBadge(label = riskLabel)
+        analysis.resemblesKnownDomain?.let { lookalike ->
+            Text(
+                text = "Looks like $lookalike",
+                style = MaterialTheme.typography.labelSmall,
+                color = GateColors.Warning,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, cardBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = analysis.summary,
+                style = MaterialTheme.typography.bodyMedium,
+                color = GateColors.PrimaryText,
+            )
+            analysis.reasons.take(4).forEach { reason ->
+                Text(
+                    text = "• $reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (analysis.trustLabel == DomainTrustLabel.BLOCKLISTED) {
+                        GateColors.Critical
+                    } else {
+                        GateColors.SecondaryText
+                    },
+                )
+            }
+        }
+    }
+}
+
+private data class CanonicalSolanaToken(
+    val symbol: String,
+    val canonicalMint: String,
+    val aliases: Set<String>,
+)
+
+private val GATE_CANONICAL_TOKENS: List<CanonicalSolanaToken> = listOf(
+    CanonicalSolanaToken("USDC", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", setOf("usdc", "usdcoin", "usdcsol")),
+    CanonicalSolanaToken("USDT", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", setOf("usdt", "tether", "tetherusd")),
+    CanonicalSolanaToken("SOL", "So11111111111111111111111111111111111111112", setOf("sol", "wsol", "solana", "wrappedsol")),
+    CanonicalSolanaToken("JUP", "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", setOf("jup", "jupiter")),
+    CanonicalSolanaToken("BONK", "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", setOf("bonk")),
+    CanonicalSolanaToken("WIF", "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", setOf("wif", "dogwifhat")),
+    CanonicalSolanaToken("PYUSD", "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", setOf("pyusd", "paypalusd")),
+    CanonicalSolanaToken("SKR", "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3", setOf("skr", "seeker")),
+    CanonicalSolanaToken("JLP", "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4", setOf("jlp", "jupiterperpslp")),
+    CanonicalSolanaToken("mSOL", "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", setOf("msol", "marinadesol")),
+    CanonicalSolanaToken("jitoSOL", "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", setOf("jitosol")),
+    CanonicalSolanaToken("RAY", "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R", setOf("ray", "raydium")),
+    CanonicalSolanaToken("ORCA", "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE", setOf("orca")),
+    CanonicalSolanaToken("POPCAT", "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", setOf("popcat")),
+    CanonicalSolanaToken("FARTCOIN", "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump", setOf("fartcoin")),
+    CanonicalSolanaToken("TRUMP", "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", setOf("trump", "officialtrump")),
+    CanonicalSolanaToken("PENGU", "2zMMhcVQEXDtdEjfvsSR7Sjdv7oE41J38s9p6X22pump", setOf("pengu", "pudgypenguins")),
+    CanonicalSolanaToken("WBTC", "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh", setOf("wbtc", "wrappedbtc", "wrappedbitcoin")),
+    CanonicalSolanaToken("WETH", "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs", setOf("weth", "wrappedeth", "wrappedether")),
+)
+
+private val GATE_HOMOGLYPH_MAP: Map<Char, Char> = mapOf(
+    '\u0430' to 'a', '\u0410' to 'a',
+    '\u0435' to 'e', '\u0415' to 'e',
+    '\u043E' to 'o', '\u041E' to 'o',
+    '\u0440' to 'p', '\u0420' to 'p',
+    '\u0441' to 'c', '\u0421' to 'c',
+    '\u0445' to 'x', '\u0425' to 'x',
+    '\u0443' to 'y', '\u0423' to 'y',
+    '\u0456' to 'i', '\u0406' to 'i',
+    '\u0455' to 's', '\u0405' to 's',
+    '\u043A' to 'k', '\u041A' to 'k',
+    '\u043C' to 'm', '\u041C' to 'm',
+    '\u0442' to 't', '\u0422' to 't',
+    '\u043D' to 'h', '\u041D' to 'h',
+    '\u0432' to 'b', '\u0412' to 'b',
+    '\u03B1' to 'a', '\u03B5' to 'e', '\u03BF' to 'o', '\u03C1' to 'p', '\u03BA' to 'k', '\u03C4' to 't',
+    '0' to 'o', '1' to 'l', '3' to 'e', '4' to 'a', '5' to 's',
+)
+
+private fun normalizeTokenIdentityLabel(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        // Strip zero-width & format characters
+        if (ch == '\u200B' || ch == '\u200C' || ch == '\u200D' || ch == '\uFEFF' || ch == '\u00AD') {
+            continue
+        }
+        val mapped = GATE_HOMOGLYPH_MAP[ch] ?: ch.lowercaseChar()
+        if (mapped in 'a'..'z' || mapped in '0'..'9') {
+            sb.append(mapped)
+        }
+    }
+    return sb.toString()
+}
+
+private fun detectGateTokenIdentityMismatch(
+    mint: String,
+    symbol: String?,
+    name: String?,
+    cluster: SolanaCluster,
+    poolLiquidityUsd: Double?,
+    poolAgeDays: Double?,
+): TokenIdentityMismatchInfo? {
+    if (cluster != SolanaCluster.MAINNET_BETA) return null
+    val cleanMint = mint.trim()
+    val normSymbol = normalizeTokenIdentityLabel(symbol)
+    val normName = normalizeTokenIdentityLabel(name)
+    if (normSymbol.isEmpty() && normName.isEmpty()) return null
+
+    val matched = GATE_CANONICAL_TOKENS.firstOrNull { entry ->
+        (normSymbol.isNotEmpty() && normSymbol in entry.aliases) ||
+            (normName.isNotEmpty() && normName in entry.aliases)
+    } ?: return null
+
+    if (matched.canonicalMint == cleanMint) return null
+
+    val reasons = buildList {
+        add("Token metadata matches ${matched.symbol}, but mint address does not match the canonical ${matched.symbol} mint.")
+        if (symbol != null && symbol.any { it in GATE_HOMOGLYPH_MAP || it == '\u200B' || it == '\u200C' || it == '\u200D' || it == '\uFEFF' }) {
+            add("Symbol contains lookalike or invisible characters.")
+        }
+        if (poolLiquidityUsd != null && poolLiquidityUsd < 25_000.0) {
+            add("Low pool liquidity (${formatCompactUsd(poolLiquidityUsd)}) compared to canonical ${matched.symbol}.")
+        }
+    }
+
+    return TokenIdentityMismatchInfo(
+        claimedSymbol = symbol?.takeIf { it.isNotBlank() } ?: matched.symbol,
+        claimedName = name?.takeIf { it.isNotBlank() },
+        expectedMint = matched.canonicalMint,
+        receivedMint = cleanMint,
+        poolLiquidityUsd = poolLiquidityUsd,
+        poolAgeDays = poolAgeDays,
+        reasons = reasons,
+    )
 }

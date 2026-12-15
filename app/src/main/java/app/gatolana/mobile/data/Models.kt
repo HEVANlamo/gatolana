@@ -20,6 +20,12 @@ object GatolanaContract {
         "birdeye.so",
         "jup.ag",
         "geckoterminal.com",
+        "gmgn.ai",
+        "raydium.io",
+        "rugcheck.xyz",
+        "explorer.solana.com",
+        "axiom.trade",
+        "photon-sol.tinyastro.io",
     )
 }
 

@@ -11,19 +11,32 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.HorizontalDivider
@@ -37,9 +50,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.gatolana.mobile.browser.BrowserFirewallController
+import app.gatolana.mobile.browser.DomainRiskLabel
+import app.gatolana.mobile.browser.ProtectedBrowserScreen
 import app.gatolana.mobile.data.ActiveReviewKind
 import app.gatolana.mobile.data.AppDestination
 import app.gatolana.mobile.data.AppUiState
@@ -48,9 +72,15 @@ import app.gatolana.mobile.data.HistoryEntry
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SubmissionState
 import app.gatolana.mobile.data.VoteAction
+import app.gatolana.mobile.ui.components.ExposedTokenRowUi
+import app.gatolana.mobile.ui.components.GatolanaLaunchOverlay
+import app.gatolana.mobile.ui.components.GatolanaSymbolCanvas
+import app.gatolana.mobile.ui.components.LaunchIntroPolicy
+import app.gatolana.mobile.ui.components.WalletExposureCard
 import app.gatolana.mobile.ui.screens.ActiveSubmissionStatus
 import app.gatolana.mobile.ui.screens.ConfirmationHistoryScreen
 import app.gatolana.mobile.ui.screens.ConfirmationHistoryUiState
+import app.gatolana.mobile.ui.screens.DemoScenariosScreen
 import app.gatolana.mobile.ui.screens.HomeScanScreen
 import app.gatolana.mobile.ui.screens.HomeScanUiState
 import app.gatolana.mobile.ui.screens.LocalValidationCheckItem
@@ -83,7 +113,10 @@ class MainActivity : ComponentActivity() {
         AppViewModel.factory(application)
     }
 
+    private var showLaunchOverlay by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(
@@ -94,6 +127,12 @@ class MainActivity : ComponentActivity() {
                 android.graphics.Color.TRANSPARENT,
                 android.graphics.Color.TRANSPARENT,
             ),
+        )
+
+        showLaunchOverlay = LaunchIntroPolicy.shouldPlayLaunchIntro(
+            context = this,
+            intent = intent,
+            savedInstanceState = savedInstanceState,
         )
 
         onBackPressedDispatcher.addCallback(
@@ -115,49 +154,71 @@ class MainActivity : ComponentActivity() {
         setContent {
             SunlitTheme {
                 val state by appViewModel.uiState.collectAsStateWithLifecycle()
-                GatolanaNavigationHost(
-                    state = state,
-                    onSelectDestination = appViewModel::navigateTo,
-                    onNavigateBack = { appViewModel.navigateBack() },
-                    onConnectWallet = { appViewModel.connectWallet(this@MainActivity) },
-                    onSwitchWallet = { appViewModel.switchWallet(this@MainActivity) },
-                    onDisconnectWallet = appViewModel::disconnectWallet,
-                    onSwitchCluster = appViewModel::switchCluster,
-                    onStartDevnetDemo = appViewModel::startDevnetDemoSession,
-                    onResumeDemoSession = appViewModel::resumeDevnetDemoSession,
-                    onRefreshDemoStatus = appViewModel::refreshDemoSessionStatus,
-                    onSetQrScannerOpen = appViewModel::setQrScannerOpen,
-                    onQrDecoded = appViewModel::onQrDecoded,
-                    onDismissTokenSheet = appViewModel::dismissTokenSheet,
-                    onScanAgainFromTokenSheet = appViewModel::scanAgainFromTokenSheet,
-                    onOpenAndroidLinkSettings = { appViewModel.openAndroidLinkSettings(this@MainActivity) },
-                    onClearBanner = appViewModel::clearBanner,
-                    onSubmitGateInput = { raw -> appViewModel.handleGateInput(raw) },
-                    onReviewDirectTransfer = { recipient, mintOrSol, amount, cluster ->
-                        appViewModel.reviewDirectTransfer(
-                            recipient = recipient,
-                            mintOrSol = mintOrSol,
-                            amount = amount,
-                            cluster = cluster,
-                        )
-                    },
-                    onReviewSolanaUri = appViewModel::reviewSolanaUri,
-                    onReviewRawTransaction = appViewModel::reviewRawTransaction,
-                    onOpenProposal = { msig, idx, cluster ->
-                        appViewModel.openSquadsProposal(msig, idx, cluster)
-                    },
-                    onRefreshReview = appViewModel::refreshActiveReview,
-                    onInspectToken = { mint, cluster ->
-                        appViewModel.inspectToken(mint, cluster)
-                    },
-                    onSubmitVoteDecision = { action, combine ->
-                        appViewModel.submitProposalDecision(this@MainActivity, action, combine)
-                    },
-                    onRetrySubmission = { appViewModel.retryLastProposalSubmission(this@MainActivity) },
-                    onOpenExternalUrl = ::openExternalUrl,
-                    onClearHistory = appViewModel::clearHistory,
-                )
-                SeekerConnectDialogs(appViewModel.walletDialogs)
+                Box(modifier = Modifier.fillMaxSize()) {
+                    GatolanaNavigationHost(
+                        state = state,
+                        browserFirewallController = appViewModel.browserFirewallController,
+                        onSelectDestination = appViewModel::navigateTo,
+                        onNavigateBack = { appViewModel.navigateBack() },
+                        onConnectWallet = { appViewModel.connectWallet(this@MainActivity) },
+                        onSwitchWallet = { appViewModel.switchWallet(this@MainActivity) },
+                        onDisconnectWallet = appViewModel::disconnectWallet,
+                        onSwitchCluster = appViewModel::switchCluster,
+                        onStartDevnetDemo = appViewModel::startDevnetDemoSession,
+                        onResumeDemoSession = appViewModel::resumeDevnetDemoSession,
+                        onRefreshDemoStatus = appViewModel::refreshDemoSessionStatus,
+                        onSetQrScannerOpen = appViewModel::setQrScannerOpen,
+                        onQrDecoded = appViewModel::onQrDecoded,
+                        onDismissTokenSheet = appViewModel::dismissTokenSheet,
+                        onScanAgainFromTokenSheet = appViewModel::scanAgainFromTokenSheet,
+                        onOpenAndroidLinkSettings = { appViewModel.openAndroidLinkSettings(this@MainActivity) },
+                        onClearBanner = appViewModel::clearBanner,
+                        onSubmitGateInput = { raw -> appViewModel.handleGateInput(raw) },
+                        onReviewDirectTransfer = { recipient, mintOrSol, amount, cluster ->
+                            appViewModel.reviewDirectTransfer(
+                                recipient = recipient,
+                                mintOrSol = mintOrSol,
+                                amount = amount,
+                                cluster = cluster,
+                            )
+                        },
+                        onReviewSolanaUri = appViewModel::reviewSolanaUri,
+                        onReviewRawTransaction = appViewModel::reviewRawTransaction,
+                        onOpenProposal = { msig, idx, cluster ->
+                            appViewModel.openSquadsProposal(msig, idx, cluster)
+                        },
+                        onRefreshReview = appViewModel::refreshActiveReview,
+                        onInspectToken = { mint, cluster ->
+                            appViewModel.inspectToken(mint, cluster)
+                        },
+                        onSubmitVoteDecision = { action, combine ->
+                            appViewModel.submitProposalDecision(this@MainActivity, action, combine)
+                        },
+                        onRetrySubmission = { appViewModel.retryLastProposalSubmission(this@MainActivity) },
+                        onOpenExternalUrl = ::openExternalUrl,
+                        onClearHistory = appViewModel::clearHistory,
+                        onNavigateBrowserUrl = appViewModel::navigateBrowserUrl,
+                        onBrowserGoHome = appViewModel::goBrowserHome,
+                        onBrowserPageUrlChanged = appViewModel::onBrowserPageUrlChanged,
+                        onApproveBrowserRequest = { appViewModel.approvePendingBrowserRequest(this@MainActivity) },
+                        onRejectBrowserRequest = appViewModel::rejectPendingBrowserRequest,
+                        onDismissSuspiciousSite = appViewModel::dismissSuspiciousSiteSheet,
+                        onProceedSuspiciousSite = appViewModel::proceedSuspiciousBrowserUrl,
+                        onClearBrowserBanner = appViewModel::clearBrowserBanner,
+                        onClassifyBrowserHost = appViewModel::classifyHostForBrowser,
+                        shouldAllowBrowserNavigation = appViewModel::shouldAllowBrowserNavigation,
+                        onToggleSaveBrowsingHistory = appViewModel::toggleSaveBrowsingHistory,
+                        onClearBrowsingHistory = appViewModel::clearBrowsingHistory,
+                        onOpenDevnetDemoDapp = appViewModel::openDevnetDemoDapp,
+                        onRefreshWalletExposure = appViewModel::refreshWalletExposure,
+                        onRevokeDelegate = appViewModel::revokeDelegatedToken,
+                    )
+                    SeekerConnectDialogs(appViewModel.walletDialogs)
+                    GatolanaLaunchOverlay(
+                        visible = showLaunchOverlay,
+                        onFinished = { showLaunchOverlay = false },
+                    )
+                }
             }
         }
     }
@@ -170,6 +231,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        showLaunchOverlay = false
         setIntent(intent)
         handleIncomingIntent(intent)
     }
@@ -247,6 +309,7 @@ fun GatolanaNavigationHost(
     onRetrySubmission: () -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     onClearHistory: () -> Unit,
+    browserFirewallController: BrowserFirewallController? = null,
     onSwitchWallet: () -> Unit = onConnectWallet,
     onResumeDemoSession: () -> Unit = onStartDevnetDemo,
     onQrDecoded: (String) -> Unit = onSubmitGateInput,
@@ -256,6 +319,21 @@ fun GatolanaNavigationHost(
     onReviewDirectTransfer: (String, String?, String, SolanaCluster) -> Unit = { _, _, _, _ -> },
     onReviewSolanaUri: (String) -> Unit = onSubmitGateInput,
     onReviewRawTransaction: (String, SolanaCluster) -> Unit = { _, _ -> },
+    onNavigateBrowserUrl: (String) -> Unit = {},
+    onBrowserGoHome: () -> Unit = {},
+    onBrowserPageUrlChanged: (String?) -> Unit = {},
+    onApproveBrowserRequest: () -> Unit = {},
+    onRejectBrowserRequest: () -> Unit = {},
+    onDismissSuspiciousSite: () -> Unit = {},
+    onProceedSuspiciousSite: () -> Unit = {},
+    onClearBrowserBanner: () -> Unit = {},
+    onClassifyBrowserHost: ((String) -> DomainRiskLabel)? = null,
+    shouldAllowBrowserNavigation: ((String) -> Boolean)? = null,
+    onToggleSaveBrowsingHistory: (Boolean) -> Unit = {},
+    onClearBrowsingHistory: () -> Unit = {},
+    onOpenDevnetDemoDapp: (String) -> Unit = {},
+    onRefreshWalletExposure: () -> Unit = {},
+    onRevokeDelegate: (ExposedTokenRowUi) -> Unit = {},
 ) {
     Scaffold(
         containerColor = SunlitPalette.Canvas,
@@ -301,38 +379,217 @@ fun GatolanaNavigationHost(
                         installedWallets = state.walletSummary.installedWallets,
                         tokenSheetState = state.tokenSheet,
                     )
-                    HomeScanScreen(
-                        state = homeState,
-                        onConnectWallet = onConnectWallet,
-                        onDisconnectWallet = onDisconnectWallet,
-                        onSwitchCluster = onSwitchCluster,
-                        onStartDevnetDemo = onStartDevnetDemo,
-                        onRefreshDemoStatus = onRefreshDemoStatus,
-                        onOpenDemoProposal = { proposal ->
-                            val multisigPda = state.demoSession?.multisigPda.orEmpty()
-                            val cluster = state.demoSession?.cluster ?: SolanaCluster.DEVNET
-                            if (multisigPda.isNotBlank()) {
-                                onOpenProposal(multisigPda, proposal.transactionIndex, cluster)
-                            } else {
-                                onSubmitGateInput(proposal.qrUri)
+                    if (state.isQrScannerOpen) {
+                        HomeScanScreen(
+                            state = homeState,
+                            onConnectWallet = onConnectWallet,
+                            onDisconnectWallet = onDisconnectWallet,
+                            onSwitchCluster = onSwitchCluster,
+                            onStartDevnetDemo = onStartDevnetDemo,
+                            onRefreshDemoStatus = onRefreshDemoStatus,
+                            onOpenDemoProposal = { proposal ->
+                                val multisigPda = state.demoSession?.multisigPda.orEmpty()
+                                val cluster = state.demoSession?.cluster ?: SolanaCluster.DEVNET
+                                if (multisigPda.isNotBlank()) {
+                                    onOpenProposal(multisigPda, proposal.transactionIndex, cluster)
+                                } else {
+                                    onSubmitGateInput(proposal.qrUri)
+                                }
+                            },
+                            onInspectMainnetToken = { mint ->
+                                onInspectToken(mint, SolanaCluster.MAINNET_BETA)
+                            },
+                            onOpenQrScanner = { onSetQrScannerOpen(true) },
+                            onCloseQrScanner = { onSetQrScannerOpen(false) },
+                            onQrPayloadSubmitted = onQrDecoded,
+                            onOpenHistory = { onSelectDestination(AppDestination.CONFIRMATION_HISTORY) },
+                            onDismissBanner = onClearBanner,
+                            onOpenUrl = onOpenExternalUrl,
+                            onSwitchWallet = onSwitchWallet,
+                            onResumeDemoSession = onResumeDemoSession,
+                            onOpenAndroidLinkSettings = onOpenAndroidLinkSettings,
+                            onSubmitGateInput = onSubmitGateInput,
+                            onReviewDirectTransfer = onReviewDirectTransfer,
+                            onDismissTokenSheet = onDismissTokenSheet,
+                            onScanAgainFromTokenSheet = onScanAgainFromTokenSheet,
+                        )
+                    } else {
+                        var exposureExpanded by rememberSaveable { mutableStateOf(true) }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            HomeScanScreen(
+                                state = homeState,
+                                onConnectWallet = onConnectWallet,
+                                onDisconnectWallet = onDisconnectWallet,
+                                onSwitchCluster = onSwitchCluster,
+                                onStartDevnetDemo = onStartDevnetDemo,
+                                onRefreshDemoStatus = onRefreshDemoStatus,
+                                onOpenDemoProposal = { proposal ->
+                                    val multisigPda = state.demoSession?.multisigPda.orEmpty()
+                                    val cluster = state.demoSession?.cluster ?: SolanaCluster.DEVNET
+                                    if (multisigPda.isNotBlank()) {
+                                        onOpenProposal(multisigPda, proposal.transactionIndex, cluster)
+                                    } else {
+                                        onSubmitGateInput(proposal.qrUri)
+                                    }
+                                },
+                                onInspectMainnetToken = { mint ->
+                                    onInspectToken(mint, SolanaCluster.MAINNET_BETA)
+                                },
+                                onOpenQrScanner = { onSetQrScannerOpen(true) },
+                                onCloseQrScanner = { onSetQrScannerOpen(false) },
+                                onQrPayloadSubmitted = onQrDecoded,
+                                onOpenHistory = { onSelectDestination(AppDestination.CONFIRMATION_HISTORY) },
+                                onDismissBanner = onClearBanner,
+                                onOpenUrl = onOpenExternalUrl,
+                                onSwitchWallet = onSwitchWallet,
+                                onResumeDemoSession = onResumeDemoSession,
+                                onOpenAndroidLinkSettings = onOpenAndroidLinkSettings,
+                                onSubmitGateInput = onSubmitGateInput,
+                                onReviewDirectTransfer = onReviewDirectTransfer,
+                                onDismissTokenSheet = onDismissTokenSheet,
+                                onScanAgainFromTokenSheet = onScanAgainFromTokenSheet,
+                                modifier = Modifier.weight(1f),
+                            )
+
+                            HorizontalDivider(color = SunlitPalette.Border, thickness = 1.dp)
+
+                            Surface(
+                                color = SunlitPalette.Canvas,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { exposureExpanded = !exposureExpanded }
+                                            .padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            GatolanaSymbolCanvas(
+                                                modifier = Modifier.size(18.dp),
+                                                contentDescription = null,
+                                            )
+                                            Text(
+                                                text = if (exposureExpanded) "Hide exposure" else "Wallet exposure",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    color = SunlitPalette.TextSecondary,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = SunlitPalette.ActionSoft,
+                                                border = BorderStroke(1.dp, SunlitPalette.Action.copy(alpha = 0.25f)),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .clickable { onSelectDestination(AppDestination.DEMO_SCENARIOS) },
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.PlayArrow,
+                                                        contentDescription = null,
+                                                        tint = SunlitPalette.Action,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                    Text(
+                                                        text = "Demo",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            color = SunlitPalette.Action,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                            Icon(
+                                                imageVector = if (exposureExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                                                contentDescription = if (exposureExpanded) "Collapse wallet exposure" else "Expand wallet exposure",
+                                                tint = SunlitPalette.TextSecondary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+
+                                    AnimatedVisibility(visible = exposureExpanded) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 260.dp)
+                                                .verticalScroll(rememberScrollState()),
+                                        ) {
+                                            WalletExposureCard(
+                                                state = state.walletExposure,
+                                                onRevokeDelegate = onRevokeDelegate,
+                                                onRefresh = onRefreshWalletExposure,
+                                                onOpenUrl = onOpenExternalUrl,
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        },
-                        onInspectMainnetToken = { mint ->
-                            onInspectToken(mint, SolanaCluster.MAINNET_BETA)
-                        },
-                        onOpenQrScanner = { onSetQrScannerOpen(true) },
-                        onCloseQrScanner = { onSetQrScannerOpen(false) },
-                        onQrPayloadSubmitted = onQrDecoded,
-                        onOpenHistory = { onSelectDestination(AppDestination.CONFIRMATION_HISTORY) },
-                        onDismissBanner = onClearBanner,
+                        }
+                    }
+                }
+
+                AppDestination.BROWSER -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        GatolanaBrandHeaderBar(
+                            onOpenDemoScenarios = { onSelectDestination(AppDestination.DEMO_SCENARIOS) },
+                        )
+                        ProtectedBrowserScreen(
+                            state = state.browserState,
+                            onNavigateUrl = onNavigateBrowserUrl,
+                            onOpenDemoScenarios = { onSelectDestination(AppDestination.DEMO_SCENARIOS) },
+                            onToggleSaveHistory = onToggleSaveBrowsingHistory,
+                            onClearBrowsingHistory = onClearBrowsingHistory,
+                            controller = browserFirewallController,
+                            onGoHome = onBrowserGoHome,
+                            onPageUrlChanged = onBrowserPageUrlChanged,
+                            onApprovePendingRequest = onApproveBrowserRequest,
+                            onRejectPendingRequest = onRejectBrowserRequest,
+                            onDismissSuspiciousSite = onDismissSuspiciousSite,
+                            onProceedSuspiciousSite = if (
+                                state.browserState.suspiciousSiteSheet?.domainLabel == DomainRiskLabel.SUSPICIOUS
+                            ) {
+                                onProceedSuspiciousSite
+                            } else {
+                                null
+                            },
+                            onDismissBanner = onClearBrowserBanner,
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            onClassifyHost = onClassifyBrowserHost,
+                            shouldAllowNavigation = shouldAllowBrowserNavigation,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                AppDestination.DEMO_SCENARIOS -> {
+                    DemoScenariosScreen(
+                        onBack = onNavigateBack,
+                        onOpenDevnetDemoDapp = onOpenDevnetDemoDapp,
                         onOpenUrl = onOpenExternalUrl,
-                        onSwitchWallet = onSwitchWallet,
-                        onResumeDemoSession = onResumeDemoSession,
-                        onOpenAndroidLinkSettings = onOpenAndroidLinkSettings,
-                        onSubmitGateInput = onSubmitGateInput,
-                        onReviewDirectTransfer = onReviewDirectTransfer,
-                        onDismissTokenSheet = onDismissTokenSheet,
-                        onScanAgainFromTokenSheet = onScanAgainFromTokenSheet,
                     )
                 }
 
@@ -406,6 +663,78 @@ fun GatolanaNavigationHost(
 }
 
 @Composable
+private fun GatolanaBrandHeaderBar(
+    onOpenDemoScenarios: () -> Unit,
+) {
+    Surface(
+        color = SunlitPalette.Surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    GatolanaSymbolCanvas(
+                        modifier = Modifier.size(24.dp),
+                        contentDescription = "Gatolana",
+                    )
+                    Text(
+                        text = "Gatolana",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            color = SunlitPalette.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = SunlitPalette.ActionSoft,
+                    border = BorderStroke(1.dp, SunlitPalette.Action.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenDemoScenarios),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = SunlitPalette.Action,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "Demos",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = SunlitPalette.Action,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = SunlitPalette.Border, thickness = 1.dp)
+        }
+    }
+}
+
+@Composable
 private fun GatolanaBottomBar(
     currentDestination: AppDestination,
     onSelectDestination: (AppDestination) -> Unit,
@@ -425,41 +754,43 @@ private fun GatolanaBottomBar(
                     .fillMaxWidth()
                     .height(64.dp),
             ) {
-        val itemColors = NavigationBarItemDefaults.colors(
-            selectedIconColor = SunlitPalette.Action,
-            selectedTextColor = SunlitPalette.Action,
-            indicatorColor = SunlitPalette.ActionSoft,
-            unselectedIconColor = SunlitPalette.TextSecondary,
-            unselectedTextColor = SunlitPalette.TextSecondary,
-        )
-        NavigationBarItem(
-            selected = currentDestination == AppDestination.HOME_SCAN,
-            onClick = { onSelectDestination(AppDestination.HOME_SCAN) },
-            icon = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Home") },
-            label = { Text("Home", style = MaterialTheme.typography.labelSmall) },
-            colors = itemColors,
-        )
-        NavigationBarItem(
-            selected = currentDestination == AppDestination.TRANSACTION_REVIEW,
-            onClick = { onSelectDestination(AppDestination.TRANSACTION_REVIEW) },
-            icon = { Icon(Icons.Rounded.VerifiedUser, contentDescription = "Review") },
-            label = { Text("Review", style = MaterialTheme.typography.labelSmall) },
-            colors = itemColors,
-        )
-        NavigationBarItem(
-            selected = currentDestination == AppDestination.TECHNICAL_DETAILS,
-            onClick = { onSelectDestination(AppDestination.TECHNICAL_DETAILS) },
-            icon = { Icon(Icons.Rounded.Code, contentDescription = "Technical") },
-            label = { Text("Technical", style = MaterialTheme.typography.labelSmall) },
-            colors = itemColors,
-        )
-        NavigationBarItem(
-            selected = currentDestination == AppDestination.CONFIRMATION_HISTORY,
-            onClick = { onSelectDestination(AppDestination.CONFIRMATION_HISTORY) },
-            icon = { Icon(Icons.Rounded.History, contentDescription = "History") },
-            label = { Text("History", style = MaterialTheme.typography.labelSmall) },
-            colors = itemColors,
-        )
+                val itemColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = SunlitPalette.Action,
+                    selectedTextColor = SunlitPalette.Action,
+                    indicatorColor = SunlitPalette.ActionSoft,
+                    unselectedIconColor = SunlitPalette.TextSecondary,
+                    unselectedTextColor = SunlitPalette.TextSecondary,
+                )
+                NavigationBarItem(
+                    selected = currentDestination == AppDestination.HOME_SCAN,
+                    onClick = { onSelectDestination(AppDestination.HOME_SCAN) },
+                    icon = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Home") },
+                    label = { Text("Home", style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    colors = itemColors,
+                )
+                NavigationBarItem(
+                    selected = currentDestination == AppDestination.BROWSER ||
+                        currentDestination == AppDestination.DEMO_SCENARIOS,
+                    onClick = { onSelectDestination(AppDestination.BROWSER) },
+                    icon = { Icon(Icons.Rounded.Language, contentDescription = "Browser") },
+                    label = { Text("Browser", style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    colors = itemColors,
+                )
+                NavigationBarItem(
+                    selected = currentDestination == AppDestination.TRANSACTION_REVIEW ||
+                        currentDestination == AppDestination.TECHNICAL_DETAILS,
+                    onClick = { onSelectDestination(AppDestination.TRANSACTION_REVIEW) },
+                    icon = { Icon(Icons.Rounded.VerifiedUser, contentDescription = "Review") },
+                    label = { Text("Review", style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    colors = itemColors,
+                )
+                NavigationBarItem(
+                    selected = currentDestination == AppDestination.CONFIRMATION_HISTORY,
+                    onClick = { onSelectDestination(AppDestination.CONFIRMATION_HISTORY) },
+                    icon = { Icon(Icons.Rounded.History, contentDescription = "History") },
+                    label = { Text("History", style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                    colors = itemColors,
+                )
             }
         }
     }

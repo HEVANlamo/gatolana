@@ -8,6 +8,7 @@
  *   - Review routes (Agent 4):      /v1/review/*
  *   - Proposal routes (Agent 4):    /v1/proposal/*
  *   - Seeker routes (Agent 4):      /v1/seeker/*
+ *   - Guard routes (v2.1):          /v1/guard/*
  */
 
 import { Hono } from 'hono';
@@ -17,6 +18,7 @@ import type { CacheableEnv } from './services/cache';
 import { marketRoutes } from './routes/market';
 import { wellKnownRoutes, type WellKnownEnv } from './routes/wellKnown';
 import { demoRoutes, type DemoWorkerEnv } from './routes/demo';
+import { guardRoutes } from './routes/guard';
 import {
   proposalRoutes,
   reviewRoutes,
@@ -60,6 +62,9 @@ export function createApp(): Hono<{ Bindings: AppBindings }> {
   app.route('/v1/review', reviewRoutes);
   app.route('/v1/proposal', proposalRoutes);
   app.route('/v1/seeker', seekerRoutes);
+
+  // Privacy-first Hostname-Only Domain, Address & Token Identity Guard (v2.1)
+  app.route('/v1/guard', guardRoutes);
 
   app.notFound((c) => {
     const body: ApiErrorResponse = {

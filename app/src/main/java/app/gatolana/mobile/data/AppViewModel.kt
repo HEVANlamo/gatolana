@@ -13,13 +13,37 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import app.gatolana.mobile.browser.AddressPoisoningInfo
+import app.gatolana.mobile.browser.BrowserApprovalResult
+import app.gatolana.mobile.browser.BrowserFirewallBridge
+import app.gatolana.mobile.browser.BrowserFirewallController
+import app.gatolana.mobile.browser.BrowserFirewallUiState
+import app.gatolana.mobile.browser.ConnectReviewInfo
+import app.gatolana.mobile.browser.DomainRiskLabel
+import app.gatolana.mobile.browser.EconomicImpactLine
+import app.gatolana.mobile.browser.MessageReviewInfo
+import app.gatolana.mobile.browser.PendingBrowserRequest
+import app.gatolana.mobile.browser.ProtectedBrowserUiState
+import app.gatolana.mobile.browser.RecentBrowsingSite
+import app.gatolana.mobile.browser.SeekerWalletManagerBrowserSigner
+import app.gatolana.mobile.browser.SuspiciousWebsiteInfo
+import app.gatolana.mobile.browser.TransactionImpactInfo
+import app.gatolana.mobile.security.AddressSafetyAnalyzer
+import app.gatolana.mobile.security.DomainTrustLabel
+import app.gatolana.mobile.security.LocalDomainAnalyzer
+import app.gatolana.mobile.security.MessageSafetyAnalyzer
+import app.gatolana.mobile.security.UrlClassification
+import app.gatolana.mobile.ui.components.ExposedTokenRowUi
+import app.gatolana.mobile.ui.components.WalletExposureUiState
 import app.gatolana.mobile.wallet.IndependentVerificationGate
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import app.gatolana.mobile.wallet.SeekerWalletManager
 import app.gatolana.mobile.wallet.SigningOutcome
+import app.gatolana.mobile.wallet.SplRevokeInstructionBuilder
 import app.gatolana.mobile.wallet.VerificationDiscrepancy
 import app.gatolana.mobile.wallet.WalletRegistry
 import app.gatolana.mobile.wallet.WalletSessionState
+import com.funkatronics.encoders.Base58
 import com.solanamobile.seekerconnect.compose.SeekerConnectDialogState
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +66,8 @@ import java.util.Base64
 
 enum class AppDestination {
     HOME_SCAN,
+    BROWSER,
+    DEMO_SCENARIOS,
     TRANSACTION_REVIEW,
     TECHNICAL_DETAILS,
     CONFIRMATION_HISTORY,
@@ -80,6 +106,10 @@ data class AppUiState(
     val activeSolanaPayRequest: GateTarget.SolanaPayRequest? = null,
     val lastSigningOutcome: SigningOutcome? = null,
     val history: List<HistoryEntry> = emptyList(),
+    val saveBrowsingHistory: Boolean = true,
+    val recentBrowsingUrls: List<String> = emptyList(),
+    val browserState: ProtectedBrowserUiState = ProtectedBrowserUiState(),
+    val walletExposure: WalletExposureUiState = WalletExposureUiState(),
     val isQrScannerOpen: Boolean = false,
     val inputBannerMessage: String? = null,
 ) {
@@ -121,6 +151,10 @@ class AppViewModel(
 
     val walletDialogs: SeekerConnectDialogState get() = walletManager.dialogs
 
+    val browserFirewallController: BrowserFirewallController = BrowserFirewallController(
+        walletSigner = SeekerWalletManagerBrowserSigner(walletManager),
+    )
+
     private val backStack = ArrayDeque<AppDestination>()
     private val _uiState = MutableStateFlow(
         AppUiState(
@@ -128,22 +162,66 @@ class AppViewModel(
             walletSummary = buildWalletSummary(walletManager.walletState.value, emptyList()),
             submissionState = walletManager.submissionState.value,
             history = historyStore.entries.value,
+            saveBrowsingHistory = historyStore.saveBrowsingHistory.value,
+            recentBrowsingUrls = historyStore.recentUrls.value,
+            browserState = ProtectedBrowserUiState(
+                activeCluster = walletManager.walletState.value.activeCluster,
+                connectedWalletAddress = walletManager.walletState.value.connectedAddress,
+                recentSites = historyStore.recentUrls.value.map(::toRecentBrowsingSite),
+                saveBrowsingHistory = historyStore.saveBrowsingHistory.value,
+            ),
+            walletExposure = WalletExposureUiState(
+                isWalletConnected = !walletManager.walletState.value.connectedAddress.isNullOrBlank(),
+                cluster = walletManager.walletState.value.activeCluster,
+            ),
         ),
     )
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     private var demoPollJob: Job? = null
     private var tokenInspectJob: Job? = null
+    private var exposureScanJob: Job? = null
+    private var browserImpactJob: Job? = null
+    private var lastExposureScanKey: Pair<String, SolanaCluster>? = null
+    private var pendingProceedSuspiciousUrl: String? = null
+    private var allowedSuspiciousUrlOnce: String? = null
     private var lastRequestedVoteAction: Pair<VoteAction, Boolean>? = null
 
     init {
         walletManager.walletState
             .onEach { wallet ->
+                browserFirewallController.syncWalletSession()
+                val connectedAddr = wallet.connectedAddress?.takeIf { it.isNotBlank() }
                 _uiState.update { current ->
                     current.copy(
                         wallet = wallet,
                         walletSummary = buildWalletSummary(wallet, current.walletSummary.installedWallets),
+                        browserState = current.browserState.copy(
+                            connectedWalletAddress = connectedAddr,
+                            activeCluster = wallet.activeCluster,
+                        ),
+                        walletExposure = if (connectedAddr == null) {
+                            WalletExposureUiState(
+                                isWalletConnected = false,
+                                cluster = wallet.activeCluster,
+                            )
+                        } else {
+                            current.walletExposure.copy(
+                                isWalletConnected = true,
+                                cluster = wallet.activeCluster,
+                            )
+                        },
                     )
+                }
+                if (connectedAddr == null) {
+                    exposureScanJob?.cancel()
+                    lastExposureScanKey = null
+                } else {
+                    val scanKey = connectedAddr to wallet.activeCluster
+                    if (lastExposureScanKey != scanKey) {
+                        lastExposureScanKey = scanKey
+                        refreshWalletExposure()
+                    }
                 }
             }
             .launchIn(scope)
@@ -164,6 +242,35 @@ class AppViewModel(
         historyStore.entries
             .onEach { entries ->
                 _uiState.update { it.copy(history = entries) }
+            }
+            .launchIn(scope)
+
+        historyStore.saveBrowsingHistory
+            .onEach { enabled ->
+                _uiState.update { current ->
+                    current.copy(
+                        saveBrowsingHistory = enabled,
+                        browserState = current.browserState.copy(saveBrowsingHistory = enabled),
+                    )
+                }
+            }
+            .launchIn(scope)
+
+        historyStore.recentUrls
+            .onEach { urls ->
+                val sites = urls.map(::toRecentBrowsingSite)
+                _uiState.update { current ->
+                    current.copy(
+                        recentBrowsingUrls = urls,
+                        browserState = current.browserState.copy(recentSites = sites),
+                    )
+                }
+            }
+            .launchIn(scope)
+
+        browserFirewallController.uiState
+            .onEach { ctrl ->
+                handleBrowserControllerState(ctrl)
             }
             .launchIn(scope)
 
@@ -699,6 +806,17 @@ class AppViewModel(
                     )
                 }
                 reviewSolanaUri(trimmed)
+            }
+            is GateTarget.WebsiteCheck -> {
+                _uiState.update {
+                    it.copy(
+                        inputBannerMessage = null,
+                        activeSolanaPayRequest = null,
+                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                    )
+                }
+                navigateTo(AppDestination.BROWSER)
+                navigateBrowserUrl(target.url)
             }
             is GateTarget.Unsupported -> {
                 _uiState.update { it.copy(inputBannerMessage = target.reason) }
@@ -1963,6 +2081,9 @@ class AppViewModel(
             if (outcome.discrepancies.isEmpty()) {
                 navigateTo(AppDestination.CONFIRMATION_HISTORY)
             }
+            if (outcome.submissionState == SubmissionState.CONFIRMED) {
+                refreshWalletExposure()
+            }
         }
     }
 
@@ -2025,6 +2146,897 @@ class AppViewModel(
 
     fun clearHistory() {
         historyStore.clearHistory()
+    }
+
+    // -------------------------------------------------------------------------
+    // Embedded Web3 Browser Firewall, Demo dApp & Browsing History Privacy
+    // -------------------------------------------------------------------------
+
+    fun toggleSaveBrowsingHistory(enabled: Boolean) {
+        historyStore.setSaveBrowsingHistory(enabled)
+    }
+
+    fun clearBrowsingHistory() {
+        historyStore.clearBrowsingHistory()
+    }
+
+    fun openDevnetDemoDapp(url: String = BrowserFirewallBridge.DEMO_DAPP_URL) {
+        val targetUrl = url.trim().ifBlank { BrowserFirewallBridge.DEMO_DAPP_URL }
+        if (_uiState.value.wallet.activeCluster != SolanaCluster.DEVNET) {
+            switchCluster(SolanaCluster.DEVNET)
+        }
+        navigateTo(AppDestination.BROWSER)
+        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        _uiState.update { current ->
+            current.copy(
+                browserState = current.browserState.copy(
+                    currentUrl = targetUrl,
+                    currentHost = analysis.normalizedHost.ifBlank { BrowserFirewallBridge.APP_ASSETS_DOMAIN },
+                    domainLabel = DomainRiskLabel.KNOWN_DOMAIN,
+                    suspiciousSiteSheet = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun navigateBrowserUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return
+        val analysis = LocalDomainAnalyzer.analyze(trimmed)
+        val label = analysis.trustLabel.toBrowserLabel()
+        when (analysis.classification) {
+            UrlClassification.BLOCKLISTED -> {
+                pendingProceedSuspiciousUrl = null
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
+                                host = analysis.normalizedHost.ifBlank { trimmed },
+                                url = trimmed,
+                                domainLabel = DomainRiskLabel.BLOCKLISTED,
+                                headline = "Blocklisted website",
+                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            ),
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }
+            UrlClassification.SUSPICIOUS -> {
+                pendingProceedSuspiciousUrl = trimmed
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
+                                host = analysis.normalizedHost.ifBlank { trimmed },
+                                url = trimmed,
+                                domainLabel = DomainRiskLabel.SUSPICIOUS,
+                                headline = "Suspicious website",
+                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            ),
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }
+            UrlClassification.NORMAL,
+            UrlClassification.KNOWN_DOMAIN,
+            UrlClassification.TOKEN_LINK -> {
+                pendingProceedSuspiciousUrl = null
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            currentUrl = trimmed,
+                            currentHost = analysis.normalizedHost,
+                            domainLabel = label,
+                            suspiciousSiteSheet = null,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun onBrowserPageUrlChanged(url: String?) {
+        if (url.isNullOrBlank()) return
+        val analysis = LocalDomainAnalyzer.analyze(url)
+        val label = if (url == BrowserFirewallBridge.DEMO_DAPP_URL) {
+            DomainRiskLabel.KNOWN_DOMAIN
+        } else {
+            analysis.trustLabel.toBrowserLabel()
+        }
+        _uiState.update { current ->
+            current.copy(
+                browserState = current.browserState.copy(
+                    currentUrl = url,
+                    currentHost = analysis.normalizedHost.ifBlank { current.browserState.currentHost },
+                    domainLabel = label,
+                ),
+            )
+        }
+        if (url != BrowserFirewallBridge.DEMO_DAPP_URL) {
+            historyStore.recordVisitedUrl(url)
+        }
+    }
+
+    fun shouldAllowBrowserNavigation(targetUrl: String): Boolean {
+        if (targetUrl == allowedSuspiciousUrlOnce) {
+            allowedSuspiciousUrlOnce = null
+            return true
+        }
+        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        return when (analysis.classification) {
+            UrlClassification.BLOCKLISTED -> {
+                pendingProceedSuspiciousUrl = null
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
+                                host = analysis.normalizedHost.ifBlank { targetUrl },
+                                url = targetUrl,
+                                domainLabel = DomainRiskLabel.BLOCKLISTED,
+                                headline = "Blocklisted website",
+                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            ),
+                        ),
+                    )
+                }
+                false
+            }
+            UrlClassification.SUSPICIOUS -> {
+                pendingProceedSuspiciousUrl = targetUrl
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
+                                host = analysis.normalizedHost.ifBlank { targetUrl },
+                                url = targetUrl,
+                                domainLabel = DomainRiskLabel.SUSPICIOUS,
+                                headline = "Suspicious website",
+                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            ),
+                        ),
+                    )
+                }
+                false
+            }
+            else -> true
+        }
+    }
+
+    fun goBrowserHome() {
+        pendingProceedSuspiciousUrl = null
+        _uiState.update { current ->
+            current.copy(
+                browserState = current.browserState.copy(
+                    currentUrl = null,
+                    currentHost = "",
+                    domainLabel = DomainRiskLabel.UNKNOWN,
+                    suspiciousSiteSheet = null,
+                    statusMessage = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun dismissSuspiciousSiteSheet() {
+        pendingProceedSuspiciousUrl = null
+        _uiState.update { current ->
+            current.copy(
+                browserState = current.browserState.copy(suspiciousSiteSheet = null),
+            )
+        }
+    }
+
+    fun proceedSuspiciousBrowserUrl() {
+        val targetUrl = pendingProceedSuspiciousUrl ?: return
+        pendingProceedSuspiciousUrl = null
+        allowedSuspiciousUrlOnce = targetUrl
+        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        _uiState.update { current ->
+            current.copy(
+                browserState = current.browserState.copy(
+                    currentUrl = targetUrl,
+                    currentHost = analysis.normalizedHost,
+                    domainLabel = analysis.trustLabel.toBrowserLabel(),
+                    suspiciousSiteSheet = null,
+                ),
+            )
+        }
+    }
+
+    fun clearBrowserBanner() {
+        _uiState.update { current ->
+            current.copy(
+                browserState = current.browserState.copy(
+                    statusMessage = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun classifyHostForBrowser(host: String): DomainRiskLabel =
+        if (host.equals(BrowserFirewallBridge.APP_ASSETS_DOMAIN, ignoreCase = true)) {
+            DomainRiskLabel.KNOWN_DOMAIN
+        } else {
+            LocalDomainAnalyzer.analyze(host).trustLabel.toBrowserLabel()
+        }
+
+    fun approvePendingBrowserRequest(host: ComponentActivity) {
+        scope.launch {
+            val activeCluster = _uiState.value.wallet.activeCluster
+            val result = browserFirewallController.approvePendingRequest(host)
+            if (result is BrowserApprovalResult.Approved && !result.signature.isNullOrBlank()) {
+                val hostLabel = _uiState.value.browserState.currentHost.ifBlank { "dApp" }
+                historyStore.record(
+                    HistoryEntry(
+                        cluster = activeCluster,
+                        entryType = HistoryEntryType.DEVNET_TRANSFER,
+                        title = "Browser ${result.method.wireName}",
+                        subtitle = hostLabel,
+                        actionTaken = result.method.wireName.uppercase(),
+                        signature = result.signature,
+                        submissionState = SubmissionState.CONFIRMED,
+                        verifiedLocallyOnDevice = true,
+                    ),
+                )
+                refreshWalletExposure()
+            }
+        }
+    }
+
+    fun rejectPendingBrowserRequest() {
+        browserFirewallController.rejectPendingRequest()
+    }
+
+    private fun handleBrowserControllerState(ctrl: BrowserFirewallUiState) {
+        val pending = ctrl.pendingRequest
+        val cluster = ctrl.activeCluster
+        val connectedWallet = ctrl.connectedAddress ?: _uiState.value.wallet.connectedAddress
+
+        if (pending == null) {
+            browserImpactJob?.cancel()
+            _uiState.update { current ->
+                current.copy(
+                    browserState = current.browserState.copy(
+                        connectedWalletAddress = connectedWallet,
+                        activeCluster = cluster,
+                        isProcessingWallet = ctrl.isProcessingWallet,
+                        statusMessage = ctrl.lastEventMessage,
+                        errorMessage = ctrl.lastErrorMessage,
+                        pendingConnectReview = null,
+                        pendingMessageReview = null,
+                        pendingTransactionImpact = null,
+                    ),
+                )
+            }
+            return
+        }
+
+        val domainAnalysis = LocalDomainAnalyzer.analyze(pending.trustedOrigin)
+        val domainLabel = if (pending.trustedHost.equals(BrowserFirewallBridge.APP_ASSETS_DOMAIN, ignoreCase = true)) {
+            DomainRiskLabel.KNOWN_DOMAIN
+        } else {
+            domainAnalysis.trustLabel.toBrowserLabel()
+        }
+
+        when (pending) {
+            is PendingBrowserRequest.ConnectRequest -> {
+                browserImpactJob?.cancel()
+                val connectInfo = ConnectReviewInfo(
+                    origin = pending.trustedOrigin,
+                    host = pending.trustedHost,
+                    domainLabel = domainLabel,
+                    walletAddress = connectedWallet,
+                    cluster = cluster,
+                    reasons = domainAnalysis.reasons,
+                    isProcessing = ctrl.isProcessingWallet,
+                    simulationOnly = pending.simulationOnly,
+                    simulationReason = pending.simulationReason,
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            isProcessingWallet = ctrl.isProcessingWallet,
+                            pendingConnectReview = connectInfo,
+                            pendingMessageReview = null,
+                            pendingTransactionImpact = null,
+                        ),
+                    )
+                }
+            }
+
+            is PendingBrowserRequest.SignMessageRequest -> {
+                browserImpactJob?.cancel()
+                val msgAnalysis = MessageSafetyAnalyzer.analyze(
+                    messageBytes = pending.messageBytes,
+                    requestedOrigin = pending.trustedOrigin,
+                )
+                val msgInfo = MessageReviewInfo(
+                    origin = pending.trustedOrigin,
+                    host = pending.trustedHost,
+                    domainLabel = domainLabel,
+                    isSignIn = msgAnalysis.siws != null,
+                    claimedDomain = msgAnalysis.siws?.domain,
+                    domainMismatch = msgAnalysis.isDomainMismatch,
+                    isBlindBinaryPayload = msgAnalysis.isBlindSigningRisk,
+                    displayEncoding = pending.displayEncoding,
+                    messagePreview = msgAnalysis.displayText,
+                    statement = msgAnalysis.siws?.statement,
+                    uri = msgAnalysis.siws?.uri,
+                    nonce = msgAnalysis.siws?.nonce,
+                    issuedAt = msgAnalysis.siws?.issuedAt,
+                    warnings = msgAnalysis.warnings.map { "${it.title}: ${it.detail}" },
+                    cluster = cluster,
+                    isProcessing = ctrl.isProcessingWallet,
+                    simulationOnly = pending.simulationOnly,
+                    simulationReason = pending.simulationReason,
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            isProcessingWallet = ctrl.isProcessingWallet,
+                            pendingConnectReview = null,
+                            pendingMessageReview = msgInfo,
+                            pendingTransactionImpact = null,
+                        ),
+                    )
+                }
+            }
+
+            is PendingBrowserRequest.SignInRequest -> {
+                browserImpactJob?.cancel()
+                val domainMismatch = !pending.domain.equals(pending.trustedHost, ignoreCase = true)
+                val warnings = buildList {
+                    if (domainMismatch) {
+                        add("Claimed SIWS domain (${pending.domain}) does not match active page host (${pending.trustedHost}).")
+                    }
+                    addAll(domainAnalysis.reasons)
+                }
+                val msgInfo = MessageReviewInfo(
+                    origin = pending.trustedOrigin,
+                    host = pending.trustedHost,
+                    domainLabel = domainLabel,
+                    isSignIn = true,
+                    claimedDomain = pending.domain,
+                    domainMismatch = domainMismatch,
+                    isBlindBinaryPayload = false,
+                    messagePreview = pending.statement ?: "Sign in to ${pending.domain}",
+                    statement = pending.statement,
+                    uri = pending.uri,
+                    nonce = pending.nonce,
+                    issuedAt = pending.issuedAt,
+                    warnings = warnings,
+                    cluster = cluster,
+                    isProcessing = ctrl.isProcessingWallet,
+                    simulationOnly = pending.simulationOnly,
+                    simulationReason = pending.simulationReason,
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            isProcessingWallet = ctrl.isProcessingWallet,
+                            pendingConnectReview = null,
+                            pendingMessageReview = msgInfo,
+                            pendingTransactionImpact = null,
+                        ),
+                    )
+                }
+            }
+
+            is PendingBrowserRequest.SignTransactionRequest -> {
+                val initial = buildBrowserTransactionImpact(
+                    request = pending,
+                    domainLabel = domainLabel,
+                    cluster = cluster,
+                    isProcessing = ctrl.isProcessingWallet,
+                    marketByMint = emptyMap(),
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            isProcessingWallet = ctrl.isProcessingWallet,
+                            pendingConnectReview = null,
+                            pendingMessageReview = null,
+                            pendingTransactionImpact = initial,
+                        ),
+                    )
+                }
+                browserImpactJob?.cancel()
+                browserImpactJob = scope.launch(workDispatcher) {
+                    val mints = initial.sendItems.mapNotNull { it.mint }.distinct()
+                    if (mints.isEmpty()) return@launch
+                    val mRes = proxyApiClient.getMarketTokens(mints)
+                    if (mRes is ApiResult.Success) {
+                        val enriched = buildBrowserTransactionImpact(
+                            request = pending,
+                            domainLabel = domainLabel,
+                            cluster = cluster,
+                            isProcessing = browserFirewallController.uiState.value.isProcessingWallet,
+                            marketByMint = mRes.data.tokens,
+                        )
+                        _uiState.update { current ->
+                            if (browserFirewallController.uiState.value.pendingRequest?.requestId == pending.requestId) {
+                                current.copy(
+                                    browserState = current.browserState.copy(pendingTransactionImpact = enriched),
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildBrowserTransactionImpact(
+        request: PendingBrowserRequest.SignTransactionRequest,
+        domainLabel: DomainRiskLabel,
+        cluster: SolanaCluster,
+        isProcessing: Boolean,
+        marketByMint: Map<String, MarketQualityInfo>,
+    ): TransactionImpactInfo {
+        val sendItems = ArrayList<EconomicImpactLine>()
+        val permissionChanges = ArrayList<PermissionItem>()
+        val warnings = ArrayList<String>()
+        val techLines = ArrayList<String>()
+        var delegateAddress: String? = null
+        var exposureScopeLabel: String? = null
+        var poisoningInfo: AddressPoisoningInfo? = null
+
+        val knownAddresses = buildList {
+            _uiState.value.wallet.connectedAddress?.let(::add)
+            _uiState.value.history.mapNotNull { it.multisigPda }.forEach(::add)
+        }.distinct()
+
+        techLines.add("RPC method: ${request.method.wireName}")
+        techLines.add("Transactions: ${request.unsignedTransactions.size} (${request.unsignedTransactions.sumOf { it.size }} bytes)")
+
+        for (txBytes in request.unsignedTransactions) {
+            val wire = runCatching { LocalSolanaPrimitives.decodeWireTransaction(txBytes) }.getOrNull()
+            if (wire == null) {
+                warnings.add("Unable to decode wire transaction bytes locally.")
+                continue
+            }
+            val keys = wire.staticAccountKeys
+            for (ix in wire.instructions) {
+                val programId = keys.getOrNull(ix.programIdIndex) ?: ix.programId ?: "UnknownProgram"
+                val ixAccounts = ix.accountIndexes.mapNotNull { keys.getOrNull(it) }
+                when (programId) {
+                    LocalSolanaPrimitives.SYSTEM_PROGRAM_ID -> {
+                        if (ix.data.size >= 12 && LocalSolanaPrimitives.readU32Le(ix.data, 0) == 2u) {
+                            val lamports = LocalSolanaPrimitives.readU64Le(ix.data, 4)
+                            val solUi = IndependentVerificationGate.formatUnits(lamports, 9)
+                            val price = marketByMint[LocalSolanaPrimitives.WRAPPED_SOL_MINT]?.referencePriceUsd
+                            val usd = price?.let { p ->
+                                solUi.toDoubleOrNull()?.times(p)
+                            }
+                            sendItems.add(
+                                EconomicImpactLine(
+                                    symbol = "SOL",
+                                    amountUi = solUi,
+                                    usdValue = usd,
+                                    mint = LocalSolanaPrimitives.WRAPPED_SOL_MINT,
+                                    isOutgoing = true,
+                                ),
+                            )
+                            val dest = ixAccounts.getOrNull(1)
+                            if (dest != null && knownAddresses.isNotEmpty()) {
+                                val addrCheck = AddressSafetyAnalyzer.analyze(dest, knownAddresses)
+                                if (addrCheck.isPoisoningSuspected) {
+                                    val firstMatch = addrCheck.poisoningMatches.firstOrNull()
+                                    if (firstMatch != null) {
+                                        poisoningInfo = AddressPoisoningInfo(
+                                            suspiciousAddress = dest,
+                                            matchedKnownAddress = firstMatch.matchedAddress,
+                                            matchedPrefixChars = firstMatch.matchedPrefix.length,
+                                            matchedSuffixChars = firstMatch.matchedSuffix.length,
+                                            detail = firstMatch.explanation,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID,
+                    LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> {
+                        val tag = ix.data.firstOrNull()?.toInt()?.and(0xFF)
+                        when (tag) {
+                            4, 13 -> {
+                                val delegate = ixAccounts.getOrNull(1)
+                                val mint = if (tag == 13) ixAccounts.getOrNull(2) else null
+                                val rawAmount = if (ix.data.size >= 9) LocalSolanaPrimitives.readU64Le(ix.data, 1) else 0UL
+                                val isUnlimited = rawAmount == ULong.MAX_VALUE
+                                delegateAddress = delegate
+                                exposureScopeLabel = if (isUnlimited) "Unlimited SPL delegate approval" else "SPL delegate approval"
+                                permissionChanges.add(
+                                    PermissionItem(
+                                        scope = PermissionScope.PROPOSAL_CHANGE,
+                                        kind = "DELEGATE_APPROVAL",
+                                        severity = RiskSeverity.CRITICAL,
+                                        title = if (isUnlimited) "Unlimited token delegate approval" else "Token delegate approval",
+                                        detail = "Delegate: ${delegate ?: "unknown"}",
+                                        mint = mint,
+                                        authorityAddress = delegate,
+                                    ),
+                                )
+                            }
+                            6 -> {
+                                permissionChanges.add(
+                                    PermissionItem(
+                                        scope = PermissionScope.PROPOSAL_CHANGE,
+                                        kind = "SET_AUTHORITY",
+                                        severity = RiskSeverity.CRITICAL,
+                                        title = "Changes account or mint authority",
+                                        detail = "Target: ${ixAccounts.getOrNull(0) ?: "unknown"}",
+                                    ),
+                                )
+                            }
+                            9 -> {
+                                permissionChanges.add(
+                                    PermissionItem(
+                                        scope = PermissionScope.PROPOSAL_CHANGE,
+                                        kind = "CLOSE_ACCOUNT",
+                                        severity = RiskSeverity.HIGH,
+                                        title = "Closes token account",
+                                        detail = "Rent destination: ${ixAccounts.getOrNull(1) ?: "unknown"}",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val totalSendUsd = sendItems.mapNotNull { it.usdValue }.takeIf { it.isNotEmpty() }?.sum()
+
+        return TransactionImpactInfo(
+            origin = request.trustedOrigin,
+            host = request.trustedHost,
+            domainLabel = domainLabel,
+            cluster = cluster,
+            title = if (request.broadcastAndConfirm) "Sign & send transaction" else "Sign transaction",
+            isBatch = request.isBatch,
+            transactionCount = request.unsignedTransactions.size,
+            sendItems = sendItems,
+            estimatedValueChangeUsd = totalSendUsd?.let { -it },
+            exposureScopeLabel = exposureScopeLabel,
+            delegateAddress = delegateAddress,
+            addressPoisoning = poisoningInfo,
+            permissionChanges = permissionChanges,
+            warnings = warnings,
+            technicalDetailsLines = techLines,
+            attribution = CoinGeckoAttribution(),
+            dataTier = _uiState.value.workerHealth?.marketDataTier,
+            isProcessing = isProcessing,
+            simulationOnly = request.simulationOnly,
+            simulationReason = request.simulationReason,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Wallet Exposure Scanner & SPL Revoke Flow (Pillar 4)
+    // -------------------------------------------------------------------------
+
+    private data class ParsedExposureTokenAccount(
+        val accountAddress: String,
+        val isToken2022: Boolean,
+        val mint: String,
+        val amount: ULong,
+        val delegate: String?,
+        val delegatedAmount: ULong,
+    )
+
+    fun refreshWalletExposure() {
+        val walletAddress = _uiState.value.wallet.connectedAddress?.takeIf { it.isNotBlank() }
+        val cluster = _uiState.value.wallet.activeCluster
+        if (walletAddress == null) {
+            _uiState.update {
+                it.copy(
+                    walletExposure = WalletExposureUiState(
+                        isWalletConnected = false,
+                        cluster = cluster,
+                    ),
+                )
+            }
+            return
+        }
+
+        exposureScanJob?.cancel()
+        exposureScanJob = scope.launch(workDispatcher) {
+            _uiState.update { current ->
+                current.copy(
+                    walletExposure = current.walletExposure.copy(
+                        isWalletConnected = true,
+                        isLoading = true,
+                        cluster = cluster,
+                        errorMessage = null,
+                    ),
+                )
+            }
+
+            try {
+                val solLamports = runCatching { rpcClient.getBalanceLamports(cluster, walletAddress) }.getOrDefault(0L)
+                val tokenAccounts = rpcClient.getAllOwnerTokenAccounts(cluster, walletAddress)
+
+                val parsed = tokenAccounts.mapNotNull { acc ->
+                    val data = acc.data
+                    if (data.size < 165) return@mapNotNull null
+                    val mint = Base58.encodeToString(data.copyOfRange(0, 32))
+                    val amount = LocalSolanaPrimitives.readU64Le(data, 64)
+                    val delegateOpt = LocalSolanaPrimitives.readU32Le(data, 72)
+                    val hasDelegate = delegateOpt == 1u
+                    val delegate = if (hasDelegate) Base58.encodeToString(data.copyOfRange(76, 108)) else null
+                    val delegatedAmount = if (hasDelegate) LocalSolanaPrimitives.readU64Le(data, 121) else 0UL
+                    ParsedExposureTokenAccount(
+                        accountAddress = acc.address,
+                        isToken2022 = acc.owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID,
+                        mint = mint,
+                        amount = amount,
+                        delegate = delegate,
+                        delegatedAmount = delegatedAmount,
+                    )
+                }
+
+                val distinctMints = parsed.map { it.mint }.distinct()
+                val decodedMints = HashMap<String, LocalSolanaPrimitives.DecodedTokenMint>()
+                for (chunk in distinctMints.chunked(100)) {
+                    val infos = runCatching { rpcClient.getMultipleAccounts(cluster, chunk) }.getOrNull().orEmpty()
+                    chunk.forEachIndexed { idx, mintAddr ->
+                        val mintBytes = infos.getOrNull(idx)?.data ?: return@forEachIndexed
+                        runCatching { LocalSolanaPrimitives.decodeTokenMint(mintBytes) }.getOrNull()?.let {
+                            decodedMints[mintAddr] = it
+                        }
+                    }
+                }
+
+                val marketByMint = HashMap<String, MarketQualityInfo>()
+                val mintsToPrice = (listOf(LocalSolanaPrimitives.WRAPPED_SOL_MINT) + distinctMints).distinct()
+                for (chunk in mintsToPrice.chunked(ProxyApiClient.MAX_MARKET_BATCH_SIZE)) {
+                    val res = proxyApiClient.getMarketTokens(chunk)
+                    if (res is ApiResult.Success) {
+                        marketByMint.putAll(res.data.tokens)
+                    }
+                }
+
+                var portfolioSum = 0.0
+                var hasAnyPricedHolding = false
+                var hasUnpricedHolding = false
+                var exposedSum = 0.0
+                var hasAnyPricedExposure = false
+                var activeDelegateCount = 0
+                var permanentDelegateCount = 0
+
+                if (solLamports > 0L) {
+                    val solPrice = marketByMint[LocalSolanaPrimitives.WRAPPED_SOL_MINT]?.referencePriceUsd
+                    if (solPrice != null && solPrice > 0.0) {
+                        portfolioSum += (solLamports.toDouble() / 1_000_000_000.0) * solPrice
+                        hasAnyPricedHolding = true
+                    } else {
+                        hasUnpricedHolding = true
+                    }
+                }
+
+                val rows = parsed.map { acc ->
+                    val mintInfo = decodedMints[acc.mint]
+                    val decimals = mintInfo?.decimals ?: 6
+                    val market = marketByMint[acc.mint]
+                    val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
+                    val symbol = market?.symbol?.takeIf { it.isNotBlank() } ?: acc.mint.take(6)
+
+                    val balanceUi = IndependentVerificationGate.formatUnits(acc.amount, decimals)
+                    val balanceNumeric = balanceUi.toDoubleOrNull() ?: 0.0
+                    val balanceUsd = if (priceUsd != null) balanceNumeric * priceUsd else null
+                    if (acc.amount > 0UL) {
+                        if (balanceUsd != null) {
+                            portfolioSum += balanceUsd
+                            hasAnyPricedHolding = true
+                        } else {
+                            hasUnpricedHolding = true
+                        }
+                    }
+
+                    val hasActiveSplDelegate = acc.delegate != null && acc.delegatedAmount > 0UL
+                    val permDelegate = mintInfo?.permanentDelegate
+                    val hasPermDelegate = !permDelegate.isNullOrBlank()
+                    val isUnlimited = hasActiveSplDelegate && acc.delegatedAmount == ULong.MAX_VALUE
+
+                    if (hasActiveSplDelegate) activeDelegateCount++
+                    if (hasPermDelegate) permanentDelegateCount++
+
+                    val splExposedRaw = if (hasActiveSplDelegate) {
+                        if (acc.delegatedAmount < acc.amount) acc.delegatedAmount else acc.amount
+                    } else {
+                        0UL
+                    }
+                    val effectiveExposedRaw = if (hasPermDelegate) {
+                        if (acc.amount > splExposedRaw) acc.amount else splExposedRaw
+                    } else {
+                        splExposedRaw
+                    }
+
+                    val exposedUi = IndependentVerificationGate.formatUnits(effectiveExposedRaw, decimals)
+                    val exposedUsd = if (priceUsd != null && effectiveExposedRaw > 0UL) {
+                        (exposedUi.toDoubleOrNull() ?: 0.0) * priceUsd
+                    } else {
+                        null
+                    }
+                    if (exposedUsd != null && exposedUsd > 0.0) {
+                        exposedSum += exposedUsd
+                        hasAnyPricedExposure = true
+                    }
+
+                    val delegatedAmountUi = when {
+                        !hasActiveSplDelegate -> null
+                        isUnlimited -> "Unlimited"
+                        else -> IndependentVerificationGate.formatUnits(acc.delegatedAmount, decimals)
+                    }
+
+                    ExposedTokenRowUi(
+                        tokenAccount = acc.accountAddress,
+                        mint = acc.mint,
+                        symbol = symbol,
+                        balanceUi = balanceUi,
+                        balanceUsd = balanceUsd,
+                        exposedUsd = exposedUsd,
+                        isUnlimitedDelegate = isUnlimited,
+                        delegateAddress = if (hasActiveSplDelegate) acc.delegate else null,
+                        delegatedAmountUi = delegatedAmountUi,
+                        hasPermanentDelegate = hasPermDelegate,
+                        permanentDelegateAddress = permDelegate,
+                        isToken2022 = acc.isToken2022,
+                        canRevoke = hasActiveSplDelegate,
+                    )
+                }.sortedWith(
+                    compareByDescending<ExposedTokenRowUi> { it.hasActiveDelegate }
+                        .thenByDescending { it.hasPermanentDelegate }
+                        .thenByDescending { it.exposedUsd ?: -1.0 }
+                        .thenByDescending { it.balanceUsd ?: -1.0 },
+                )
+
+                val hasRisk = activeDelegateCount > 0 || permanentDelegateCount > 0
+                _uiState.update { current ->
+                    current.copy(
+                        walletExposure = WalletExposureUiState(
+                            isWalletConnected = true,
+                            isLoading = false,
+                            cluster = cluster,
+                            portfolioUsd = if (hasAnyPricedHolding) portfolioSum else null,
+                            hasUnpricedAssets = hasUnpricedHolding,
+                            activeDelegateCount = activeDelegateCount,
+                            permanentDelegateCount = permanentDelegateCount,
+                            balanceExposedUsd = when {
+                                !hasRisk -> 0.0
+                                hasAnyPricedExposure -> exposedSum
+                                else -> null
+                            },
+                            tokenRows = rows,
+                            errorMessage = null,
+                            attribution = CoinGeckoAttribution(),
+                            dataTier = current.workerHealth?.marketDataTier,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { current ->
+                    current.copy(
+                        walletExposure = current.walletExposure.copy(
+                            isWalletConnected = true,
+                            isLoading = false,
+                            errorMessage = "Wallet scan unavailable: ${e.message ?: "RPC error"}",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun revokeDelegatedToken(row: ExposedTokenRowUi) {
+        val owner = _uiState.value.wallet.connectedAddress?.takeIf { it.isNotBlank() }
+        if (owner == null) {
+            _uiState.update { it.copy(inputBannerMessage = "Connect your wallet before revoking a delegate.") }
+            return
+        }
+        if (!row.canRevoke || row.delegateAddress.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    inputBannerMessage = "Token-2022 permanent delegates are mint-level and cannot be revoked via SPL Revoke.",
+                )
+            }
+            return
+        }
+
+        val cluster = _uiState.value.wallet.activeCluster
+        val tokenProgramId = if (row.isToken2022) {
+            LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID
+        } else {
+            LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID
+        }
+
+        scope.launch(workDispatcher) {
+            _uiState.update { current ->
+                current.copy(
+                    walletExposure = current.walletExposure.copy(
+                        tokenRows = current.walletExposure.tokenRows.map {
+                            if (it.tokenAccount == row.tokenAccount) it.copy(isRevoking = true) else it
+                        },
+                    ),
+                )
+            }
+
+            try {
+                val blockhash = rpcClient.getLatestBlockhash(cluster).blockhash
+                val built = SplRevokeInstructionBuilder.build(
+                    cluster = cluster,
+                    tokenAccount = row.tokenAccount,
+                    owner = owner,
+                    recentBlockhash = blockhash,
+                    tokenProgramId = tokenProgramId,
+                    mint = row.mint,
+                    tokenSymbol = row.symbol,
+                    revokedDelegate = row.delegateAddress,
+                    exposedAmountUi = row.delegatedAmountUi ?: row.balanceUi,
+                    balanceExposedUsd = row.exposedUsd,
+                )
+                walletManager.resetSubmissionState()
+                _uiState.update { current ->
+                    current.copy(
+                        activeReviewKind = ActiveReviewKind.RAW_TRANSACTION,
+                        activeRawTransactionBase64 = built.unsignedTransactionBase64,
+                        directTransferDraft = null,
+                        activeReview = built.reviewModel,
+                        workerReviewSnapshot = null,
+                        reviewDiscrepancies = emptyList(),
+                        isLoadingReview = false,
+                        reviewError = null,
+                        lastSigningOutcome = null,
+                        walletExposure = current.walletExposure.copy(
+                            tokenRows = current.walletExposure.tokenRows.map {
+                                if (it.tokenAccount == row.tokenAccount) it.copy(isRevoking = false) else it
+                            },
+                        ),
+                    )
+                }
+                navigateTo(AppDestination.TRANSACTION_REVIEW)
+            } catch (e: Exception) {
+                _uiState.update { current ->
+                    current.copy(
+                        inputBannerMessage = "Could not build revoke transaction: ${e.message ?: "RPC error"}",
+                        walletExposure = current.walletExposure.copy(
+                            tokenRows = current.walletExposure.tokenRows.map {
+                                if (it.tokenAccount == row.tokenAccount) it.copy(isRevoking = false) else it
+                            },
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun toRecentBrowsingSite(url: String): RecentBrowsingSite {
+        val analysis = LocalDomainAnalyzer.analyze(url)
+        return RecentBrowsingSite(
+            host = analysis.normalizedHost.ifBlank { url },
+            url = url,
+            domainLabel = analysis.trustLabel.toBrowserLabel(),
+        )
+    }
+
+    private fun DomainTrustLabel.toBrowserLabel(): DomainRiskLabel = when (this) {
+        DomainTrustLabel.KNOWN_DOMAIN -> DomainRiskLabel.KNOWN_DOMAIN
+        DomainTrustLabel.UNKNOWN -> DomainRiskLabel.UNKNOWN
+        DomainTrustLabel.SUSPICIOUS -> DomainRiskLabel.SUSPICIOUS
+        DomainTrustLabel.BLOCKLISTED -> DomainRiskLabel.BLOCKLISTED
     }
 
     // -------------------------------------------------------------------------

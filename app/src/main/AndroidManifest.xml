@@ -56,7 +56,7 @@
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop"
-            android:theme="@style/Theme.Gatolana">
+            android:theme="@style/Theme.Gatolana.Starting">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -154,6 +154,84 @@
                 <data android:host="www.geckoterminal.com" />
                 <data android:pathPrefix="/solana/pools/" />
                 <data android:pathPrefix="/solana/tokens/" />
+            </intent-filter>
+
+            <!-- Token Platform 7: GMGN -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="gmgn.ai" />
+                <data android:host="www.gmgn.ai" />
+                <data android:pathPrefix="/sol/token/" />
+                <data android:pathPrefix="/solana/token/" />
+            </intent-filter>
+
+            <!-- Token Platform 8: Raydium -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="raydium.io" />
+                <data android:host="www.raydium.io" />
+                <data android:host="v3.raydium.io" />
+                <data android:pathPrefix="/swap" />
+                <data android:pathPrefix="/liquidity" />
+                <data android:pathPrefix="/clmm" />
+                <data android:pathPrefix="/pools/" />
+            </intent-filter>
+
+            <!-- Token Platform 9: RugCheck -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="rugcheck.xyz" />
+                <data android:host="www.rugcheck.xyz" />
+                <data android:pathPrefix="/tokens/" />
+            </intent-filter>
+
+            <!-- Token Platform 10: Solana Explorer -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="explorer.solana.com" />
+                <data android:host="www.explorer.solana.com" />
+                <data android:pathPrefix="/address/" />
+                <data android:pathPrefix="/token/" />
+            </intent-filter>
+
+            <!-- Token Platform 11: Axiom -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="axiom.trade" />
+                <data android:host="www.axiom.trade" />
+                <data android:pathPrefix="/meme/" />
+                <data android:pathPrefix="/t/" />
+                <data android:pathPrefix="/token/" />
+            </intent-filter>
+
+            <!-- Token Platform 12: Photon -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="photon-sol.tinyastro.io" />
+                <data android:host="www.photon-sol.tinyastro.io" />
+                <data android:pathPrefix="/en/lp/" />
+                <data android:pathPrefix="/lp/" />
+                <data android:pathPrefix="/en/token/" />
+                <data android:pathPrefix="/token/" />
+                <data android:pathPrefix="/en/r/" />
             </intent-filter>
 
             <!-- Highlighting a Solana mint or link in X, Telegram, Chrome, etc. -->

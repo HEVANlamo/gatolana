@@ -1,5 +1,7 @@
 package app.gatolana.mobile.data
 
+import app.gatolana.mobile.security.DomainTrustLabel
+import app.gatolana.mobile.security.UrlClassification
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -251,5 +253,117 @@ class GateIntentParserTest {
 
         val empty = GateIntentParser.parse("   ")
         assertTrue(empty is GateTarget.Unsupported)
+    }
+
+    @Test
+    fun parsesSixNewSolanaTokenAndPoolDomains() {
+        // 1. gmgn.ai (direct mint + prefixed referral mint + non-Solana rejection)
+        val gmgnUrl = "https://gmgn.ai/sol/token/$BONK_MINT"
+        val gmgnTarget = GateIntentParser.parse(gmgnUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(gmgnTarget is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (gmgnTarget as GateTarget.TokenInspection).mint)
+        assertEquals("gmgn.ai", gmgnTarget.sourcePlatform)
+
+        val gmgnPrefixed = GateIntentParser.parse("https://www.gmgn.ai/sol/token/ref123_$USDC_MINT")
+        assertTrue(gmgnPrefixed is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (gmgnPrefixed as GateTarget.TokenInspection).mint)
+
+        val gmgnEth = GateIntentParser.parse("https://gmgn.ai/eth/token/0x1234567890abcdef")
+        assertTrue(gmgnEth is GateTarget.Unsupported)
+
+        // 2. raydium.io (swap outputMint, non-quote preference, pool URL)
+        val raySwap = "https://raydium.io/swap/?inputMint=sol&outputMint=$BONK_MINT"
+        val rayTarget = GateIntentParser.parse(raySwap, GateInvocationSource.LINK_CLICK)
+        assertTrue(rayTarget is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (rayTarget as GateTarget.TokenInspection).mint)
+        assertEquals("raydium.io", rayTarget.sourcePlatform)
+
+        val rayPool = "https://v3.raydium.io/pools/$POOL_ADDR"
+        val rayPoolTarget = GateIntentParser.parse(rayPool, GateInvocationSource.LINK_CLICK)
+        assertTrue(rayPoolTarget is GateTarget.PoolUrlTarget)
+        assertEquals("raydium", (rayPoolTarget as GateTarget.PoolUrlTarget).dex)
+        assertEquals(POOL_ADDR, rayPoolTarget.poolAddress)
+
+        // 3. rugcheck.xyz
+        val rugUrl = "https://rugcheck.xyz/tokens/$BONK_MINT"
+        val rugTarget = GateIntentParser.parse(rugUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(rugTarget is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (rugTarget as GateTarget.TokenInspection).mint)
+        assertEquals("rugcheck.xyz", rugTarget.sourcePlatform)
+
+        // 4. explorer.solana.com (with cluster param)
+        val expDevnet = "https://explorer.solana.com/address/$USDC_MINT?cluster=devnet"
+        val expTarget = GateIntentParser.parse(expDevnet, GateInvocationSource.LINK_CLICK)
+        assertTrue(expTarget is GateTarget.TokenInspection)
+        val expToken = expTarget as GateTarget.TokenInspection
+        assertEquals(USDC_MINT, expToken.mint)
+        assertEquals(SolanaCluster.DEVNET, expToken.cluster)
+        assertEquals("explorer.solana.com", expToken.sourcePlatform)
+
+        // 5. axiom.trade (/meme/<pool> and /t/<mint>)
+        val axiomPool = GateIntentParser.parse("https://axiom.trade/meme/$POOL_ADDR", GateInvocationSource.LINK_CLICK)
+        assertTrue(axiomPool is GateTarget.PoolUrlTarget)
+        assertEquals("axiom", (axiomPool as GateTarget.PoolUrlTarget).dex)
+        assertEquals(POOL_ADDR, axiomPool.poolAddress)
+
+        val axiomToken = GateIntentParser.parse("https://axiom.trade/t/$BONK_MINT", GateInvocationSource.LINK_CLICK)
+        assertTrue(axiomToken is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (axiomToken as GateTarget.TokenInspection).mint)
+        assertEquals("axiom.trade", axiomToken.sourcePlatform)
+
+        // 6. photon-sol.tinyastro.io (/en/lp/<pool> and /en/token/<mint>)
+        val photonPool = GateIntentParser.parse(
+            "https://photon-sol.tinyastro.io/en/lp/$POOL_ADDR",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(photonPool is GateTarget.PoolUrlTarget)
+        assertEquals("photon", (photonPool as GateTarget.PoolUrlTarget).dex)
+        assertEquals(POOL_ADDR, photonPool.poolAddress)
+
+        val photonToken = GateIntentParser.parse(
+            "https://photon-sol.tinyastro.io/en/token/$BONK_MINT",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(photonToken is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (photonToken as GateTarget.TokenInspection).mint)
+        assertEquals("photon-sol.tinyastro.io", photonToken.sourcePlatform)
+    }
+
+    @Test
+    fun parsesGeneralWebsitesIntoWebsiteCheckWithClassification() {
+        val youtube = GateIntentParser.parse("https://www.youtube.com/watch?v=abc123", GateInvocationSource.LINK_CLICK)
+        assertTrue(youtube is GateTarget.WebsiteCheck)
+        val ytCheck = youtube as GateTarget.WebsiteCheck
+        assertEquals("www.youtube.com", ytCheck.host)
+        assertEquals(UrlClassification.NORMAL, ytCheck.classification)
+        assertEquals(DomainTrustLabel.UNKNOWN, ytCheck.trustLabel)
+
+        val jupHome = GateIntentParser.parse("https://jup.ag/", GateInvocationSource.LINK_CLICK)
+        assertTrue(jupHome is GateTarget.WebsiteCheck)
+        val jupCheck = jupHome as GateTarget.WebsiteCheck
+        assertEquals("jup.ag", jupCheck.host)
+        assertEquals(UrlClassification.KNOWN_DOMAIN, jupCheck.classification)
+        assertEquals(DomainTrustLabel.KNOWN_DOMAIN, jupCheck.trustLabel)
+
+        val phishing = GateIntentParser.parse("https://jupiter-rewards.example/claim", GateInvocationSource.LINK_CLICK)
+        assertTrue(phishing is GateTarget.WebsiteCheck)
+        val phishCheck = phishing as GateTarget.WebsiteCheck
+        assertEquals("jupiter-rewards.example", phishCheck.host)
+        assertEquals(UrlClassification.SUSPICIOUS, phishCheck.classification)
+        assertEquals(DomainTrustLabel.SUSPICIOUS, phishCheck.trustLabel)
+
+        val blocklisted = GateIntentParser.parse("https://drainer-demo.example/", GateInvocationSource.LINK_CLICK)
+        assertTrue(blocklisted is GateTarget.WebsiteCheck)
+        val blockCheck = blocklisted as GateTarget.WebsiteCheck
+        assertEquals(UrlClassification.BLOCKLISTED, blockCheck.classification)
+        assertEquals(DomainTrustLabel.BLOCKLISTED, blockCheck.trustLabel)
+
+        // Embedded suspicious URL inside shared message still surfaces WebsiteCheck
+        val sharedPhish = GateIntentParser.parse(
+            "Claim rewards now at https://jupiter-rewards.example/airdrop for $BONK_MINT",
+            GateInvocationSource.SHARE_SEND,
+        )
+        assertTrue(sharedPhish is GateTarget.WebsiteCheck)
+        assertEquals(UrlClassification.SUSPICIOUS, (sharedPhish as GateTarget.WebsiteCheck).classification)
     }
 }

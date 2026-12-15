@@ -179,6 +179,8 @@ class SolanaRpcClient(
     companion object {
         const val DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
         const val MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+        const val SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        const val TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
     }
 
     fun endpointFor(cluster: SolanaCluster): String = when (cluster) {
@@ -204,6 +206,66 @@ class SolanaRpcClient(
         val result = rpcCall(cluster, "getBalance", params).jsonObject
         return result["value"]?.jsonPrimitive?.longOrNull
             ?: throw SolanaRpcException(message = "Invalid getBalance response")
+    }
+
+    suspend fun getBalanceLamports(
+        cluster: SolanaCluster,
+        address: String,
+        commitment: String = "confirmed",
+    ): Long = getBalance(
+        cluster = cluster,
+        address = address,
+        commitment = commitment,
+    )
+
+    suspend fun getTokenAccountsByOwner(
+        cluster: SolanaCluster,
+        owner: String,
+        programId: String = SPL_TOKEN_PROGRAM_ID,
+        commitment: String = "confirmed",
+    ): List<SolanaAccountInfo> {
+        val params = buildJsonArray {
+            add(JsonPrimitive(owner))
+            add(buildJsonObject { put("programId", JsonPrimitive(programId)) })
+            add(
+                buildJsonObject {
+                    put("encoding", JsonPrimitive("base64"))
+                    put("commitment", JsonPrimitive(commitment))
+                },
+            )
+        }
+        val result = rpcCall(cluster, "getTokenAccountsByOwner", params).jsonObject
+        val slot = result["context"]?.jsonObject?.get("slot")?.jsonPrimitive?.longOrNull
+        val values = result["value"]?.jsonArray
+            ?: throw SolanaRpcException(message = "Missing value array in getTokenAccountsByOwner response")
+        return values.map { elem ->
+            val entry = elem.jsonObject
+            val pubkey = entry["pubkey"]?.jsonPrimitive?.contentOrNull
+                ?: throw SolanaRpcException(message = "Missing pubkey in getTokenAccountsByOwner entry")
+            val accountObj = entry["account"]?.jsonObject
+                ?: throw SolanaRpcException(message = "Missing account object for token account $pubkey")
+            parseAccountInfo(pubkey, accountObj, slot)
+        }
+    }
+
+    suspend fun getAllOwnerTokenAccounts(
+        cluster: SolanaCluster,
+        owner: String,
+        commitment: String = "confirmed",
+    ): List<SolanaAccountInfo> {
+        val splTokenAccounts = getTokenAccountsByOwner(
+            cluster = cluster,
+            owner = owner,
+            programId = SPL_TOKEN_PROGRAM_ID,
+            commitment = commitment,
+        )
+        val token2022Accounts = getTokenAccountsByOwner(
+            cluster = cluster,
+            owner = owner,
+            programId = TOKEN_2022_PROGRAM_ID,
+            commitment = commitment,
+        )
+        return (splTokenAccounts + token2022Accounts).distinctBy { it.address }
     }
 
     suspend fun getLatestBlockhash(

@@ -1,5 +1,9 @@
 package app.gatolana.mobile.data
 
+import app.gatolana.mobile.security.DomainAnalysisResult
+import app.gatolana.mobile.security.DomainTrustLabel
+import app.gatolana.mobile.security.LocalDomainAnalyzer
+import app.gatolana.mobile.security.UrlClassification
 import com.funkatronics.encoders.Base58
 import java.net.URI
 import java.net.URLDecoder
@@ -71,6 +75,17 @@ interface GateTarget {
         override val source: GateInvocationSource = GateInvocationSource.DEEP_LINK,
     ) : GateTarget
 
+    data class WebsiteCheck(
+        val url: String,
+        val host: String,
+        val classification: UrlClassification,
+        val trustLabel: DomainTrustLabel = LocalDomainAnalyzer.defaultTrustLabelFor(classification),
+        val analysis: DomainAnalysisResult? = null,
+        override val rawInput: String = url,
+        override val originalUrl: String? = url,
+        override val source: GateInvocationSource = GateInvocationSource.LINK_CLICK,
+    ) : GateTarget
+
     data class Unsupported(
         override val rawInput: String,
         val reason: String,
@@ -138,7 +153,7 @@ object GateIntentParser {
             parseSolanaUri(solanaUri, trimmed, effectiveSource)?.let { return it }
         }
 
-        // 3. Check for direct or embedded HTTP(S) URL (6 token platforms + Gatolana Worker App Links)
+        // 3. Check for direct or embedded HTTP(S) URL (12 token platforms + Gatolana Worker App Links + WebsiteCheck)
         val directUrl = if (
             (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) &&
             trimmed.none { it.isWhitespace() }
@@ -166,6 +181,27 @@ object GateIntentParser {
             parseHttpsUrl(urlStr, trimmed, effectiveSource)?.let { return it }
         }
 
+        // 3b. Direct HTTP(S) URLs not matching a token/pool/app-link route become WebsiteCheck targets
+        if (directUrl != null) {
+            buildWebsiteCheckTarget(
+                urlStr = directUrl,
+                originalInput = trimmed,
+                source = source ?: GateInvocationSource.LINK_CLICK,
+            )?.let { return it }
+        }
+
+        // 3c. Embedded suspicious/blocklisted URLs take priority over arbitrary text tokens
+        val embeddedWebsiteChecks = candidateUrls.mapNotNull { urlStr ->
+            buildWebsiteCheckTarget(
+                urlStr = urlStr,
+                originalInput = trimmed,
+                source = source ?: GateInvocationSource.PROCESS_TEXT,
+            )
+        }
+        embeddedWebsiteChecks.firstOrNull {
+            it.classification == UrlClassification.BLOCKLISTED || it.classification == UrlClassification.SUSPICIOUS
+        }?.let { return it }
+
         // 4. Direct or embedded 32-byte Base58 Solana mint/pubkey -> Mainnet Token Inspection
         val candidate = BASE58_CANDIDATE_REGEX.findAll(trimmed)
             .map { it.value }
@@ -181,6 +217,9 @@ object GateIntentParser {
                 source = effectiveSource,
             )
         }
+
+        // 5. Fallback to embedded WebsiteCheck if shared text contained an HTTP(S) link
+        embeddedWebsiteChecks.firstOrNull()?.let { return it }
 
         return GateTarget.Unsupported(
             rawInput = trimmed,
@@ -347,7 +386,7 @@ object GateIntentParser {
             }
         }
 
-        // B. 6 supported token platforms
+        // B. 12 supported token platforms
         return when (host) {
             "pump.fun", "www.pump.fun" -> {
                 if (segments.size >= 2 && segments[0].equals("coin", ignoreCase = true)) {
@@ -560,8 +599,304 @@ object GateIntentParser {
                 }
             }
 
+            "gmgn.ai", "www.gmgn.ai" -> {
+                if (segments.size >= 3 && segments[1].equals("token", ignoreCase = true)) {
+                    val chain = segments[0].lowercase()
+                    if (chain != "sol" && chain != "solana") {
+                        return GateTarget.Unsupported(
+                            rawInput = originalInput,
+                            reason = "GMGN link targets non-Solana chain '$chain'.",
+                            originalUrl = urlStr,
+                            source = source,
+                        )
+                    }
+                    val rawTokenSeg = decodeSegment(segments[2])
+                    val mint = when {
+                        isValidSolanaPublicKey(rawTokenSeg) -> rawTokenSeg
+                        isValidSolanaPublicKey(rawTokenSeg.substringAfterLast('_')) ->
+                            rawTokenSeg.substringAfterLast('_')
+                        else -> null
+                    }
+                    if (mint != null) {
+                        GateTarget.TokenInspection(
+                            mint = mint,
+                            cluster = SolanaCluster.MAINNET_BETA,
+                            rawInput = originalInput,
+                            originalUrl = urlStr,
+                            sourcePlatform = "gmgn.ai",
+                            source = source,
+                        )
+                    } else {
+                        GateTarget.Unsupported(
+                            rawInput = originalInput,
+                            reason = "GMGN link does not contain a valid Solana token mint.",
+                            originalUrl = urlStr,
+                            source = source,
+                        )
+                    }
+                } else {
+                    null
+                }
+            }
+
+            "raydium.io", "www.raydium.io", "v3.raydium.io" -> {
+                val first = segments.firstOrNull()?.lowercase()
+                val poolIdQuery = query["pool_id"] ?: query["poolId"]
+                val tokenQuery = query["token"]
+                val swapMint = extractRaydiumSwapMint(query)
+
+                when {
+                    swapMint != null -> GateTarget.TokenInspection(
+                        mint = swapMint,
+                        cluster = SolanaCluster.MAINNET_BETA,
+                        rawInput = originalInput,
+                        originalUrl = urlStr,
+                        sourcePlatform = "raydium.io",
+                        source = source,
+                    )
+
+                    tokenQuery != null && isValidSolanaPublicKey(tokenQuery) -> GateTarget.TokenInspection(
+                        mint = tokenQuery,
+                        cluster = SolanaCluster.MAINNET_BETA,
+                        rawInput = originalInput,
+                        originalUrl = urlStr,
+                        sourcePlatform = "raydium.io",
+                        source = source,
+                    )
+
+                    poolIdQuery != null && isValidSolanaPublicKey(poolIdQuery) -> GateTarget.PoolUrlTarget(
+                        dex = "raydium",
+                        poolAddress = poolIdQuery,
+                        originalUrl = urlStr,
+                        cluster = SolanaCluster.MAINNET_BETA,
+                        rawInput = originalInput,
+                        source = source,
+                    )
+
+                    first == "pools" && segments.size >= 2 -> {
+                        val poolAddr = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(poolAddr)) {
+                            GateTarget.PoolUrlTarget(
+                                dex = "raydium",
+                                poolAddress = poolAddr,
+                                originalUrl = urlStr,
+                                cluster = SolanaCluster.MAINNET_BETA,
+                                rawInput = originalInput,
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Raydium pool link does not contain a valid Solana pool address.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    else -> null
+                }
+            }
+
+            "rugcheck.xyz", "www.rugcheck.xyz" -> {
+                if (segments.size >= 2 && segments[0].equals("tokens", ignoreCase = true)) {
+                    val mint = decodeSegment(segments[1])
+                    if (isValidSolanaPublicKey(mint)) {
+                        GateTarget.TokenInspection(
+                            mint = mint,
+                            cluster = SolanaCluster.MAINNET_BETA,
+                            rawInput = originalInput,
+                            originalUrl = urlStr,
+                            sourcePlatform = "rugcheck.xyz",
+                            source = source,
+                        )
+                    } else {
+                        GateTarget.Unsupported(
+                            rawInput = originalInput,
+                            reason = "RugCheck link does not contain a valid Solana token mint.",
+                            originalUrl = urlStr,
+                            source = source,
+                        )
+                    }
+                } else {
+                    null
+                }
+            }
+
+            "explorer.solana.com", "www.explorer.solana.com" -> {
+                val first = segments.firstOrNull()?.lowercase()
+                if (segments.size >= 2 && (first == "address" || first == "token")) {
+                    val addr = decodeSegment(segments[1])
+                    if (isValidSolanaPublicKey(addr)) {
+                        val cluster = parseCluster(query["cluster"], default = SolanaCluster.MAINNET_BETA)
+                        GateTarget.TokenInspection(
+                            mint = addr,
+                            cluster = cluster,
+                            rawInput = originalInput,
+                            originalUrl = urlStr,
+                            sourcePlatform = "explorer.solana.com",
+                            source = source,
+                        )
+                    } else {
+                        GateTarget.Unsupported(
+                            rawInput = originalInput,
+                            reason = "Solana Explorer link does not contain a valid Solana address.",
+                            originalUrl = urlStr,
+                            source = source,
+                        )
+                    }
+                } else {
+                    null
+                }
+            }
+
+            "axiom.trade", "www.axiom.trade" -> {
+                val first = segments.firstOrNull()?.lowercase()
+                when (first) {
+                    "meme" -> {
+                        val addr = segments.getOrNull(1)?.let(::decodeSegment)
+                        if (addr != null && isValidSolanaPublicKey(addr)) {
+                            GateTarget.PoolUrlTarget(
+                                dex = "axiom",
+                                poolAddress = addr,
+                                originalUrl = urlStr,
+                                cluster = SolanaCluster.MAINNET_BETA,
+                                rawInput = originalInput,
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Axiom link does not contain a valid Solana pool or token address.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    "t", "token" -> {
+                        val mint = segments.getOrNull(1)?.let(::decodeSegment)
+                        if (mint != null && isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = SolanaCluster.MAINNET_BETA,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "axiom.trade",
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Axiom link does not contain a valid Solana token mint.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    else -> null
+                }
+            }
+
+            "photon-sol.tinyastro.io", "www.photon-sol.tinyastro.io" -> {
+                val lpIdx = segments.indexOfFirst { it.equals("lp", ignoreCase = true) }
+                val tokenIdx = segments.indexOfFirst { it.equals("token", ignoreCase = true) }
+                val refIdx = segments.indexOfFirst { it.equals("r", ignoreCase = true) }
+                when {
+                    lpIdx >= 0 && lpIdx + 1 < segments.size -> {
+                        val poolAddr = decodeSegment(segments[lpIdx + 1])
+                        if (isValidSolanaPublicKey(poolAddr)) {
+                            GateTarget.PoolUrlTarget(
+                                dex = "photon",
+                                poolAddress = poolAddr,
+                                originalUrl = urlStr,
+                                cluster = SolanaCluster.MAINNET_BETA,
+                                rawInput = originalInput,
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Photon LP link does not contain a valid Solana pool address.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    tokenIdx >= 0 && tokenIdx + 1 < segments.size -> {
+                        val mint = decodeSegment(segments[tokenIdx + 1])
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = SolanaCluster.MAINNET_BETA,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "photon-sol.tinyastro.io",
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Photon token link does not contain a valid Solana mint.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    refIdx >= 0 && segments.lastIndex > refIdx -> {
+                        val mint = decodeSegment(segments.last())
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = SolanaCluster.MAINNET_BETA,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "photon-sol.tinyastro.io",
+                                source = source,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+
+                    else -> null
+                }
+            }
+
             else -> null
         }
+    }
+
+    private fun buildWebsiteCheckTarget(
+        urlStr: String,
+        originalInput: String,
+        source: GateInvocationSource,
+    ): GateTarget.WebsiteCheck? {
+        val analysis = LocalDomainAnalyzer.analyze(urlStr)
+        if (analysis.normalizedHost.isBlank()) return null
+        return GateTarget.WebsiteCheck(
+            url = urlStr,
+            host = analysis.normalizedHost,
+            classification = analysis.classification,
+            trustLabel = analysis.trustLabel,
+            analysis = analysis,
+            rawInput = originalInput,
+            originalUrl = urlStr,
+            source = source,
+        )
+    }
+
+    private fun extractRaydiumSwapMint(query: Map<String, String>): String? {
+        val outputParam = query["outputMint"] ?: query["outputCurrency"]
+        val inputParam = query["inputMint"] ?: query["inputCurrency"]
+        val candidates = listOfNotNull(outputParam, inputParam)
+            .map { it.trim() }
+            .filter { isValidSolanaPublicKey(it) }
+        if (candidates.isEmpty()) return null
+        return candidates.firstOrNull { it !in COMMON_QUOTE_MINTS } ?: candidates.first()
     }
 
     private fun extractJupiterSwapMint(

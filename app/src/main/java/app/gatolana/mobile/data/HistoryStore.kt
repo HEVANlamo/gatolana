@@ -99,11 +99,20 @@ class HistoryStore(
         private const val KEY_ENTRIES = "history_entries_json"
         private const val KEY_DEMO_SESSION_ID = "last_demo_session_id"
         private const val KEY_DEMO_SESSION_WALLET = "last_demo_session_wallet"
+        private const val KEY_SAVE_BROWSING_HISTORY = "save_browsing_history"
+        private const val KEY_RECENT_URLS = "recent_browsing_urls_json"
+        private const val MAX_RECENT_URLS = 40
     }
 
     private val lock = Any()
     private val _entries = MutableStateFlow(loadEntries())
     val entries: StateFlow<List<HistoryEntry>> = _entries.asStateFlow()
+
+    private val _saveBrowsingHistory = MutableStateFlow(loadSaveBrowsingHistory())
+    val saveBrowsingHistory: StateFlow<Boolean> = _saveBrowsingHistory.asStateFlow()
+
+    private val _recentUrls = MutableStateFlow(loadRecentUrls())
+    val recentUrls: StateFlow<List<String>> = _recentUrls.asStateFlow()
 
     fun record(entry: HistoryEntry): HistoryEntry {
         synchronized(lock) {
@@ -154,6 +163,40 @@ class HistoryStore(
         }
     }
 
+    fun isSaveBrowsingHistoryEnabled(): Boolean = _saveBrowsingHistory.value
+
+    fun setSaveBrowsingHistory(enabled: Boolean) {
+        synchronized(lock) {
+            storage.putString(KEY_SAVE_BROWSING_HISTORY, enabled.toString())
+            _saveBrowsingHistory.value = enabled
+            if (!enabled) {
+                storage.putString(KEY_RECENT_URLS, null)
+                _recentUrls.value = emptyList()
+            }
+        }
+    }
+
+    fun recordVisitedUrl(url: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            if (!_saveBrowsingHistory.value) return
+            // Store origin + path without sensitive query/fragment tokens to stay privacy-first
+            val sanitized = sanitizeUrlForLocalHistory(clean) ?: return
+            val updated = (listOf(sanitized) + _recentUrls.value.filterNot { it == sanitized })
+                .take(MAX_RECENT_URLS)
+            persistRecentUrls(updated)
+            _recentUrls.value = updated
+        }
+    }
+
+    fun clearBrowsingHistory() {
+        synchronized(lock) {
+            storage.putString(KEY_RECENT_URLS, null)
+            _recentUrls.value = emptyList()
+        }
+    }
+
     fun saveLastDemoSession(sessionId: String, judgeWallet: String) {
         synchronized(lock) {
             storage.putString(KEY_DEMO_SESSION_ID, sessionId)
@@ -185,5 +228,34 @@ class HistoryStore(
     private fun persistEntries(list: List<HistoryEntry>) {
         val encoded = json.encodeToString(list)
         storage.putString(KEY_ENTRIES, encoded)
+    }
+
+    private fun loadSaveBrowsingHistory(): Boolean {
+        val raw = storage.getString(KEY_SAVE_BROWSING_HISTORY) ?: return true
+        return raw.toBooleanStrictOrNull() ?: true
+    }
+
+    private fun loadRecentUrls(): List<String> {
+        if (!loadSaveBrowsingHistory()) return emptyList()
+        val raw = storage.getString(KEY_RECENT_URLS) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString<List<String>>(raw).take(MAX_RECENT_URLS)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistRecentUrls(urls: List<String>) {
+        val encoded = json.encodeToString(urls)
+        storage.putString(KEY_RECENT_URLS, encoded)
+    }
+
+    private fun sanitizeUrlForLocalHistory(raw: String): String? {
+        val withoutFragment = raw.substringBefore('#').trim()
+        if (!withoutFragment.startsWith("https://", ignoreCase = true) &&
+            !withoutFragment.startsWith("http://", ignoreCase = true)
+        ) {
+            return null
+        }
+        // Strip query params so auth tokens or referral secrets are never persisted locally
+        return withoutFragment.substringBefore('?').trimEnd('/').ifBlank { null }
     }
 }
