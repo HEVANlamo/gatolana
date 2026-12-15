@@ -93,6 +93,20 @@ Gatolana sits between everyday mobile links and your external Solana wallet. Set
 5. **Test 6 Read-Only Simulated Examples + Live Devnet dApp:** Open **Settings -> Devnet test mode** -> **Devnet verification** to trigger Scenarios 1–6 (phishing, suspicious connect, blind signature, unlimited approval, fake token poisoning, Token-2022 permissions) and Scenario 7 (`demo_dapp.html` live `0.0001 SOL` Devnet transfer).
 6. **Test Wallet (MWA 2.0), SGT/SKR Exposure & Squads v4 Co-Signer:** Open **Wallet** -> tap **Connect wallet** (`Phantom`, `Solflare`, `Backpack`, or `FakeWallet`) to inspect **Seeker Genesis Token**, **SKR balance**, and **Wallet exposure** (`Review permissions`), then open **Squads Co-Signer -> Start Devnet session** to inspect and sign real on-chain Squads v4 proposals (**Approve & Execute** / **Reject**).
 
+### Live Mainnet Test Links for Judges
+
+Paste or open any of these real Mainnet URLs in Gatolana (or tap them externally with Gatolana set as Default Browser) to verify different on-chain and CoinGecko risk profiles:
+
+| Test Purpose | Token / Pool | Live URL | Expected Review Output |
+|---|---|---|---|
+| **Clean Blue-Chip Control (SPL)** | `JUP` (`JUPyiw...DvCN`) | https://solscan.io/token/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN | Live CoinGecko price & deep liquidity, mature pool, Mint/Freeze revoked, `0` risky authorities |
+| **Token-2022 Permanent Delegate** | `PYUSD` (`2b1kV6...4GXo`) | https://solscan.io/token/2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo | Token-2022, `Mint authority: Active`, `Freeze authority: Active`, **Permanent delegate active** |
+| **Token-2022 Transfer Fee** | `BERN` (`CKfats...MCWxo`) | https://solscan.io/token/CKfatsPMUf8SkiURsDXs7eK6GWb4Jsd6UDbs7twMCWxo | Token-2022 **Transfer fee (2.69%)** decoded directly from on-chain mint TLV |
+| **Thin-Liquidity Pump.fun Launch** | `greg` (`3xUNcw...pump`) | https://pump.fun/coin/3xUNcwviqRYzWoBuSsgRf5g6sKppnYTKPYTJi9owpump | Thin pool liquidity & low 24h volume surfaced via CoinGecko Pro + Token-2022 check |
+| **DEX Pool URL Resolution** | Orca `SOL/USDC` (`Czfq3x...44zE`) | https://dexscreener.com/solana/Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE | Worker resolves pool address to underlying Solana token via CoinGecko Pro |
+| **Vanity / Non-Canonical USDC Mint** | `USDC2y...yqeB` | https://solscan.io/token/USDC2yom19PGXYCNYSbj7K5je9shQLQ7wfDkcdXyqeB | Vanity `USDC...` address differing from canonical USDC mint (`EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`) |
+| **Controlled Phishing Fixture (RFC 2606)** | Lookalike domain | `https://jupiter-rewards.example/claim-airdrop` | Local `SUSPICIOUS` domain sheet (*"This domain resembles jup.ag"*) before page load |
+
 ---
 
 ## Architecture & Repository Layout
