@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import app.gatolana.mobile.data.CoinGeckoAttribution
 import app.gatolana.mobile.data.GatolanaContract
 import app.gatolana.mobile.data.SolanaCluster
+import app.gatolana.mobile.security.FakeTokenDetector
 import app.gatolana.mobile.ui.theme.SunlitMonoStyle
 import app.gatolana.mobile.ui.theme.SunlitPalette
 
@@ -77,6 +78,9 @@ data class ExposedTokenRowUi(
 ) {
     val hasActiveDelegate: Boolean
         get() = !delegateAddress.isNullOrBlank()
+
+    val isOfficialSkr: Boolean
+        get() = mint == FakeTokenDetector.OFFICIAL_SKR_MINT
 }
 
 data class WalletExposureUiState(
@@ -92,7 +96,17 @@ data class WalletExposureUiState(
     val errorMessage: String? = null,
     val attribution: CoinGeckoAttribution = CoinGeckoAttribution(),
     val dataTier: String? = null,
-)
+    val skrBalanceUi: String? = null,
+    val skrUsdValue: Double? = null,
+    val skrExposedUsd: Double? = null,
+    val skrHasActiveDelegate: Boolean = false,
+) {
+    val skrRow: ExposedTokenRowUi?
+        get() = tokenRows.firstOrNull { it.isOfficialSkr }
+
+    val hasSkrSummary: Boolean
+        get() = skrRow != null || !skrBalanceUi.isNullOrBlank()
+}
 
 @Composable
 fun WalletExposureCard(
@@ -107,7 +121,18 @@ fun WalletExposureCard(
     val uriHandler = LocalUriHandler.current
     var showPermissionsSheet by remember { mutableStateOf(false) }
 
-    val hasExposureRisk = state.activeDelegateCount > 0 || state.permanentDelegateCount > 0
+    val hasExposureRisk = state.activeDelegateCount > 0 ||
+        state.permanentDelegateCount > 0 ||
+        state.skrHasActiveDelegate ||
+        (state.skrRow?.let { it.hasActiveDelegate || it.hasPermanentDelegate } == true)
+
+    val openModal = {
+        if (onReviewPermissions != null) {
+            onReviewPermissions()
+        } else {
+            showPermissionsSheet = true
+        }
+    }
 
     if (showPermissionsSheet) {
         WalletPermissionsModalSheet(
@@ -218,7 +243,7 @@ fun WalletExposureCard(
         // 3-Metric Summary Row: Portfolio | Active delegates | Balance exposed
         val portfolioDisplay = when {
             state.portfolioUsd != null -> formatUsdPrice(state.portfolioUsd)
-            state.tokenRows.isEmpty() && !state.hasUnpricedAssets -> "$0.00"
+            state.tokenRows.isEmpty() && !state.hasUnpricedAssets && !state.hasSkrSummary -> "$0.00"
             else -> "Price unavailable"
         }
         val exposedDisplay = when {
@@ -234,7 +259,7 @@ fun WalletExposureCard(
             ExposureSummaryTile(
                 label = "Portfolio",
                 value = portfolioDisplay,
-                valueColor = if (state.portfolioUsd == null && state.tokenRows.isNotEmpty()) {
+                valueColor = if (state.portfolioUsd == null && (state.tokenRows.isNotEmpty() || state.hasUnpricedAssets || state.hasSkrSummary)) {
                     SunlitPalette.Warning
                 } else {
                     SunlitPalette.TextPrimary
@@ -318,9 +343,24 @@ fun WalletExposureCard(
             }
         }
 
-        // Token Rows Preview (prioritize delegated accounts, then highest value)
-        val previewRows = remember(state.tokenRows) {
-            state.tokenRows
+        // Official SKR (Seeker) Row when present
+        if (state.hasSkrSummary) {
+            SkrHoldingSpotlightRow(
+                skrRow = state.skrRow,
+                fallbackBalanceUi = state.skrBalanceUi,
+                fallbackUsdValue = state.skrUsdValue,
+                fallbackExposedUsd = state.skrExposedUsd,
+                fallbackHasActiveDelegate = state.skrHasActiveDelegate,
+                onReviewPermissions = openModal,
+            )
+        }
+
+        // Token Rows Preview (prioritize delegated accounts, then highest value; SKR already shown above)
+        val otherTokenRows = remember(state.tokenRows) {
+            state.tokenRows.filterNot { it.isOfficialSkr }
+        }
+        val previewRows = remember(otherTokenRows) {
+            otherTokenRows
                 .sortedWith(
                     compareByDescending<ExposedTokenRowUi> { it.hasActiveDelegate }
                         .thenByDescending { it.hasPermanentDelegate }
@@ -346,9 +386,9 @@ fun WalletExposureCard(
                         }
                         ExposureTokenCompactRow(row = row)
                     }
-                    if (state.tokenRows.size > previewRows.size) {
+                    if (otherTokenRows.size > previewRows.size) {
                         Text(
-                            text = "+${state.tokenRows.size - previewRows.size} more token accounts",
+                            text = "+${otherTokenRows.size - previewRows.size} more token accounts",
                             style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
                         )
                     }
@@ -396,14 +436,6 @@ fun WalletExposureCard(
         }
 
         // Action Button: [ Review permissions ]
-        val openModal = {
-            if (onReviewPermissions != null) {
-                onReviewPermissions()
-            } else {
-                showPermissionsSheet = true
-            }
-        }
-
         if (hasExposureRisk) {
             Button(
                 onClick = openModal,
@@ -412,12 +444,12 @@ fun WalletExposureCard(
                 contentPadding = PaddingValues(vertical = 12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SunlitPalette.Action,
-                    contentColor = Color.White,
+                    contentColor = SunlitPalette.OnAction,
                 ),
             ) {
                 Text(
                     text = "Review permissions",
-                    style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.OnAction),
                 )
             }
         } else {
@@ -427,12 +459,141 @@ fun WalletExposureCard(
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(vertical = 12.dp),
                 border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SunlitPalette.Surface,
+                    contentColor = SunlitPalette.TextPrimary,
+                ),
             ) {
                 Text(
                     text = "Review permissions",
                     style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SkrHoldingSpotlightRow(
+    skrRow: ExposedTokenRowUi?,
+    fallbackBalanceUi: String?,
+    fallbackUsdValue: Double?,
+    fallbackExposedUsd: Double?,
+    fallbackHasActiveDelegate: Boolean,
+    onReviewPermissions: () -> Unit,
+) {
+    val balanceUi = skrRow?.balanceUi?.takeIf { it.isNotBlank() } ?: fallbackBalanceUi.orEmpty()
+    val balanceUsd = skrRow?.balanceUsd ?: fallbackUsdValue
+    val hasSplDelegate = skrRow?.hasActiveDelegate == true || (skrRow == null && fallbackHasActiveDelegate)
+    val isUnlimitedDelegate = skrRow?.isUnlimitedDelegate == true
+    val hasPermanentDelegate = skrRow?.hasPermanentDelegate == true
+    val hasAnyDelegate = hasSplDelegate || hasPermanentDelegate
+    val exposedUsd = skrRow?.exposedUsd ?: fallbackExposedUsd
+
+    val containerColor = when {
+        hasSplDelegate -> SunlitPalette.CriticalSoft
+        hasPermanentDelegate -> SunlitPalette.WarningSoft
+        else -> SunlitPalette.ActionSoft
+    }
+    val borderColor = when {
+        hasSplDelegate -> SunlitPalette.Critical.copy(alpha = 0.35f)
+        hasPermanentDelegate -> SunlitPalette.Warning.copy(alpha = 0.35f)
+        else -> SunlitPalette.Action.copy(alpha = 0.25f)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (hasAnyDelegate) {
+                    Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onReviewPermissions)
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "SKR",
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            color = SunlitPalette.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    if (hasSplDelegate) {
+                        SunlitPillBadge(
+                            text = if (isUnlimitedDelegate) "Unlimited" else "Delegate",
+                            textColor = SunlitPalette.Critical,
+                            containerColor = SunlitPalette.Surface,
+                            borderColor = SunlitPalette.Critical.copy(alpha = 0.35f),
+                        )
+                    } else if (hasPermanentDelegate) {
+                        SunlitPillBadge(
+                            text = "Permanent delegate",
+                            textColor = SunlitPalette.Warning,
+                            containerColor = SunlitPalette.Surface,
+                            borderColor = SunlitPalette.Warning.copy(alpha = 0.35f),
+                        )
+                    } else {
+                        SunlitPillBadge(
+                            text = "Seeker",
+                            textColor = SunlitPalette.Action,
+                            containerColor = SunlitPalette.Surface,
+                            borderColor = SunlitPalette.Action.copy(alpha = 0.25f),
+                        )
+                    }
+                }
+                Text(
+                    text = if (hasAnyDelegate) "$balanceUi SKR · Seeker" else "$balanceUi SKR",
+                    style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (hasAnyDelegate) {
+                    val exposedText = exposedUsd?.let(::formatUsdPrice) ?: "Price unavailable"
+                    Text(
+                        text = "Exposed: $exposedText",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = if (exposedUsd != null) SunlitPalette.Critical else SunlitPalette.Warning,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Text(
+                text = balanceUsd?.let(::formatUsdPrice) ?: "Price unavailable",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    color = if (balanceUsd != null) SunlitPalette.TextPrimary else SunlitPalette.Warning,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
@@ -671,6 +832,10 @@ fun WalletPermissionsModalSheet(
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(vertical = 12.dp),
                 border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = SunlitPalette.Surface,
+                    contentColor = SunlitPalette.TextPrimary,
+                ),
             ) {
                 Text(
                     text = "Close",

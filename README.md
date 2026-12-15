@@ -1,198 +1,196 @@
-# Gatolana (v2.1 — The Gate)
+# Gatolana (v2.2.0 — Consumer Production Release)
 
-> *Inspect links, signatures, transaction impact, and wallet exposure before you sign.*
+> *Inspect links, tokens, signatures, transaction impact, and wallet exposure before you sign.*
 
-A **wallet-agnostic, native-first Solana review layer** (`app.gatolana.mobile`), built with **Pure Kotlin + Jetpack Compose (Material 3)** and paired with a **Cloudflare Workers (Hono TypeScript)** market-data & privacy guard proxy and **Desktop QR Web App**.
+**Gatolana** (`app.gatolana.mobile`, `v2.2.0`, `versionCode = 4`) is a **Browser-first, wallet-agnostic Solana review layer for Android and Solana Seeker**, built with **Pure Kotlin + Jetpack Compose (Material 3)** and backed by an optional **Cloudflare Workers (Hono TypeScript)** market-data and hostname-only guard proxy.
 
-Gatolana v2.1 centers on **4 Core Pillars** with **CoinGecko market data at the decision center**:
+---
 
-1. **Link Review** — Checks domain risk and Solana token links locally first (`NORMAL`, `KNOWN DOMAIN`, `TOKEN LINK`, `SUSPICIOUS`, `BLOCKLISTED`) without interrupting ordinary websites (YouTube, news, social feeds).
-2. **Signature Review** — Decodes `signMessage` and Sign-In With Solana (SIWS) payloads into readable fields, surfacing blind-signing risks and domain mismatches.
-3. **Transaction Impact (CoinGecko Economic Impact + Fake Token Detection)** — Quantifies **Estimated value change** and **Balance exposed** in USD using CoinGecko prices and pool liquidity at signing time, and checks every token mint against an offline **Canonical Mint Registry** with zero-width/homoglyph normalization (`Token identity mismatch`: `Expected mint` vs `Received mint`).
-4. **Wallet Exposure** — Scans SPL Token and Token-2022 accounts (`getTokenAccountsByOwner`) for active delegates and Token-2022 mint permissions (`PermanentDelegate`, `FreezeAuthority`, `TransferFeeConfig`, `TransferHook`), values exposed balances via CoinGecko, and builds clean SPL `Revoke` instructions routed through `TransactionReviewScreen` and MWA 2.0.
+## What Changed in v2.2.0 (Consumer Production Release)
 
-- **Native-First Web3 Browser:** 100% Native Kotlin/Compose chrome, decoders, analyzers, and review sheets; Android `WebView` is restricted strictly to rendering third-party web pages behind a single-method `@JavascriptInterface` bridge (`postMessage(requestJson)`) whose origin is read exclusively from `webView.url` on the Android main thread.
-- **Hostname-Only Privacy Guard (`/v1/guard/*`):** Domain checks send **only bare hostnames** (`jup.ag`, `jupiter-rewards.example`). Full URLs containing `://`, paths `/`, or queries `?` are rejected with HTTP `400 PRIVACY_HOST_ONLY` and never logged.
-- **Squads v4 Co-Signer (Secondary / Optional Mode):** Preserved for desktop-to-mobile 2-of-2 proposal verification and Per-Session Devnet Demo Vault sessions.
-- **Brand Identity — The Gate:** Geometric 3-path **G** mark (`#2457E6` / `#1539A8` split at 45° with `#54C8FF` cyan tip on `#F5F7FB`), Android Adaptive + Monochrome icons, and a native Compose `Canvas` cold-launch overlay (automatically skipped on deep links, share intents, wallet returns, or reduced-motion settings).
+1. **Browser-First Consumer Home (`Browser` | `Scan` | `History` | `Wallet` + `Settings`):**
+   - Opens directly to the clean consumer **Browser** home (search/URL bar, `Jupiter`, `Pump.fun`, `Raydium` shortcuts, local `Recent` list, and an optional dismissible `Set as default browser` strip when `ROLE_BROWSER` is not yet held).
+   - Removes hackathon demo banners (`Try demo ->`, top-right `Demos` pill, and `Demo dApp` shortcut) from the production Home surface; Devnet testing lives cleanly under **Settings -> Devnet test mode** (and **Developer Tools -> Test Scenarios** in debug builds).
+   - Preserves **"The Gate"** brand identity (`#2457E6` / `#1539A8` / `#54C8FF`), `GatolanaLaunchOverlay` cold-launch animation (`LaunchIntroPolicy` skips on external links, QR intents, wallet returns, and reduced motion), edge-to-edge `WindowInsets.safeDrawing`, `64.dp` bottom bar, and high-contrast buttons.
+2. **Android Default Browser (`ROLE_BROWSER`) & Opt-In External Link Firewall:**
+   - Declares generic `http`/`https` browser intent filters on `BrowserRouterActivity`, `CATEGORY_APP_BROWSER` on `MainActivity`, and a minimal honest `CustomTabsService` (`GatolanaCustomTabsService` via `androidx.browser:browser`).
+   - **Option A Regular Website Default (User-Selectable in Settings):**
+     - **Open in external browser (Default):** Regular non-suspicious websites (`NORMAL` / `UNKNOWN`) hand off quietly to the user's chosen external browser (queried dynamically excluding `app.gatolana.mobile` with an anti-loop guard) with zero popup.
+     - **Open inside Gatolana (Opt-in in Settings):** Loads regular websites cleanly inside Gatolana's WebView with zero warning prompt.
+   - **Suspicious, Blocklisted & Token Links:** `BLOCKLISTED`, `SUSPICIOUS`, `TOKEN_LINK`, `POOL_LINK`, `SOLANA_PAY`, `SQUADS_PROPOSAL`, and `RAW_TX` links open directly in `GateActivity`'s translucent review sheet over the calling app.
+3. **Unified URL Classification (`UnifiedUrlRouter`) & Pre-Navigation + SPA Token Popup (12 Platforms):**
+   - Single classification engine shared across `BrowserRouterActivity`, `GateActivity`, `ProtectedBrowserScreen`, `AppViewModel`, QR scanner, `ACTION_SEND`, and `ACTION_PROCESS_TEXT`.
+   - Strict precedence invariant: `BLOCKLISTED > SUSPICIOUS > TOKEN_LINK / POOL_LINK > KNOWN_DOMAIN > NORMAL / UNKNOWN`.
+   - Intercepts token links **before WebView load** and across **Next.js / SPA client-side navigation** (`pump.fun`, `solscan.io`, and 10 more platforms) with an exact-once `Continue to website` guard and anti-duplicate-popup deduplication.
+   - **Complete 12-Platform Token & Account Coverage:**
+     - **`pump.fun` / `www.pump.fun`:** `/coin/<MINT>`, `/<prefix>/coin/<MINT>`, and root `/<MINT>` (only valid 32-byte Base58 pubkeys; ordinary routes like `/`, `/board`, `/profile`, `/create` remain `KNOWN_DOMAIN`).
+     - **`solscan.io` / `www.solscan.io`:** `/token/<MINT>` (preserving `?cluster=devnet` / `mainnet-beta`) and account-type-aware `/account/<ADDRESS>` (verifies on-chain owner `Tokenkeg...` / `TokenzQd...` before labeling as a token mint, so wallet/program accounts are honestly shown as non-mint accounts).
+     - **10 Additional Platforms:** `dexscreener.com`, `jup.ag` (`/tokens/`, `/swap/`), `birdeye.so`, `geckoterminal.com` (`/tokens/`, `/pools/`), `gmgn.ai` (`/sol/token/`, `/solana/token/`), `raydium.io`, `rugcheck.xyz`, `explorer.solana.com` (`/token/`, `/address/`), `axiom.trade`, and `photon-sol.tinyastro.io`.
+4. **Immediate QR Scan Results:**
+   - Stops and closes the CameraX preview on the first decoded frame and opens the expanded `TokenResultSheet`, `TransactionReviewScreen`, or `SuspiciousWebsiteSheet` immediately with loading placeholders—no scrolling required to view the primary result.
+5. **Seeker Integration — SKR Exposure & 4-State SGT Verification:**
+   - **SKR (Official Mint `SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3`, 6 decimals):** Displays actual SKR balance, CoinGecko USD reference value, active delegates, delegated exposure (`min(delegatedAmount, balance) * usdPrice`), SPL `Revoke` review flow, counterfeit `SKR` mint mismatch alerts, and multi-signal Seeker/SKR claim/airdrop phishing detection (e.g., `seeker-claim-airdrop.example`, never triggered on a single word alone) aligned between Android `LocalDomainAnalyzer` and Worker `/v1/guard/domain`.
+   - **Seeker Genesis Token (Official Group `GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te`):** Shows 4 honest states in the **Wallet** tab—`Verified`, `No SGT found`, `Unable to verify`, and `Mainnet data unavailable`—with neutral `Hardware origin: Not verifiable via RPC`. Core features are never gated behind SGT or SKR ownership.
+
+---
+
+## Strict Privacy & Scope Guarantees
+
+### Privacy Locks (Non-Negotiable)
+
+- **ZERO `AccessibilityService`:** Gatolana never requests or registers an Android Accessibility Service.
+- **ZERO `SYSTEM_ALERT_WINDOW` / Screen Scraping:** No floating overlay windows over other apps, no screen capture, and no background clipboard reading.
+- **User-Initiated Only:** Reviews trigger strictly on explicit user actions (tapping a link routed to Gatolana, scanning a QR code, sharing via `ACTION_SEND`, highlighting text via `ACTION_PROCESS_TEXT`, or interacting with a dApp inside Gatolana Browser).
+- **Local-First Analysis & Hostname-Only Guard (`/v1/guard/*`):** Domain checks run locally first. When Worker `/v1/guard/domain` is consulted, it accepts **only bare hostnames** (e.g., `jup.ag`, `www.solscan.io`, `seeker-claim-airdrop.example`). Any full URL (`://`), path (`/`), query (`?`), fragment (`#`), userinfo (`@`), or encoded delimiter is rejected with **HTTP `400 PRIVACY_HOST_ONLY`** without echoing or logging the rejected input.
+- **On-Device History Control:** Browsing and confirmation history stay strictly on-device with a **Save browsing history** toggle and one-tap **Clear history** action in **Settings**. Auth and private URLs are never persisted remotely.
 
 ### Strict Scope Lock
 
-Gatolana intentionally excludes: EVM / MetaMask / Rabby support, Android `AccessibilityService`, AI chatbots, price-prediction ML, complex trading charts, and auto-sell automation.
+Gatolana intentionally excludes: EVM / MetaMask / Rabby support, `AccessibilityService`, `SYSTEM_ALERT_WINDOW`, background clipboard/screen scraping, auto-sell automation, price-prediction ML, and AI chatbots.
 
 ---
 
 ## Architecture Overview
 
 ```text
-                      GATOLANA v2.1 (Pure Kotlin + Compose)
-        Native-first Solana review layer · MWA 2.0 wallet-agnostic
-                                       │
-         ┌─────────────────────────────┼─────────────────────────────┐
-         │                             │                             │
-   4 Core Review Pillars       Native-First Web3 Browser     Squads v4 Co-Signer
-  Link · Signature · Impact     WebView (render-only) +       (Optional Secondary)
-   Fake Token · Exposure        1-method JS Bridge +         Desktop QR Web App &
-                                 Devnet demo_dapp.html       Devnet Demo Vault
-         │                             │                             │
-         └─────────────────────────────┼─────────────────────────────┘
-                                       ▼
-                     INDEPENDENT ON-DEVICE ANALYSIS & DECODING
-      Wire (Legacy/v0 + ALT) · SPL / Token-2022 TLV · Squads v4 · SIWS / Message
-      LocalDomainAnalyzer · FakeTokenDetector · EconomicImpact · WalletExposure
-                                       │
-                                       ▼
-                        CLOUDFLARE WORKER PROXY (OPTIONAL)
-        /v1/market/* (CoinGecko)  ·  /v1/guard/* (Hostname-Only, no full URLs)
-                 /v1/review/*  ·  /v1/proposal/*  ·  /v1/demo/*
-                                       │
-                                       ▼
-                                 USER DECISION
-     Go back / Cancel  ·  Continue to website  ·  Approve via Any MWA 2.0 Wallet
-                                       ▼
-                            CONFIRMATION & HISTORY
-                On-device activity log · Clear history · Explorer link
+                  GATOLANA v2.2.0 (Pure Kotlin + Jetpack Compose)
+     Browser-First Consumer Release · ROLE_BROWSER · MWA 2.0 Wallet-Agnostic
+                                        │
+        ┌───────────────────────────────┼───────────────────────────────┐
+        │                               │                               │
+ BrowserRouterActivity           ProtectedBrowserScreen         Scan · History · Wallet
+ ROLE_BROWSER + CustomTabs       Render-only WebView +          Immediate QR Sheet ·
+ Option A external handoff       1-method JS bridge +           SKR Exposure · 4-State SGT
+ vs. Inside Gatolana             Pre-Nav & SPA Token Sheet      Optional Squads Co-Signer
+        │                               │                               │
+        └───────────────────────────────┴───────────────────────────────┘
+                                        ▼
+                      UNIFIED ON-DEVICE CLASSIFICATION & DECODING
+          UnifiedUrlRouter (LocalDomainAnalyzer + GateIntentParser, 12 platforms)
+          Wire (Legacy/v0 + ALT) · SPL / Token-2022 TLV · Squads v4 · SIWS / Message
+          FakeTokenDetector · TransactionEconomicImpactAnalyzer · WalletExposureScanner
+                                        │
+                                        ▼
+                     OPTIONAL CLOUDFLARE WORKER PROXY (HONO TS)
+       /v1/guard/* (Hostname-Only, 400 PRIVACY_HOST_ONLY) · /v1/market/* (CoinGecko)
+           /v1/review/* · /v1/seeker/verify · /v1/proposal/* · /v1/demo/*
+                                        │
+                                        ▼
+                                  USER DECISION
+      Go back / Reject · Continue to website · Approve via Any MWA 2.0 Wallet
 ```
 
-### Repository Structure
+### Persistent Project Documentation
 
-- [`app/`](app/) — Pure Kotlin + Jetpack Compose Android app (`app.gatolana.mobile`, `SunlitTheme`):
-  - `browser/` — `SolanaProviderJs`, `BrowserFirewallBridge` (single `postMessage(requestJson)` method, origin strictly from `webView.url`, hardened WebView settings), `BrowserFirewallController`, `ProtectedBrowserScreen`, `BrowserFirewallSheets`.
-  - `assets/demo_dapp.html` — Local Devnet demo dApp served via `WebViewAssetLoader` (`https://appassets.androidplatform.net/assets/demo_dapp.html`) supporting live harmless `0.0001 SOL` self-transfers through MWA 2.0.
-  - `security/` — `TransactionEconomicImpactAnalyzer`, `FakeTokenDetector` (offline canonical mint registry + homoglyph normalization), `LocalDomainAnalyzer`, `MessageSafetyAnalyzer`, `AddressSafetyAnalyzer`, `WalletExposureScanner`, `DemoRiskFixtures` (`simulationOnly = true` non-executable risk demos).
-  - `solana/wire/` — `CompactU16`, `LegacyMessageDecoder`, `VersionedMessageDecoder` + ALT resolution (skipping 56-byte ALT header).
-  - `solana/token2022/` — `Token2022Inspector` decoding Mint (82B) + `AccountType` (byte 165) + TLV extensions.
-  - `solana/squads/` — `MultisigAccountDecoder`, `ProposalAccountDecoder`, `VaultTransactionDecoder`, `VaultMessageDecoder`, and local vote builder/validator.
-  - `solana/review/` — `InstructionResolver`, `AssetChangeAnalyzer`, `PermissionAnalyzer`, `TransactionReviewBuilder`, `ProposalReviewState`.
-  - `wallet/` — `WalletRegistry` (generic `solana-wallet://` discovery), `SeekerWalletManager` (MWA 2.0 `connect`, `signMessage`, `signIn`, `signTransactions`, `signAndSendTransactions`, `Switch wallet`), `SplRevokeInstructionBuilder`, `IndependentVerificationGate`.
-  - `data/` — `GateIntentParser`, `SolanaRpcClient` (Helius/RPC failover, `simulateTransaction`, `getTokenAccountsByOwner`), `ProxyApiClient`, `HistoryStore`, `Models`, `AppViewModel`.
-  - `ui/` — `HomeScanScreen`, `DemoScenariosScreen`, `TokenResultSheet`, `TransactionReviewScreen`, `TechnicalDetailsScreen`, `ConfirmationHistoryScreen`, `WalletExposureCard`, `GatolanaLaunchOverlay`, `LaunchIntroPolicy`, `QrScannerView`, `ReviewCards`.
-  - `GateActivity.kt` — Translucent review bottom-sheet activity (`launchMode="standard"`, `excludeFromRecents="true"`, `statusBarsPadding`, zero background services).
-- [`worker/`](worker/) — Cloudflare Worker (Hono TypeScript):
-  - `src/services/domainGuard.ts` — Privacy-first bare-hostname validator (`HTTP 400 PRIVACY_HOST_ONLY` for any URL/path/query) and honest 4-label classifier (`KNOWN_DOMAIN`, `UNKNOWN`, `SUSPICIOUS`, `BLOCKLISTED`).
-  - `src/services/addressGuard.ts` — Canonical Solana mint registry, homoglyph normalization, known program checks, on-chain account classification, and CoinGecko pool liquidity/age enrichment.
-  - `src/routes/guard.ts` — Mounted at `/v1/guard/*`: `GET/POST /v1/guard/domain`, `GET /v1/guard/address/:address`, `GET /v1/guard/token-identity/:mint`.
-  - `src/services/rpcPool.ts` — `ResilientSolanaRpcPool` with Helius secret RPC support and immediate failover on HTTP `429`.
-  - `src/services/marketDataProvider.ts` & `cache.ts` — CoinGecko / GeckoTerminal `MarketDataProvider` with edge caching and `/v1/market/resolve-pool`.
-  - `src/routes/demo.ts`, `review.ts`, `wellKnown.ts` — Devnet Demo Vault, proposal/token review, SGT/SKR check, `/health`, `/.well-known/assetlinks.json`, `/privacy`, `/terms`.
-  - `public/` — CDN-free **Desktop QR Web App** (`index.html`, `app.js`, `qr.js`, `styles.css`, `icon.svg`, `favicon.png`).
-- [`branding/`](branding/) — "The Gate" vector master assets (`gatolana-symbol.svg`, `gatolana-wordmark.svg`, `gatolana-logo-light.svg`, `gatolana-logo-dark.svg`, `gatolana-icon-512.png`, `gatolana-icon-1024.png`, and `concepts/` size/mask sheets).
-- [`test-vectors/`](test-vectors/) — Deterministic binary fixtures (`*.bin` + `*.expected.json` + `manifest.json`) verified byte-for-byte by Kotlin JUnit tests.
-- [`.maestro/`](.maestro/) — 11 Maestro end-to-end UI regression flows (`01-launch.yaml` through `11-wallet-exposure.yaml`).
-- [`qa/`](qa/) — Emulator QA evidence (`TEST_REPORT.md`, `WALLET_COMPATIBILITY.md`, `DEVNET_EVIDENCE.md`, `BUG_FIXES.md`, screenshots, screen recordings, logcat).
-- [`scripts/`](scripts/) — [`generate-test-vectors.mjs`](scripts/generate-test-vectors.mjs), [`verify-apk-no-secrets.mjs`](scripts/verify-apk-no-secrets.mjs), and [`verify-ui-no-ai-copy.mjs`](scripts/verify-ui-no-ai-copy.mjs).
+- [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) — Current system architecture, release metadata, and toolchain facts
+- [`CURRENT_TASKS.md`](CURRENT_TASKS.md) — Stage 1/2 completion status and Windows `emulator-5554` `TEST 01..18` checklist
+- [`KNOWN_BUGS.md`](KNOWN_BUGS.md) — Verified limitations, platform boundaries, and open QA items
+- [`DECISIONS.md`](DECISIONS.md) — Architectural Decision Records (Option A external handoff, `UnifiedUrlRouter`, `/account/` mint check, P2 SGT deferral)
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history from v2.0 through v2.2.0 (`versionCode = 4`)
 
 ---
 
 ## Privacy-First Hostname-Only Guard (`/v1/guard/*`)
 
-Gatolana prioritizes on-device local checks first. Whenever the Worker guard API is consulted, it enforces a strict **hostname-only privacy boundary**:
-
 | Endpoint | Method | Input Contract | Behavior |
 |---|---|---|---|
-| `/v1/guard/domain` | `GET` (`?host=`) & `POST` (`{ "host": "..." }`) | Bare hostname only (e.g., `jup.ag`, `jupiter-rewards.example`) | Rejects any full URL (`://`), path (`/`), query (`?`), fragment (`#`), or `url` field with **HTTP `400 PRIVACY_HOST_ONLY`** without echoing or logging the rejected value. Returns one of 4 honest labels: `KNOWN_DOMAIN`, `UNKNOWN`, `SUSPICIOUS`, or `BLOCKLISTED` with explicit reason strings (e.g., `jupiter-rewards.example` -> *"This domain resembles jup.ag"*). |
-| `/v1/guard/address/:address` | `GET` (`?cluster=mainnet-beta\|devnet`) | Base58 Solana public key | Classifies known Solana programs, canonical mints, Token-2022/SPL mints, wallets, and uninitialized accounts (explicitly noting that an uninitialized address is not automatically malicious), enriched with CoinGecko pool liquidity and pool age when applicable. |
-| `/v1/guard/token-identity/:mint` | `GET` (`?symbol=&name=&cluster=`) | Base58 Solana mint address | Checks the mint against Gatolana's Canonical Mint Registry (with zero-width & Cyrillic/Greek homoglyph normalization), detects `MISMATCH` (`Expected mint` vs `Received mint`), and attaches CoinGecko pool liquidity/age and missing-price honesty. |
-
-On Android, browsing history is stored strictly on-device with a **Save browsing history** toggle and one-tap **Clear history** button.
+| `/v1/guard/domain` | `GET` (`?host=`) & `POST` (`{ "host": "..." }`) | Bare hostname only (case-folded with `www.` normalization, e.g., `jup.ag`, `WWW.SOLSCAN.IO`, `seeker-claim-airdrop.example`) | Rejects any full URL (`://`), path (`/`), query (`?`), fragment (`#`), or `url` parameter with **HTTP `400 PRIVACY_HOST_ONLY`** without echoing or logging the input. Returns 4 honest labels: `KNOWN_DOMAIN`, `UNKNOWN`, `SUSPICIOUS`, or `BLOCKLISTED`. Multi-signal Seeker/SKR + claim/airdrop lures return `SUSPICIOUS` (`resemblesDomain: "solanamobile.com"`), while single-word benign hosts (e.g., `job-seeker.example`, `airdrop-guide.example`) remain `UNKNOWN`. |
+| `/v1/guard/address/:address` | `GET` (`?cluster=mainnet-beta\|devnet`) | Base58 Solana public key | Classifies known Solana programs, canonical mints, SPL/Token-2022 mints, wallets, and uninitialized accounts (explicitly noting uninitialized != malicious), with CoinGecko liquidity and pool age enrichment. |
+| `/v1/guard/token-identity/:mint` | `GET` (`?symbol=&name=&cluster=`) | Base58 Solana mint address | Checks canonical mint registry (including zero-width and Cyrillic/Greek homoglyph normalization), flags `MISMATCH` (`Expected mint` vs `Received mint`), and preserves `null` missing prices. |
+| `/v1/seeker/verify` | `GET` (`?wallet=<Base58>&mwaConnected=true\|false`) | Base58 Solana wallet address | Verifies Mainnet Token-2022 SGT membership in `GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te` and reads best-effort SKR balance (`SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3`). Returns honest non-RPC-verifiable hardware/device labels. |
 
 ---
 
-## Honest Compatibility Matrix
+## Custom Tabs & Android Platform Support Boundary
 
-Gatolana separates **verified Android Emulator runs** from **pending external wallet / dApp live tests**.
+Android controls how third-party apps open links:
 
-### 1. MWA 2.0 Wallet Compatibility
+- **Default Browser (`ROLE_BROWSER`) + Custom Tabs (`CustomTabsService`):** Gatolana declares standard `http`/`https` `ACTION_VIEW` filters, `CATEGORY_APP_BROWSER`, and an honest minimal `GatolanaCustomTabsService` (advertising only actually implemented callbacks—no fabricated warmup/prefetch/side-sheet capabilities).
+- **Regular Website Handoff (`Option A` vs `Inside Gatolana`):** By default, non-suspicious regular websites hand off silently to the user's preferred external browser (discovered dynamically excluding `app.gatolana.mobile`). Users who prefer browsing inside Gatolana can switch to **Open inside Gatolana** in **Settings**.
+- **Third-Party Closed In-App Browsers:** Some apps (for example, Telegram, X, Discord, or Gmail when an internal webview or pinned Chrome Custom Tab is forced) open links inside their own closed in-app browser instead of invoking Android's default browser. Gatolana never uses `AccessibilityService` or overlay scraping to force interception inside those apps; instead, users can tap **Open in browser**, use **Share -> Inspect in Gatolana** (`ACTION_SEND`), or **Highlight text -> Check with Gatolana** (`ACTION_PROCESS_TEXT`).
+- **MWA Signing Boundary:** Gatolana reviews flows routed through Gatolana (Gatolana Browser, intercepted links, QR scans, share/text intents, `solana:` URIs, `gatolana://review-tx`, Wallet Exposure `Revoke`, and optional Squads v4 proposals). It cannot silently intercept direct signing sessions between an external browser/dApp and Phantom, Solflare, or Backpack.
 
-Gatolana discovers installed `solana-wallet://` handlers generically via Android `PackageManager` (`WalletRegistry` + `SeekerWalletManager`) with zero wallet-vendor hardcoding, `Switch wallet` cache reset, and automatic `signTransactions` + RPC broadcast fallback.
+---
+
+## Honest Compatibility Matrices
+
+Gatolana strictly separates **verified historical builds / unit tests** from **Windows `emulator-5554` live GUI QA** (`PENDING_DEVICE_QA` until executed on device).
+
+### 1. Browser & Link Interception Compatibility Matrix (`v2.2.0`)
+
+| Source App / Link Flow | Routing Mechanism | v2.2.0 Live Device Status | Honest Notes / Boundaries |
+|---|---|---|---|
+| **Gmail — "Open web links in Gmail" OFF** | `ROLE_BROWSER` -> `BrowserRouterActivity` (`ACTION_VIEW`) | `PENDING_DEVICE_QA` (`emulator-5554`) | Expected to route directly through `BrowserRouterActivity` once Gatolana holds `ROLE_BROWSER`. |
+| **Gmail — "Open web links in Gmail" ON** | Android Custom Tabs (`CustomTabsService` + `EXTRA_SESSION`) | `PENDING_DEVICE_QA` (`emulator-5554`) | Depends on whether Gmail binds the `ROLE_BROWSER` `CustomTabsService` or pins Chrome; empirical check required on `emulator-5554`. |
+| **Telegram** | In-app browser (default) or external browser (`ROLE_BROWSER`) | `PENDING_DEVICE_QA` (`emulator-5554`) | When Telegram's in-app browser is enabled, users tap **Open in browser** or **Share -> Gatolana**. |
+| **X (Twitter)** | In-app Custom Tab / WebView or external browser | `PENDING_DEVICE_QA` (`emulator-5554`) | Depends on X's Custom Tabs provider binding; fallback via **Open in browser** or **Share -> Gatolana**. |
+| **Discord** | In-app Custom Tab / WebView or external browser | `PENDING_DEVICE_QA` (`emulator-5554`) | Depends on Discord's browser setting; fallback via **Open in browser** or **Share -> Gatolana**. |
+| **Generic `ACTION_VIEW` (`https://` phishing, token, Web2)** | `BrowserRouterActivity` + `UnifiedUrlRouter` | `PENDING_DEVICE_QA` (`emulator-5554`) | Prior v2.1 scoped 6-domain `ACTION_VIEW` was verified on `emulator-5554`; v2.2.0 generic `ROLE_BROWSER` + Option A external handoff awaits live emulator QA (`TEST 01..18`). |
+| **Share Sheet (`ACTION_SEND`) & Text Selection (`ACTION_PROCESS_TEXT`)** | `GateActivity` + `UnifiedUrlRouter` | `PENDING_DEVICE_QA` (`emulator-5554`) | Verified on v2.1 (`qa/screenshots/before/09..17`); re-verification under v2.2.0 `UnifiedUrlRouter` pending on emulator. |
+| **Gatolana Browser (`ProtectedBrowserScreen`) — `pump.fun` / `solscan.io` Pre-Nav & SPA** | `shouldOverrideUrlLoading` + injected navigation observer + `doUpdateVisitedHistory` fallback | `PENDING_DEVICE_QA` (`emulator-5554`) | Live Next.js SPA tap-through (`Go back` vs exact-once `Continue to website`) and Solscan `/account/` mint vs wallet test pending on emulator. |
+
+### 2. MWA 2.0 Wallet Compatibility Matrix
+
+Gatolana discovers installed `solana-wallet://` handlers generically via Android `PackageManager` (`WalletRegistry` + `SeekerWalletManager`) with zero wallet-vendor hardcoding, `Switch wallet` session reset, and automatic `signTransactions` + RPC broadcast fallback.
 
 | Wallet | Integration Path | Verification Status | Factual Evidence / Notes |
 |---|---|---|---|
-| **FakeWallet** (`com.solana.mobilewalletadapter.fakewallet`) | Standard MWA 2.0 (`solana-wallet://`) | **Verified on Emulator (`emulator-5554`, commit `049acf2`)** | Connected Devnet wallet `HVnLim...QVvhP`; signed & confirmed Squads v4 Proposal A **Reject** (`2Vo5kW...bzptCu`) and Proposal B **Approve & Execute** (`fQsZTb...HNunfb`) via Helius Devnet RPC. See [`qa/DEVNET_EVIDENCE.md`](qa/DEVNET_EVIDENCE.md). |
-| **Phantom** | Standard MWA 2.0 + Digital Asset Links (`/.well-known/assetlinks.json`, `/favicon.png`) | **Pending live device test** | Not installed on local emulator; MWA registry, identity URI, and release certificate fingerprint matching verified via unit tests and `apksigner`. |
-| **Solflare** | Standard MWA 2.0 (`solana-wallet://`) | **Pending live device test** | Supported via generic `solana-wallet://` discovery; awaiting interactive test on a device with Solflare installed. |
-| **Backpack** | Standard MWA 2.0 (`solana-wallet://`) | **Pending live device test** | Supported via generic `solana-wallet://` discovery; awaiting interactive test on a device with Backpack installed. |
-| **Seeker Seed Vault** | Standard MWA 2.0 / Seeker Connect (`solana-wallet://`) | **Pending physical Seeker test** | Requires physical Solana Seeker hardware; SGT/SKR inspection endpoints verified on Mainnet RPC. |
-| **Other MWA 2.0 Wallets** | Generic `solana-wallet://` discovery | **Pending live device test** | Automatically discovered via `PackageManager`. |
+| **FakeWallet** (`com.solana.mobilewalletadapter.fakewallet`) | Standard MWA 2.0 (`solana-wallet://`) | **v2.1 Verified on `emulator-5554` (`049acf2`); v2.2.0 `PENDING_DEVICE_QA`** | Confirmed Devnet connection (`HVnLim...QVvhP`) and signed Squads v4 Reject (`2Vo5kW...bzptCu`) + Approve & Execute (`fQsZTb...HNunfb`) via Helius RPC (`qa/DEVNET_EVIDENCE.md`). v2.2.0 Wallet tab, SKR exposure, and SPL Revoke re-test pending on emulator. |
+| **Phantom** (`app.phantom`) | Standard MWA 2.0 + Digital Asset Links (`/.well-known/assetlinks.json`, `/favicon.png`) | `PENDING_DEVICE_QA` (`emulator-5554` / device) | Installed on Windows `emulator-5554` test target; Digital Asset Links release SHA-256 fingerprint verified via `apksigner` and live Worker endpoint. |
+| **Solflare** | Standard MWA 2.0 (`solana-wallet://`) | `PENDING_DEVICE_QA` (device) | Discovered generically via `solana-wallet://`; awaiting interactive test on a device with Solflare installed. |
+| **Backpack** | Standard MWA 2.0 (`solana-wallet://`) | `PENDING_DEVICE_QA` (device) | Discovered generically via `solana-wallet://`; awaiting interactive test on a device with Backpack installed. |
+| **Seeker Seed Vault** | Standard MWA 2.0 / Seeker Connect (`solana-wallet://`) | **Pending physical Seeker hardware** | Requires physical Solana Seeker hardware; Mainnet SGT/SKR Worker endpoint (`/v1/seeker/verify`) verified via Vitest and live deploy. |
 
-### 2. Core Flows & Embedded Web3 Browser dApp Compatibility
+---
 
-| Flow / Target | Verification Status | Factual Evidence / Notes |
+## How CoinGecko API Is Used (Data Honesty & Attribution)
+
+- **Economic Impact & Exposure:** Powers `Estimated value change`, `Balance exposed` (including official SKR `min(delegatedAmount, balance) * usdPrice`), pool liquidity, pool age, 24h volume, and Top 10 holder share without embedding any API key in the APK or repository.
+- **Missing Price Rule:** Missing prices stay `null` and display **`Reference price unavailable`**—never coerced to `$0.00`.
+- **Not a Safety Endorsement:** CoinGecko listing never implies a token is safe.
+- **Attribution:** All market surfaces show **`Data provided by CoinGecko`** / **`Data by CoinGecko`** linking to [https://www.coingecko.com](https://www.coingecko.com).
+
+---
+
+## Research / Post-P1 (Not Shipped in v2.2.0): Optional SGT Community Reports (P2)
+
+> **Status:** `Research / Post-P1 (Not shipped in v2.2.0)` — design-only specification. Gatolana v2.2.0 intentionally ships **zero** unvalidated public crowdsourced reporting endpoints or UI submissions.
+
+### Design Scope & Deferral Rationale
+
+- **Goal (Future Post-P1):** Allow verified Seeker Genesis Token (SGT) holders to submit structured phishing domain or counterfeit-mint reports backed by a signed Solana message (`signMessage`) proving wallet control + on-chain Mainnet SGT group membership (`GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te`).
+- **Why Deferred Beyond v2.2.0:**
+  1. **Abuse & False-Positive Risk:** Unmoderated public reports can be weaponized to grief legitimate Solana dApps or flood blocklists.
+  2. **Verification & Quorum Requirements:** Safe production rollout requires deterministic quorum thresholds, per-SGT rate limits, cryptographic signature replay prevention (nonce + domain-bound SIWS payload), appeals/triage tooling, and clear separation between unverified community flags and curated blocklist entries.
+  3. **Privacy Alignment:** Any future report submission must remain strictly opt-in, transmit only the explicitly reported bare hostname or mint address, and never auto-upload browsing telemetry.
+
+---
+
+## dApp Store Readiness Checklist (`v2.2.0`, `versionCode = 4`)
+
+| Requirement | Status | Reference / Verification |
 |---|---|---|
-| **Home, Edge-to-Edge `WindowInsets`, Button Contrast, Responsive `320dp–411dp`** | **Verified on Emulator (`emulator-5554`)** | Confirmed in commits `3c1ab8f` and `049acf2`; screenshots in `qa/screenshots/after/`. |
-| **Mainnet Token Review (CoinGecko Pro: SOL, USDC, JUP, BONK, PYUSD, Unlisted)** | **Verified on Emulator (`emulator-5554`)** | Verified live prices, Token-2022 `PermanentDelegate` on PYUSD, and `Reference price unavailable` on unlisted mints (`qa/DEVNET_EVIDENCE.md`). |
-| **External Link Gate (`ACTION_VIEW` 6 domains, `ACTION_SEND`, `ACTION_PROCESS_TEXT`, `solana:`)** | **Verified on Emulator (`emulator-5554`)** | Verified via ADB intent dispatch (`qa/screenshots/before/09..17`). |
-| **Squads v4 Devnet Demo Vault (Helius RPC, Proposal A Reject + Proposal B Approve & Execute)** | **Verified on Emulator (`emulator-5554`)** | 0 RPC failovers after Helius hotfix (`a49f821`); confirmed on Solana Devnet Explorer (`qa/DEVNET_EVIDENCE.md`). |
-| **Worker `/v1/guard/*` Hostname-Only Guard & New Favicon** | **Verified via Vitest + Live Deploy (`e2ca7262-6ec6-49b4-9db0-01eae381a3ec`)** | `77` Worker Vitest tests passed; live `GET /health` (`200`), `/.well-known/assetlinks.json` (`200`), `/favicon.png` (`200`, `8,612` bytes), `/v1/guard/domain?host=jupiter-rewards.example` (`200 SUSPICIOUS`), `/v1/guard/domain?host=jup.ag` (`200 KNOWN_DOMAIN`), and `/v1/guard/domain?host=https://jup.ag/swap` (`400 PRIVACY_HOST_ONLY`). |
-| **Embedded Browser — Local Devnet `demo_dapp.html` (`WebViewAssetLoader`)** | **Unit/bridge verified — pending Emulator interactive run** | Gate 1 bridge (`BrowserFirewallBridge`, `SolanaProviderJs`, `BrowserFirewallController`) and MWA `signMessage` wired in commit `5ecba3f`; live tap-through on `emulator-5554` pending v2.1 APK install. |
-| **Embedded Browser — External dApps (`jup.ag`, `pump.fun`, `raydium.io`)** | **Pending live external dApp test** | Live third-party dApp compatibility in WebView depends on each dApp's injected Wallet Standard / `window.solana` expectations and has not yet been live-tested on `emulator-5554` / Seeker. |
-| **6 Read-Only Risk Demos (`simulationOnly = true`) & Wallet Exposure Scanner** | **Unit-tested (`119` Android JUnit tests) — pending Emulator interactive run** | Non-executable demo fixtures are hard-locked away from MWA; live emulator walkthrough, launch video (`qa/recordings/gatolana-launch.mp4`), and `.maestro/10-browser-demo.yaml` & `.maestro/11-wallet-exposure.yaml` pending v2.1 APK install on `emulator-5554`. |
-| **Physical Camera QR Decode & Release APK Digital Asset Links (`autoVerify`)** | **Pending physical device test** | Emulator virtual camera lacks a physical QR target; signed Release APK SHA-256 matches live `/.well-known/assetlinks.json`. |
+| `dapp-store/config.yaml` updated to `version: "2.2.0"` (`versionCode = 4`), zero banned AI words | **Ready** | [`dapp-store/config.yaml`](dapp-store/config.yaml) |
+| App icon (`512x512` PNG, "The Gate" mark) | **Ready** | [`dapp-store/assets/icon-512.png`](dapp-store/assets/icon-512.png) (`14,149` bytes) |
+| Privacy Policy, Terms & Support URLs live on Worker | **Ready** | `https://gatolana-worker.hiehie3829.workers.dev/privacy` & `/terms` |
+| Digital Asset Links (`/.well-known/assetlinks.json`) matching release keystore SHA-256 | **Ready** | `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66` |
+| Worker TypeScript typecheck & Vitest suite (`domainGuard` Seeker/SKR + `www.` alignment) | **Verified (`5` files, `79` tests passed)** | `cd worker && npm run typecheck && npm test` |
+| UI copy audit (`0` banned AI words) & secret scan (`0` secrets matched) | **Verified in Stage 2 VPS Gate** | `node scripts/verify-ui-no-ai-copy.mjs` & `verify-apk-no-secrets.mjs` |
+| Signed Release `arm64-v8a` / `x86_64` / `universal` APKs (`v2.2.0`, `versionCode = 4`) + merged manifest check | **Built & verified in Stage 2 VPS Gate** | Archived to `/srv/workspace/reports/gatolana/` with `apksigner verify` & `SHA256SUMS.txt` |
+| 4 real consumer screenshots (`01-browser-home.png`..`04-wallet-exposure.png`) & `banner-1200x600.png` | `PENDING_DEVICE_QA` | Capture on Windows `emulator-5554` / Seeker after downloading verified v2.2.0 APKs (no fabricated screenshots) |
+| Interactive Windows `emulator-5554` QA (`TEST 01..18`) | `PENDING_DEVICE_QA` | Tracked in [`CURRENT_TASKS.md`](CURRENT_TASKS.md) |
+| `dapp-store validate` / `create release` submission | **Held (Do NOT submit before device QA & real screenshots)** | Run manually after `PENDING_DEVICE_QA` completes |
 
 ---
 
-## Read-Only Risk Demos & Harmless Devnet Signing
-
-Every risk demo in Gatolana v2.1 sets `simulationOnly = true` in the controller and **never invokes `SeekerWalletManager` or MWA**:
-
-| # | Demo Scenario | Fixture / Target | Calls MWA to Sign? |
-|---|---|---|---|
-| 1 | **Phishing domain** | Controlled RFC 2606 domain (`jupiter-rewards.example`) | No (read-only) |
-| 2 | **Suspicious connection** | Internal demo page simulating `connect()` from a suspicious domain | No (read-only) |
-| 3 | **Blind signature** | Sample hex/binary payload + mismatched SIWS domain for inspection | No (read-only) |
-| 4 | **Unlimited approval (Hero Demo)** | Real SPL `Approve` USDC (`u64::MAX`) wire fixture decoded by `LegacyMessageDecoder` + `PermissionAnalyzer` + CoinGecko `Balance exposed` valuation | No (hard-blocked) |
-| 5 | **Fake token / Address poisoning** | Counterfeit `USDC` mint mismatch (`Expected mint` vs `Received mint`) & lookalike prefix/suffix address fixture | No (read-only) |
-| 6 | **Token-2022 risky permissions** | Sample mint (`PYUSD` / Devnet fixture) carrying `PermanentDelegate` & `FreezeAuthority` | No (read-only) |
-| 7 | **Valid Devnet transaction** | Local `demo_dapp.html` (`https://appassets.androidplatform.net/assets/demo_dapp.html`) sending `0.0001 SOL` self-transfer on Devnet | **Yes** (real MWA 2.0 signature & confirmation) |
-
----
-
-## Automatic Link Review & Android / MWA Boundaries
-
-Gatolana's `GateActivity` declares scoped `ACTION_VIEW` HTTPS intent filters (zero `AccessibilityService`, zero background monitoring, zero screen-scraping overlays) for supported Solana token & explorer platforms (`pump.fun`, `dexscreener.com`, `solscan.io`, `birdeye.so`, `jup.ag`, `geckoterminal.com`, plus parser support for `gmgn.ai`, `raydium.io`, `rugcheck.xyz`, `explorer.solana.com`, `axiom.trade`, and `photon-sol.tinyastro.io`).
-
-- **No silent popups on ordinary websites:** Standard sites (`NORMAL`) open normally without modal interruptions. `KNOWN DOMAIN` sites open normally and only display a Review Sheet when the site invokes `connect` or `sign*`.
-- **Android 12+ `DomainVerificationManager` & Custom Tabs:** Android only auto-verifies domains that host Gatolana's own `/.well-known/assetlinks.json`. Users opt in to third-party token domains via **Link review → Open Android link settings** (`Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS`). When apps such as Telegram or X open links in Custom Tabs, use **Share → Inspect in Gatolana** (`ACTION_SEND`) or **Highlight text → Check with Gatolana** (`ACTION_PROCESS_TEXT`).
-- **MWA boundary honesty:** Gatolana inspects flows routed through Gatolana (embedded Web3 browser, supported links, QR scans, share/text intents, `solana:` URIs, `gatolana://review-tx`, direct transfers, Wallet Exposure `Revoke`, and Squads v4 proposals). It **cannot** silently intercept direct signing sessions between an external third-party browser/dApp and Phantom, Solflare, or Backpack.
-
----
-
-## How CoinGecko API Is Used
-
-CoinGecko powers Gatolana's economic decision metrics without embedding any API key in the Android APK or Git repository:
-
-1. **Transaction Economic Impact:** Values `Estimated value change`, `Balance exposed` (for `Approve` / `SetAuthority`), and pool liquidity impact (`sendUsd / poolLiquidityUsd`).
-2. **Fake Token & Guard Enrichment:** Supplies reference price, largest pool liquidity, pool age, 24h volume, 24h trade count, and Top 10 holder share (Pro tier) across `/v1/market/*`, `/v1/review/token/:mint`, and `/v1/guard/token-identity/:mint`.
-3. **Wallet Exposure Valuation:** Values exposed SPL / Token-2022 balances tied to active delegates or `PermanentDelegate` authorities.
-
-### Data Honesty & Attribution Rules
-
-- **Distinct Measurements (Never Collapsed):** Separates `Requested amount`, `Minimum received`, `Estimated value change`, `Balance exposed`, `CoinGecko reference`, and `Confirmed outcome`.
-- **Missing Price Rule:** Missing CoinGecko prices are never coerced to `$0.00`. Gatolana keeps `referencePriceUsd = null` and displays **`Reference price unavailable — unable to estimate received value`**.
-- **Not a Safety Endorsement:** Presence of a token on CoinGecko never implies safety.
-- **Devnet vs. Mainnet Separation:** Devnet demo assets are tagged `Devnet demo asset` (`isDevnetDemoAsset = true`); Mainnet reference prices are tagged `marketReferenceCluster = "mainnet-beta"`.
-- **Attribution:** All market responses and UI surfaces display **`Data provided by CoinGecko`** / **`Data by CoinGecko`** linking to [https://www.coingecko.com](https://www.coingecko.com).
-
----
-
-## Phantom / Digital Asset Links & SGT Honesty
-
-- **MWA `DappIdentity` (`SeekerWalletManager.kt`):** `name = "Gatolana"`, `uri = "https://gatolana-worker.hiehie3829.workers.dev"`, `icon = "/favicon.png"`.
-- **Release Certificate SHA-256 (`/.well-known/assetlinks.json`):**
-  `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`
-- **SGT vs. Device & Hardware Signing Origin (`GET /v1/seeker/verify`):** Separates (1) on-chain Mainnet SGT ownership (`GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te`), (2) active MWA connection, (3) client-reported Android device model (not RPC-verifiable), and (4) signing key hardware origin (neutral label: not verifiable via RPC without hardware attestation).
-- **2-of-2 Demo vs. 2-of-3 Production Squads Multisig:** The Devnet Demo Vault uses 2-of-2 for clear two-device demonstration; production Mainnet funds should use a 2-of-3 setup with an offline recovery key.
-
----
-
-## Build, Test & Verification Steps
+## Build, Test & Verification Commands
 
 ### Prerequisites
 
-- **JDK 17** (`JAVA_HOME`) & **Android SDK** (`ANDROID_HOME`, `compileSdk 37`, `minSdk 26`, `targetSdk 35`)
+- **JDK 17** (`JAVA_HOME`) & **Android SDK** (`ANDROID_HOME`, `minSdk 26`, `targetSdk 35`)
 - **Node.js 22+** and **npm 10+**
 
-### 1. Cloudflare Worker Typecheck & Unit Tests
+### 1. Cloudflare Worker Typecheck & Tests
 
 ```bash
 cd worker
@@ -201,85 +199,35 @@ npm run typecheck
 npm test
 ```
 
-### 2. Android Unit Tests & Debug APK
+Latest measured result on v2.2.0: `5` test files, `79` tests passed (`0` failed), including multi-signal Seeker/SKR lure classification (`seeker-claim-airdrop.example` -> `SUSPICIOUS`, single-word `job-seeker.example` / `airdrop-guide.example` -> `UNKNOWN`), `www.` normalization, `drainer-demo.example` blocklist parity, and `400 PRIVACY_HOST_ONLY` enforcement.
+
+### 2. UI Copy Audit & Secret Scan
 
 ```bash
-./gradlew testDebugUnitTest assembleDebug
-```
-
-### 3. UI Copy Audit (Zero Forbidden AI Marketing Words)
-
-```bash
-node scripts/verify-ui-no-ai-copy.mjs
-```
-
-Expected passing output: `PASS: 0 forbidden AI copy words found.`
-
-### 4. Secret Scan (Repository + Built APKs)
-
-```bash
-node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/debug
-```
-
-### 5. Signed ABI-Split Release APKs & Digital Asset Links Verification
-
-```bash
-GATOLANA_WORKER_BASE_URL="https://gatolana-worker.hiehie3829.workers.dev" \
-RELEASE_STORE_FILE="/path/outside/repo/gatolana-release.jks" \
-RELEASE_STORE_PASSWORD="<store-password>" \
-RELEASE_KEY_ALIAS="<key-alias>" \
-RELEASE_KEY_PASSWORD="<key-password>" \
-./gradlew testDebugUnitTest assembleRelease
-
 node scripts/verify-ui-no-ai-copy.mjs
 node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/release
-$ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs \
-  app/build/outputs/apk/release/app-arm64-v8a-release.apk
-curl -fsSL https://gatolana-worker.hiehie3829.workers.dev/.well-known/assetlinks.json
 ```
 
-### 6. Cloudflare Worker Deploy & Live Guard Smoke Check
+### 3. Unified Android Test, Lint, Debug & Signed Release Build
 
 ```bash
-cd worker
-npx wrangler deploy
+# Source release signing env outside Git before running assembleRelease
+./gradlew --no-daemon --no-configuration-cache \
+  testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace
 
-# Bare hostname check (expected HTTP 200 SUSPICIOUS -> "This domain resembles jup.ag")
-curl -fsSL "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=jupiter-rewards.example"
+$ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose --print-certs \
+  app/build/outputs/apk/release/app-arm64-v8a-release.apk
+```
+
+### 4. Live Worker Guard Smoke Check
+
+```bash
+# Bare hostname multi-signal Seeker lure (expected HTTP 200 SUSPICIOUS)
+curl -fsSL "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=seeker-claim-airdrop.example"
+
+# Bare hostname WWW normalization (expected HTTP 200 KNOWN_DOMAIN)
+curl -fsSL "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=WWW.SOLSCAN.IO"
 
 # Full URL privacy rejection (expected HTTP 400 PRIVACY_HOST_ONLY)
 curl -i "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=https://jup.ag/swap?ref=1"
 ```
-
-### 7. Measured v2.1 Gate 3 Verification & Build Artifacts
-
-- **Worker Tests:** `5` Vitest files, `77` tests passed (`npm run typecheck && npm test`).
-- **Live Worker Deployment (`e2ca7262-6ec6-49b4-9db0-01eae381a3ec`):**
-  - `GET https://gatolana-worker.hiehie3829.workers.dev/health` → HTTP `200` (`marketDataTier: "pro"`, `demoProposerConfigured: true`)
-  - `GET https://gatolana-worker.hiehie3829.workers.dev/.well-known/assetlinks.json` → HTTP `200` (`4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`)
-  - `GET https://gatolana-worker.hiehie3829.workers.dev/favicon.png` → HTTP `200` (`image/png`, `8,612` bytes, SHA-256 `f73048c85769317c2e8ca26fae878ee73ef6c9bceaeab286b0ff1a6fb21a3037`)
-  - `GET https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=jupiter-rewards.example` → HTTP `200` (`SUSPICIOUS`, `resemblesDomain: "jup.ag"`)
-  - `GET https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=jup.ag` → HTTP `200` (`KNOWN_DOMAIN`)
-  - `GET https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=https://jup.ag/swap` → HTTP `400` (`PRIVACY_HOST_ONLY`)
-- **Android Unit Tests (`v2.1.0`, `versionCode = 3`):** `18` JUnit test suites, `119` tests passed, `0` failed, `0` skipped.
-- **Audits:** `PASS: 0 forbidden AI copy words found.` and `PASS: 0 secrets matched (scanned 181 repo files, 6 APK(s), 2796 APK entries).`
-- **Release & Debug APKs (`/srv/workspace/reports/gatolana/`, all 3 Release APKs verified via `apksigner` SHA-256 `4ed3a19f25de2075fe517ae3720f4d15cdc0366b8df4d7ef16bf444368f46666`):**
-  - `gatolana-arm64-release.apk`: `3,033,477` bytes · SHA-256 `9040ceae2e68c68808378cef00d2bb1fedd7f46b2817f48632d760ab4d3bfa4f`
-  - `gatolana-x86_64-release.apk`: `3,049,948` bytes · SHA-256 `5b4e5165458baac7db23194de83c81025c187cdcf27b202e5acba9294cf6c03b`
-  - `gatolana-universal-release.apk`: `3,263,711` bytes · SHA-256 `5c02c5329e1202d82dcf022a413fa9888de02de51c14a26b5cdde7571c80de4d`
-  - `gatolana-arm64-debug.apk`: `23,160,025` bytes · SHA-256 `00fb3f10453806e2fe21d7cb4147dbd32279969b214853c4b4555ee56b7d039b`
-  - `gatolana-x86_64-debug.apk`: `23,176,496` bytes · SHA-256 `331a2d75d3a8cf4ee83982b5f10ec433446bfd29b6abb3c73fa645c0d1eb1b86`
-  - `gatolana-universal-debug.apk`: `23,390,259` bytes · SHA-256 `aa17e1443ccc7c134bbbacf2e5bd0c4659f7cb6f44181a9c529c0d6027f767c4`
-
-### 8. Maestro UI Regression Suite (`.maestro/`) & Remaining Manual `emulator-5554` QA
-
-11 flows covering launch, wallet connect, token review, QR result, share intent, Squads demo session, proposal review, history, error recovery, embedded browser demo (`.maestro/10-browser-demo.yaml`), and wallet exposure (`.maestro/11-wallet-exposure.yaml`):
-
-```bash
-maestro test .maestro/
-```
-
-Remaining manual QA steps on Windows `emulator-5554` / physical Seeker after downloading the v2.1 APKs:
-1. Install `gatolana-x86_64-debug.apk` (or release universal/arm64) on `emulator-5554` and record the cold-launch "The Gate" Compose animation to `qa/recordings/gatolana-launch.mp4` (`0.1s..1.8s` frames) plus verify `LaunchIntroPolicy` skips animation on `ACTION_VIEW` / `ACTION_SEND` / `ACTION_PROCESS_TEXT` / wallet returns.
-2. Run live interactive tap-through on `demo_dapp.html` (`0.0001 SOL` Devnet self-transfer via FakeWallet/MWA), all 6 `simulationOnly = true` Demo Scenarios, and live Wallet Exposure scan + SPL `Revoke` flow.
-3. Live-test external Web3 dApps (`jup.ag`, `pump.fun`, `raydium.io`) inside the embedded browser and update the Compatibility Matrix with real observed behavior.

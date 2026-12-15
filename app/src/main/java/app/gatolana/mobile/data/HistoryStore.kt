@@ -101,6 +101,9 @@ class HistoryStore(
         private const val KEY_DEMO_SESSION_WALLET = "last_demo_session_wallet"
         private const val KEY_SAVE_BROWSING_HISTORY = "save_browsing_history"
         private const val KEY_RECENT_URLS = "recent_browsing_urls_json"
+        private const val KEY_REGULAR_WEBSITE_BEHAVIOR = "regular_website_behavior"
+        private const val KEY_PREFERRED_EXTERNAL_BROWSER_PACKAGE = "preferred_external_browser_package"
+        private const val KEY_DISMISSED_DEFAULT_BROWSER_BANNER = "dismissed_default_browser_banner"
         private const val MAX_RECENT_URLS = 40
     }
 
@@ -113,6 +116,15 @@ class HistoryStore(
 
     private val _recentUrls = MutableStateFlow(loadRecentUrls())
     val recentUrls: StateFlow<List<String>> = _recentUrls.asStateFlow()
+
+    private val _regularWebsiteBehavior = MutableStateFlow(loadRegularWebsiteBehavior())
+    val regularWebsiteBehavior: StateFlow<RegularWebsiteBehavior> = _regularWebsiteBehavior.asStateFlow()
+
+    private val _preferredExternalBrowserPackage = MutableStateFlow(loadPreferredExternalBrowserPackage())
+    val preferredExternalBrowserPackage: StateFlow<String?> = _preferredExternalBrowserPackage.asStateFlow()
+
+    private val _dismissedDefaultBrowserBanner = MutableStateFlow(loadDismissedDefaultBrowserBanner())
+    val dismissedDefaultBrowserBanner: StateFlow<Boolean> = _dismissedDefaultBrowserBanner.asStateFlow()
 
     fun record(entry: HistoryEntry): HistoryEntry {
         synchronized(lock) {
@@ -197,6 +209,34 @@ class HistoryStore(
         }
     }
 
+    fun getRegularWebsiteBehavior(): RegularWebsiteBehavior = _regularWebsiteBehavior.value
+
+    fun setRegularWebsiteBehavior(behavior: RegularWebsiteBehavior) {
+        synchronized(lock) {
+            storage.putString(KEY_REGULAR_WEBSITE_BEHAVIOR, behavior.name)
+            _regularWebsiteBehavior.value = behavior
+        }
+    }
+
+    fun getPreferredExternalBrowserPackage(): String? = _preferredExternalBrowserPackage.value
+
+    fun setPreferredExternalBrowserPackage(packageName: String?) {
+        val clean = packageName?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(lock) {
+            storage.putString(KEY_PREFERRED_EXTERNAL_BROWSER_PACKAGE, clean)
+            _preferredExternalBrowserPackage.value = clean
+        }
+    }
+
+    fun isDefaultBrowserBannerDismissed(): Boolean = _dismissedDefaultBrowserBanner.value
+
+    fun setDefaultBrowserBannerDismissed(dismissed: Boolean) {
+        synchronized(lock) {
+            storage.putString(KEY_DISMISSED_DEFAULT_BROWSER_BANNER, dismissed.toString())
+            _dismissedDefaultBrowserBanner.value = dismissed
+        }
+    }
+
     fun saveLastDemoSession(sessionId: String, judgeWallet: String) {
         synchronized(lock) {
             storage.putString(KEY_DEMO_SESSION_ID, sessionId)
@@ -233,6 +273,21 @@ class HistoryStore(
     private fun loadSaveBrowsingHistory(): Boolean {
         val raw = storage.getString(KEY_SAVE_BROWSING_HISTORY) ?: return true
         return raw.toBooleanStrictOrNull() ?: true
+    }
+
+    private fun loadRegularWebsiteBehavior(): RegularWebsiteBehavior {
+        val raw = storage.getString(KEY_REGULAR_WEBSITE_BEHAVIOR)
+            ?: return RegularWebsiteBehavior.EXTERNAL_BROWSER
+        return runCatching { RegularWebsiteBehavior.valueOf(raw) }
+            .getOrDefault(RegularWebsiteBehavior.EXTERNAL_BROWSER)
+    }
+
+    private fun loadPreferredExternalBrowserPackage(): String? =
+        storage.getString(KEY_PREFERRED_EXTERNAL_BROWSER_PACKAGE)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun loadDismissedDefaultBrowserBanner(): Boolean {
+        val raw = storage.getString(KEY_DISMISSED_DEFAULT_BROWSER_BANNER) ?: return false
+        return raw.toBooleanStrictOrNull() ?: false
     }
 
     private fun loadRecentUrls(): List<String> {

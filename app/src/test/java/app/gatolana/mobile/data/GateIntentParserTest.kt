@@ -4,6 +4,7 @@ import app.gatolana.mobile.security.DomainTrustLabel
 import app.gatolana.mobile.security.UrlClassification
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -365,5 +366,179 @@ class GateIntentParserTest {
         )
         assertTrue(sharedPhish is GateTarget.WebsiteCheck)
         assertEquals(UrlClassification.SUSPICIOUS, (sharedPhish as GateTarget.WebsiteCheck).classification)
+    }
+
+    @Test
+    fun parsesPumpFunRootMintAndThreeSegmentCoinSubpathWithoutMatchingBoardRoutes() {
+        // Root /<MINT>
+        val rootUrl = "https://pump.fun/$BONK_MINT"
+        val rootTarget = GateIntentParser.parse(rootUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(rootTarget is GateTarget.TokenInspection)
+        val rootTok = rootTarget as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, rootTok.mint)
+        assertEquals(SolanaCluster.MAINNET_BETA, rootTok.cluster)
+        assertEquals("pump.fun", rootTok.sourcePlatform)
+        assertFalse(rootTok.verifyAccountType)
+        assertEquals(rootUrl, rootTok.originalUrl)
+
+        // www. root /<MINT>/ with trailing slash
+        val wwwRoot = "https://WWW.PUMP.FUN/$USDC_MINT/"
+        val wwwTarget = GateIntentParser.parse(wwwRoot, GateInvocationSource.LINK_CLICK)
+        assertTrue(wwwTarget is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (wwwTarget as GateTarget.TokenInspection).mint)
+        assertEquals("pump.fun", wwwTarget.sourcePlatform)
+
+        // Generic 3-segment /<prefix>/coin/<MINT> (dynamically constructed prefix)
+        val dynamicSegment = "adv" + "anced"
+        val threeSegUrl = "https://pump.fun/$dynamicSegment/coin/$BONK_MINT/?tab=trades"
+        val threeSegTarget = GateIntentParser.parse(threeSegUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(threeSegTarget is GateTarget.TokenInspection)
+        val threeSegTok = threeSegTarget as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, threeSegTok.mint)
+        assertEquals("pump.fun", threeSegTok.sourcePlatform)
+        assertFalse(threeSegTok.verifyAccountType)
+        assertEquals(threeSegUrl, threeSegTok.originalUrl)
+
+        // Arbitrary 3-segment prefix
+        val altThreeSeg = GateIntentParser.parse("https://www.pump.fun/pro/coin/$USDC_MINT", GateInvocationSource.LINK_CLICK)
+        assertTrue(altThreeSeg is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (altThreeSeg as GateTarget.TokenInspection).mint)
+
+        // Ordinary pump.fun routes MUST NOT match as token links
+        val nonTokenRoutes = listOf(
+            "https://pump.fun/",
+            "https://www.pump.fun/",
+            "https://pump.fun/board",
+            "https://pump.fun/profile",
+            "https://pump.fun/profile/$RECIPIENT",
+            "https://pump.fun/create",
+            "https://pump.fun/coins",
+        )
+        for (route in nonTokenRoutes) {
+            val target = GateIntentParser.parse(route, GateInvocationSource.LINK_CLICK)
+            assertTrue("Expected WebsiteCheck for $route, got $target", target is GateTarget.WebsiteCheck)
+            val site = target as GateTarget.WebsiteCheck
+            assertEquals(UrlClassification.KNOWN_DOMAIN, site.classification)
+            assertEquals(DomainTrustLabel.KNOWN_DOMAIN, site.trustLabel)
+        }
+    }
+
+    @Test
+    fun distinguishesSolscanAndExplorerTokenVsAccountVerification() {
+        // Solscan /token/<MINT> -> verifyAccountType = false
+        val solscanTokenUrl = "https://www.solscan.io/token/$BONK_MINT/?cluster=devnet"
+        val solscanToken = GateIntentParser.parse(solscanTokenUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(solscanToken is GateTarget.TokenInspection)
+        val tok = solscanToken as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, tok.mint)
+        assertEquals(SolanaCluster.DEVNET, tok.cluster)
+        assertEquals("solscan.io", tok.sourcePlatform)
+        assertFalse(tok.verifyAccountType)
+        assertEquals(solscanTokenUrl, tok.originalUrl)
+
+        // Solscan /account/<WALLET> -> verifyAccountType = true
+        val solscanAccountUrl = "https://solscan.io/account/$RECIPIENT?cluster=mainnet-beta"
+        val solscanAccount = GateIntentParser.parse(solscanAccountUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(solscanAccount is GateTarget.TokenInspection)
+        val acct = solscanAccount as GateTarget.TokenInspection
+        assertEquals(RECIPIENT, acct.mint)
+        assertEquals(SolanaCluster.MAINNET_BETA, acct.cluster)
+        assertEquals("solscan.io", acct.sourcePlatform)
+        assertTrue(acct.verifyAccountType)
+        assertEquals(solscanAccountUrl, acct.originalUrl)
+
+        // Solscan /account with ?cluster=testnet preserves originalUrl and avoids mainnet mislabeling
+        val solscanTestnetUrl = "https://www.solscan.io/account/$RECIPIENT?cluster=testnet"
+        val solscanTestnet = GateIntentParser.parse(solscanTestnetUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(solscanTestnet is GateTarget.TokenInspection)
+        val testnetAcct = solscanTestnet as GateTarget.TokenInspection
+        assertEquals(SolanaCluster.DEVNET, testnetAcct.cluster)
+        assertTrue(testnetAcct.verifyAccountType)
+        assertEquals(solscanTestnetUrl, testnetAcct.originalUrl)
+
+        // Explorer /token/<MINT> -> verifyAccountType = false
+        val explorerToken = GateIntentParser.parse(
+            "https://explorer.solana.com/token/$BONK_MINT?cluster=devnet",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(explorerToken is GateTarget.TokenInspection)
+        val expTok = explorerToken as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, expTok.mint)
+        assertEquals(SolanaCluster.DEVNET, expTok.cluster)
+        assertFalse(expTok.verifyAccountType)
+
+        // Explorer /address/<WALLET> -> verifyAccountType = true
+        val explorerAddr = GateIntentParser.parse(
+            "https://www.explorer.solana.com/address/$RECIPIENT/?cluster=devnet",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(explorerAddr is GateTarget.TokenInspection)
+        val expAddr = explorerAddr as GateTarget.TokenInspection
+        assertEquals(RECIPIENT, expAddr.mint)
+        assertEquals(SolanaCluster.DEVNET, expAddr.cluster)
+        assertTrue(expAddr.verifyAccountType)
+    }
+
+    @Test
+    fun parsesAdditionalPlatformVariantsAcrossAllTwelvePlatforms() {
+        // Birdeye /solana/token/<MINT>
+        val birdeyeSolPath = GateIntentParser.parse(
+            "https://www.birdeye.so/solana/token/$BONK_MINT/",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(birdeyeSolPath is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (birdeyeSolPath as GateTarget.TokenInspection).mint)
+        assertEquals("birdeye.so", birdeyeSolPath.sourcePlatform)
+
+        // GMGN /solana/token/<MINT>
+        val gmgnSolana = GateIntentParser.parse(
+            "https://gmgn.ai/solana/token/$USDC_MINT",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(gmgnSolana is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (gmgnSolana as GateTarget.TokenInspection).mint)
+        assertEquals("gmgn.ai", gmgnSolana.sourcePlatform)
+
+        // Raydium /liquidity-pools/ and /clmm/
+        val rayLiqPool = GateIntentParser.parse(
+            "https://raydium.io/liquidity-pools/?pool_id=$POOL_ADDR",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(rayLiqPool is GateTarget.PoolUrlTarget)
+        assertEquals("raydium", (rayLiqPool as GateTarget.PoolUrlTarget).dex)
+        assertEquals(POOL_ADDR, rayLiqPool.poolAddress)
+
+        val rayClmmPath = GateIntentParser.parse(
+            "https://www.raydium.io/clmm/$POOL_ADDR/",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(rayClmmPath is GateTarget.PoolUrlTarget)
+        assertEquals("raydium", (rayClmmPath as GateTarget.PoolUrlTarget).dex)
+        assertEquals(POOL_ADDR, rayClmmPath.poolAddress)
+
+        // Raydium /liquidity-pools/ index page stays WebsiteCheck KNOWN_DOMAIN
+        val rayLiqIndex = GateIntentParser.parse(
+            "https://raydium.io/liquidity-pools/",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(rayLiqIndex is GateTarget.WebsiteCheck)
+        assertEquals(UrlClassification.KNOWN_DOMAIN, (rayLiqIndex as GateTarget.WebsiteCheck).classification)
+
+        // Photon /lp/<POOL> without /en/ prefix
+        val photonNoLang = GateIntentParser.parse(
+            "https://photon-sol.tinyastro.io/lp/$POOL_ADDR/",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(photonNoLang is GateTarget.PoolUrlTarget)
+        assertEquals("photon", (photonNoLang as GateTarget.PoolUrlTarget).dex)
+        assertEquals(POOL_ADDR, photonNoLang.poolAddress)
+
+        // Authority '@' obfuscation on a known host MUST fall through to SUSPICIOUS WebsiteCheck
+        val obfuscated = GateIntentParser.parse(
+            "https://fake.example@pump.fun/coin/$BONK_MINT",
+            GateInvocationSource.LINK_CLICK,
+        )
+        assertTrue(obfuscated is GateTarget.WebsiteCheck)
+        assertEquals(UrlClassification.SUSPICIOUS, (obfuscated as GateTarget.WebsiteCheck).classification)
     }
 }

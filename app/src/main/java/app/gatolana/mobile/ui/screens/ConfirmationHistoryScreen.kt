@@ -152,6 +152,7 @@ fun ConfirmationHistoryScreen(
     onClearHistory: (() -> Unit)? = null,
     onOpenExplorerUrl: ((String) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    showBackButton: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -178,12 +179,14 @@ fun ConfirmationHistoryScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = SunlitPalette.TextPrimary,
-                        )
+                    if (showBackButton) {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                                tint = SunlitPalette.TextPrimary,
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -528,7 +531,7 @@ private fun LiveSubmissionCard(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Try Again", color = SunlitPalette.TextPrimary)
+                Text("Try again", color = SunlitPalette.TextPrimary)
             }
         }
     }

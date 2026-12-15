@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -268,8 +267,12 @@ class BrowserFirewallController(
     private val walletSigner: BrowserWalletSigner,
     private val simulationOnlySession: Boolean = false,
     private val simulationReasonPolicy: (BrowserBridgeRequest) -> String? = { null },
+    private val onSpaRouteCandidateCallback: ((String) -> Unit)? = null,
 ) {
     private var attachedBridge: BrowserFirewallBridge? = null
+
+    @Volatile
+    private var spaRouteCandidateListener: ((String) -> Unit)? = onSpaRouteCandidateCallback
 
     private val _uiState = MutableStateFlow(
         BrowserFirewallUiState(
@@ -282,6 +285,19 @@ class BrowserFirewallController(
 
     fun attachBridge(bridge: BrowserFirewallBridge?) {
         attachedBridge = bridge
+    }
+
+    fun setSpaRouteCandidateListener(listener: ((String) -> Unit)?) {
+        spaRouteCandidateListener = listener
+    }
+
+    /**
+     * Pure read-only navigation inspection hook invoked for `"__gatolana_route_check"`
+     * bridge messages. Strictly isolated from wallet RPC methods and never invokes [walletSigner].
+     */
+    fun onSpaRouteCandidate(url: String) {
+        val trusted = BrowserFirewallBridge.extractTrustedOrigin(url) ?: return
+        spaRouteCandidateListener?.invoke(trusted.fullUrl)
     }
 
     fun onPageUrlChanged(url: String?) {

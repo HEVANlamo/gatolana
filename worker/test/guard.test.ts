@@ -275,12 +275,85 @@ describe('Worker /v1/guard/domain — Honest 4-Label Classification', () => {
     ).toBe(true);
   });
 
-  it('classifies blocklisted phishing domains as BLOCKLISTED', async () => {
-    const res = await app.request('/v1/guard/domain?host=solana-airdrop-claim.example');
-    expect(res.status).toBe(200);
-    const json = (await res.json()) as DomainGuardResult;
-    expect(json.label).toBe('BLOCKLISTED');
-    expect(json.reasons.length).toBeGreaterThan(0);
+  it('classifies blocklisted phishing domains (including Android LocalDomainAnalyzer fixtures) as BLOCKLISTED', async () => {
+    for (const host of ['solana-airdrop-claim.example', 'drainer-demo.example', 'www.drainer-demo.example']) {
+      const res = await app.request(`/v1/guard/domain?host=${host}`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as DomainGuardResult;
+      expect(json.label).toBe('BLOCKLISTED');
+      expect(json.reasons.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('classifies multi-signal Seeker/SKR claim/airdrop lures as SUSPICIOUS without flagging single words alone', async () => {
+    const suspiciousHosts = [
+      'seeker-claim-airdrop.example',
+      'WWW.SEEKER-CLAIM-AIRDROP.EXAMPLE',
+      'skr-airdrop.example',
+      'skr-claim-rewards.example',
+    ];
+    for (const host of suspiciousHosts) {
+      const res = await app.request(`/v1/guard/domain?host=${host}`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as DomainGuardResult;
+      expect(json.label).toBe('SUSPICIOUS');
+      expect(json.resemblesDomain).toBe('solanamobile.com');
+      expect(json.reasons.some((r) => r.includes('Seeker/SKR'))).toBe(true);
+    }
+
+    // Single-word hosts must stay UNKNOWN (no false-positive flagging on a single word alone)
+    const benignSingleWordHosts = [
+      'job-seeker.example',
+      'seeker-notes.example',
+      'skr-tracker.example',
+      'airdrop-guide.example',
+      'claim-status.example',
+    ];
+    for (const host of benignSingleWordHosts) {
+      const res = await app.request(`/v1/guard/domain?host=${host}`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as DomainGuardResult;
+      expect(json.label).toBe('UNKNOWN');
+      expect(json.resemblesDomain).toBeNull();
+    }
+
+    // Full URL with Seeker lure host is still rejected with HTTP 400 PRIVACY_HOST_ONLY
+    const fullUrlRes = await app.request(
+      `/v1/guard/domain?host=${encodeURIComponent('https://seeker-claim-airdrop.example/claim')}`
+    );
+    expect(fullUrlRes.status).toBe(400);
+    const fullUrlJson = (await fullUrlRes.json()) as ApiErrorResponse;
+    expect(fullUrlJson.error.code).toBe('PRIVACY_HOST_ONLY');
+  });
+
+  it('preserves WWW case-folding and normalization across KNOWN_DOMAIN, SUSPICIOUS, and UNKNOWN hosts', async () => {
+    const knownCases: Array<{ input: string; expectedHost: string; brand: string }> = [
+      { input: 'WWW.JUP.AG', expectedHost: 'www.jup.ag', brand: 'Jupiter' },
+      { input: 'WWW.SOLSCAN.IO', expectedHost: 'www.solscan.io', brand: 'Solscan' },
+      { input: 'www.pump.fun', expectedHost: 'www.pump.fun', brand: 'Pump.fun' },
+      { input: 'WWW.EXPLORER.SOLANA.COM', expectedHost: 'www.explorer.solana.com', brand: 'Solana Explorer' },
+    ];
+    for (const tc of knownCases) {
+      const res = await app.request(`/v1/guard/domain?host=${tc.input}`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as DomainGuardResult;
+      expect(json.host).toBe(tc.expectedHost);
+      expect(json.label).toBe('KNOWN_DOMAIN');
+      expect(json.knownBrand).toBe(tc.brand);
+    }
+
+    const wwwTypoRes = await app.request('/v1/guard/domain?host=WWW.JUPP.AG');
+    expect(wwwTypoRes.status).toBe(200);
+    const wwwTypoJson = (await wwwTypoRes.json()) as DomainGuardResult;
+    expect(wwwTypoJson.host).toBe('www.jupp.ag');
+    expect(wwwTypoJson.label).toBe('SUSPICIOUS');
+    expect(wwwTypoJson.resemblesDomain).toBe('jup.ag');
+
+    const wwwUnknownRes = await app.request('/v1/guard/domain?host=WWW.EXAMPLE.ORG');
+    expect(wwwUnknownRes.status).toBe(200);
+    const wwwUnknownJson = (await wwwUnknownRes.json()) as DomainGuardResult;
+    expect(wwwUnknownJson.host).toBe('www.example.org');
+    expect(wwwUnknownJson.label).toBe('UNKNOWN');
   });
 
   it('classifies ordinary unrecognized domains as UNKNOWN (no false positive panic)', async () => {

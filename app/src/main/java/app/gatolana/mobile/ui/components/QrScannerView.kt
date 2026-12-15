@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
@@ -180,10 +181,14 @@ fun QrScannerView(
 ) {
     val context = LocalContext.current
     val deliveredToCaller = remember { AtomicBoolean(false) }
+    var isDecodeLocked by remember { mutableStateOf(false) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
     val deliverOnce: (String) -> Unit = remember(onQrDecoded) {
         { raw ->
             val trimmed = raw.trim()
             if (trimmed.isNotEmpty() && deliveredToCaller.compareAndSet(false, true)) {
+                isDecodeLocked = true
+                runCatching { boundCamera?.cameraControl?.enableTorch(false) }
                 onQrDecoded(trimmed)
             }
         }
@@ -198,7 +203,6 @@ fun QrScannerView(
     var cameraError by remember { mutableStateOf<String?>(null) }
     var torchEnabled by remember { mutableStateOf(false) }
     var hasFlashUnit by remember { mutableStateOf(false) }
-    var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var manualPayload by rememberSaveable { mutableStateOf(initialManualPayload) }
     var manualError by remember { mutableStateOf<String?>(null) }
     var showInfoDialog by remember { mutableStateOf(false) }
@@ -245,6 +249,7 @@ fun QrScannerView(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(16.dp),
@@ -294,7 +299,7 @@ fun QrScannerView(
 
             // Camera Preview Card
             SunlitCard(contentPaddingDp = 12) {
-                if (hasCameraPermission && cameraError == null) {
+                if (hasCameraPermission && cameraError == null && !isDecodeLocked) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -526,11 +531,14 @@ private fun CameraXQrPreview(
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val deliveredOnce = remember { AtomicBoolean(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
     val cameraProviderHolder = remember { mutableStateOf<ProcessCameraProvider?>(null) }
     val imageAnalysisHolder = remember { mutableStateOf<ImageAnalysis?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
+            deliveredOnce.set(true)
             runCatching { imageAnalysisHolder.value?.clearAnalyzer() }
             runCatching { cameraProviderHolder.value?.unbindAll() }
             analysisExecutor.shutdownNow()
@@ -548,6 +556,9 @@ private fun CameraXQrPreview(
             val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
             cameraProviderFuture.addListener(
                 {
+                    if (isDisposed.get() || deliveredOnce.get()) {
+                        return@addListener
+                    }
                     try {
                         val cameraProvider = cameraProviderFuture.get()
                         cameraProviderHolder.value = cameraProvider
@@ -564,7 +575,7 @@ private fun CameraXQrPreview(
                                 imageAnalysisHolder.value = analysis
                                 analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                                     try {
-                                        if (!deliveredOnce.get()) {
+                                        if (!isDisposed.get() && !deliveredOnce.get()) {
                                             val luma = extractPackedLuma(imageProxy)
                                             val decoded = decodeQrFromLumaBytes(
                                                 lumaBytes = luma,
@@ -580,7 +591,9 @@ private fun CameraXQrPreview(
                                                 val payload = decoded.trim()
                                                 mainHandler.post {
                                                     runCatching { cameraProvider.unbindAll() }
-                                                    currentOnQrDetected(payload)
+                                                    if (!isDisposed.get()) {
+                                                        currentOnQrDetected(payload)
+                                                    }
                                                 }
                                             }
                                         }
@@ -590,6 +603,10 @@ private fun CameraXQrPreview(
                                 }
                             }
 
+                        if (isDisposed.get() || deliveredOnce.get()) {
+                            runCatching { imageAnalysis.clearAnalyzer() }
+                            return@addListener
+                        }
                         cameraProvider.unbindAll()
                         val camera = cameraProvider.bindToLifecycle(
                             lifecycleOwner,
@@ -599,9 +616,11 @@ private fun CameraXQrPreview(
                         )
                         currentOnCameraBound(camera)
                     } catch (err: Throwable) {
-                        currentOnCameraError(
-                            "Camera preview unavailable (${err.message ?: "no back camera"}). Paste the QR payload below.",
-                        )
+                        if (!isDisposed.get()) {
+                            currentOnCameraError(
+                                "Camera preview unavailable (${err.message ?: "no back camera"}). Paste the QR payload below.",
+                            )
+                        }
                     }
                 },
                 ContextCompat.getMainExecutor(context),

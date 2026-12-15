@@ -19,8 +19,10 @@ import app.gatolana.mobile.browser.BrowserFirewallBridge
 import app.gatolana.mobile.browser.BrowserFirewallController
 import app.gatolana.mobile.browser.BrowserFirewallUiState
 import app.gatolana.mobile.browser.ConnectReviewInfo
+import app.gatolana.mobile.browser.DefaultBrowserManager
 import app.gatolana.mobile.browser.DomainRiskLabel
 import app.gatolana.mobile.browser.EconomicImpactLine
+import app.gatolana.mobile.browser.ExternalBrowserOption
 import app.gatolana.mobile.browser.MessageReviewInfo
 import app.gatolana.mobile.browser.PendingBrowserRequest
 import app.gatolana.mobile.browser.ProtectedBrowserUiState
@@ -32,8 +34,11 @@ import app.gatolana.mobile.security.AddressSafetyAnalyzer
 import app.gatolana.mobile.security.DomainTrustLabel
 import app.gatolana.mobile.security.LocalDomainAnalyzer
 import app.gatolana.mobile.security.MessageSafetyAnalyzer
+import app.gatolana.mobile.security.RouteDestination
+import app.gatolana.mobile.security.RoutedUrlDecision
 import app.gatolana.mobile.security.TokenBalanceContext
 import app.gatolana.mobile.security.TransactionEconomicImpactAnalyzer
+import app.gatolana.mobile.security.UnifiedUrlRouter
 import app.gatolana.mobile.security.UrlClassification
 import app.gatolana.mobile.security.WalletExposureScanner
 import app.gatolana.mobile.solana.review.ResolvedAccountKey
@@ -64,18 +69,19 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.math.RoundingMode
-import java.net.URI
-import java.net.URLDecoder
 import java.time.Instant
 import java.util.Base64
 
 enum class AppDestination {
-    HOME_SCAN,
     BROWSER,
+    SCAN,
+    HOME_SCAN,
+    CONFIRMATION_HISTORY,
+    WALLET,
+    SETTINGS,
     DEMO_SCENARIOS,
     TRANSACTION_REVIEW,
     TECHNICAL_DETAILS,
-    CONFIRMATION_HISTORY,
 }
 
 enum class ActiveReviewKind {
@@ -86,13 +92,25 @@ enum class ActiveReviewKind {
 }
 
 data class AppUiState(
-    val currentDestination: AppDestination = AppDestination.HOME_SCAN,
+    val currentDestination: AppDestination = AppDestination.BROWSER,
     val wallet: WalletSessionState = WalletSessionState(),
     val walletSummary: WalletConnectionSummary = WalletConnectionSummary(),
     val linkReviewStatus: LinkReviewStatus = LinkReviewStatus(),
+    val isDefaultBrowser: Boolean = false,
+    val externalBrowsers: List<ExternalBrowserOption> = emptyList(),
+    val regularWebsiteBehavior: RegularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
+    val preferredExternalBrowserPackage: String? = null,
+    val dismissedDefaultBrowserBanner: Boolean = false,
+    val devnetTestModeEnabled: Boolean = false,
     val submissionState: SubmissionState = SubmissionState.IDLE,
     val workerHealth: HealthResponse? = null,
     val seekerVerification: SeekerVerifyResponse? = null,
+    val sgtStatus: SgtVerificationStatus? = null,
+    val isLoadingSgt: Boolean = false,
+    val sgtErrorMessage: String? = null,
+    val skrBalanceUi: String? = null,
+    val skrUsdValue: Double? = null,
+    val connectedWebsites: List<String> = emptyList(),
     val demoSession: DemoSessionStatus? = null,
     val isStartingDemo: Boolean = false,
     val demoError: String? = null,
@@ -106,6 +124,9 @@ data class AppUiState(
     val isLoadingTokenReview: Boolean = false,
     val tokenReviewError: String? = null,
     val tokenSheet: InstantTokenSheetState = InstantTokenSheetState(),
+    val approvedTokenDecisionKey: String? = null,
+    val scanSuspiciousSiteSheet: SuspiciousWebsiteInfo? = null,
+    val scanUnsupportedInputError: String? = null,
     val directTransferDraft: DirectTransferDraft? = null,
     val activeRawTransactionBase64: String? = null,
     val activeSolanaPayRequest: GateTarget.SolanaPayRequest? = null,
@@ -166,6 +187,9 @@ class AppViewModel(
         AppUiState(
             wallet = walletManager.walletState.value,
             walletSummary = buildWalletSummary(walletManager.walletState.value, emptyList()),
+            regularWebsiteBehavior = historyStore.regularWebsiteBehavior.value,
+            preferredExternalBrowserPackage = historyStore.preferredExternalBrowserPackage.value,
+            dismissedDefaultBrowserBanner = historyStore.dismissedDefaultBrowserBanner.value,
             submissionState = walletManager.submissionState.value,
             history = historyStore.entries.value,
             saveBrowsingHistory = historyStore.saveBrowsingHistory.value,
@@ -190,7 +214,10 @@ class AppViewModel(
     private var browserImpactJob: Job? = null
     private var lastExposureScanKey: Pair<String, SolanaCluster>? = null
     private var pendingProceedSuspiciousUrl: String? = null
+    private var pendingProceedScanSuspiciousUrl: String? = null
     private var allowedSuspiciousUrlOnce: String? = null
+    private var approvedTokenDecisionKey: String? = null
+    private var pendingTokenContinueUrl: String? = null
     private var lastRequestedVoteAction: Pair<VoteAction, Boolean>? = null
 
     init {
@@ -274,6 +301,28 @@ class AppViewModel(
             }
             .launchIn(scope)
 
+        historyStore.regularWebsiteBehavior
+            .onEach { behavior ->
+                _uiState.update { it.copy(regularWebsiteBehavior = behavior) }
+            }
+            .launchIn(scope)
+
+        historyStore.preferredExternalBrowserPackage
+            .onEach { pkg ->
+                _uiState.update { it.copy(preferredExternalBrowserPackage = pkg) }
+            }
+            .launchIn(scope)
+
+        historyStore.dismissedDefaultBrowserBanner
+            .onEach { dismissed ->
+                _uiState.update { it.copy(dismissedDefaultBrowserBanner = dismissed) }
+            }
+            .launchIn(scope)
+
+        browserFirewallController.setSpaRouteCandidateListener { url ->
+            onBrowserSpaRouteCandidate(url)
+        }
+
         browserFirewallController.uiState
             .onEach { ctrl ->
                 handleBrowserControllerState(ctrl)
@@ -283,6 +332,7 @@ class AppViewModel(
         applicationContext?.let { ctx ->
             refreshInstalledWallets(ctx)
             refreshLinkReviewStatus(ctx)
+            refreshDefaultBrowserStatus(ctx)
         }
 
         scope.launch(workDispatcher) {
@@ -307,7 +357,13 @@ class AppViewModel(
                 it.copy(
                     currentDestination = destination,
                     isQrScannerOpen = false,
-                    tokenSheet = if (destination != AppDestination.HOME_SCAN) {
+                    scanSuspiciousSiteSheet = null,
+                    scanUnsupportedInputError = null,
+                    tokenSheet = if (
+                        destination != AppDestination.HOME_SCAN &&
+                        destination != AppDestination.SCAN &&
+                        destination != AppDestination.BROWSER
+                    ) {
                         it.tokenSheet.copy(isVisible = false)
                     } else {
                         it.tokenSheet
@@ -326,6 +382,14 @@ class AppViewModel(
             dismissTokenSheet()
             return true
         }
+        if (_uiState.value.scanSuspiciousSiteSheet != null) {
+            dismissScanSuspiciousSite()
+            return true
+        }
+        if (!_uiState.value.scanUnsupportedInputError.isNullOrBlank()) {
+            dismissScanUnsupportedError()
+            return true
+        }
         val previous = backStack.removeLastOrNull() ?: return false
         _uiState.update { it.copy(currentDestination = previous) }
         return true
@@ -335,26 +399,128 @@ class AppViewModel(
         _uiState.update {
             it.copy(
                 isQrScannerOpen = open,
+                scanSuspiciousSiteSheet = if (open) null else it.scanSuspiciousSiteSheet,
+                scanUnsupportedInputError = if (open) null else it.scanUnsupportedInputError,
                 tokenSheet = if (open) it.tokenSheet.copy(isVisible = false) else it.tokenSheet,
             )
         }
     }
 
     fun dismissTokenSheet() {
+        pendingTokenContinueUrl = null
         _uiState.update { it.copy(tokenSheet = it.tokenSheet.copy(isVisible = false)) }
     }
 
     fun scanAgainFromTokenSheet() {
+        pendingTokenContinueUrl = null
         _uiState.update {
             it.copy(
                 tokenSheet = it.tokenSheet.copy(isVisible = false),
+                scanSuspiciousSiteSheet = null,
+                scanUnsupportedInputError = null,
                 isQrScannerOpen = true,
             )
         }
     }
 
+    fun dismissScanSuspiciousSite() {
+        pendingProceedScanSuspiciousUrl = null
+        _uiState.update { it.copy(scanSuspiciousSiteSheet = null) }
+    }
+
+    fun proceedScanSuspiciousSite() {
+        val targetUrl = pendingProceedScanSuspiciousUrl ?: return
+        pendingProceedScanSuspiciousUrl = null
+        allowedSuspiciousUrlOnce = targetUrl
+        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        _uiState.update { current ->
+            current.copy(
+                scanSuspiciousSiteSheet = null,
+                currentDestination = AppDestination.BROWSER,
+                browserState = current.browserState.copy(
+                    currentUrl = targetUrl,
+                    currentHost = analysis.normalizedHost,
+                    domainLabel = analysis.trustLabel.toBrowserLabel(),
+                    suspiciousSiteSheet = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun dismissScanUnsupportedError() {
+        _uiState.update { it.copy(scanUnsupportedInputError = null) }
+    }
+
     fun clearBanner() {
         _uiState.update { it.copy(inputBannerMessage = null) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Default Browser (ROLE_BROWSER) & Consumer Preferences
+    // -------------------------------------------------------------------------
+
+    fun refreshDefaultBrowserStatus(context: Context) {
+        val isDefault = DefaultBrowserManager.isDefaultBrowser(context)
+        val externalBrowsers = DefaultBrowserManager.listExternalBrowsers(context)
+        _uiState.update { current ->
+            current.copy(
+                isDefaultBrowser = isDefault,
+                externalBrowsers = externalBrowsers,
+            )
+        }
+    }
+
+    fun setRegularWebsiteBehavior(behavior: RegularWebsiteBehavior) {
+        historyStore.setRegularWebsiteBehavior(behavior)
+    }
+
+    fun setPreferredExternalBrowser(packageName: String?) {
+        historyStore.setPreferredExternalBrowserPackage(packageName)
+    }
+
+    fun dismissDefaultBrowserBanner() {
+        historyStore.setDefaultBrowserBannerDismissed(true)
+    }
+
+    fun setDevnetTestModeEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(devnetTestModeEnabled = enabled) }
+        if (enabled && _uiState.value.wallet.activeCluster != SolanaCluster.DEVNET) {
+            switchCluster(SolanaCluster.DEVNET)
+        }
+    }
+
+    fun disconnectConnectedWebsite(origin: String) {
+        val clean = origin.trim()
+        if (clean.isEmpty()) return
+        _uiState.update { current ->
+            current.copy(
+                connectedWebsites = current.connectedWebsites.filterNot { it.equals(clean, ignoreCase = true) },
+            )
+        }
+    }
+
+    fun openBrowserUrlFromExternalRouter(
+        url: String,
+        approvedDecisionKey: String? = null,
+    ) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        val cleanDecisionKey = approvedDecisionKey?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanDecisionKey != null) {
+            approvedTokenDecisionKey = cleanDecisionKey
+        }
+        _uiState.update {
+            it.copy(
+                currentDestination = AppDestination.BROWSER,
+                approvedTokenDecisionKey = cleanDecisionKey ?: it.approvedTokenDecisionKey,
+                isQrScannerOpen = false,
+                scanSuspiciousSiteSheet = null,
+                scanUnsupportedInputError = null,
+                tokenSheet = it.tokenSheet.copy(isVisible = false),
+            )
+        }
+        navigateBrowserUrl(clean)
     }
 
     // -------------------------------------------------------------------------
@@ -431,6 +597,11 @@ class AppViewModel(
             _uiState.update {
                 it.copy(
                     seekerVerification = null,
+                    sgtStatus = null,
+                    isLoadingSgt = false,
+                    sgtErrorMessage = null,
+                    skrBalanceUi = null,
+                    skrUsdValue = null,
                     demoSession = null,
                     demoError = null,
                 )
@@ -455,6 +626,11 @@ class AppViewModel(
             _uiState.update {
                 it.copy(
                     seekerVerification = null,
+                    sgtStatus = null,
+                    isLoadingSgt = false,
+                    sgtErrorMessage = null,
+                    skrBalanceUi = null,
+                    skrUsdValue = null,
                     demoSession = null,
                     demoError = null,
                 )
@@ -469,7 +645,7 @@ class AppViewModel(
     }
 
     // -------------------------------------------------------------------------
-    // Worker Health & Seeker Identity (SGT / SKR read-only)
+    // Worker Health & Seeker Identity (SGT 4-state / SKR read-only)
     // -------------------------------------------------------------------------
 
     suspend fun refreshWorkerHealth() {
@@ -479,16 +655,60 @@ class AppViewModel(
         }
     }
 
+    fun refreshSgtVerification() {
+        val walletAddress = _uiState.value.wallet.connectedAddress?.takeIf { it.isNotBlank() } ?: return
+        scope.launch(workDispatcher) {
+            refreshSeekerIdentity(walletAddress)
+        }
+    }
+
     suspend fun refreshSeekerIdentity(walletAddress: String) {
+        _uiState.update { it.copy(isLoadingSgt = true, sgtErrorMessage = null) }
         when (val res = proxyApiClient.verifySeeker(walletAddress)) {
             is ApiResult.Success -> {
                 val enriched = res.data.copy(
                     walletConnectedViaMwa = _uiState.value.wallet.connectedAddress == walletAddress,
                     deviceRunningAppLabel = _uiState.value.wallet.deviceRunningAppLabel,
                 )
-                _uiState.update { it.copy(seekerVerification = enriched) }
+                val status = if (enriched.ownsValidSgt) {
+                    SgtVerificationStatus.VERIFIED
+                } else {
+                    SgtVerificationStatus.NO_SGT_FOUND
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        seekerVerification = enriched,
+                        sgtStatus = status,
+                        isLoadingSgt = false,
+                        sgtErrorMessage = null,
+                        skrBalanceUi = current.skrBalanceUi ?: enriched.skrBalanceUi?.takeIf { it.isNotBlank() },
+                    )
+                }
             }
-            is ApiResult.Failure -> Unit
+            is ApiResult.Failure -> {
+                val errMsg = res.error.message
+                val isMainnetDataUnavailable = res.error.kind in setOf(
+                    ProxyErrorKind.RPC_UNAVAILABLE,
+                    ProxyErrorKind.MARKET_DATA_UNAVAILABLE,
+                    ProxyErrorKind.OFFLINE,
+                    ProxyErrorKind.TIMEOUT,
+                ) || errMsg.contains("mainnet", ignoreCase = true) ||
+                    errMsg.contains("rpc", ignoreCase = true) ||
+                    errMsg.contains("unavailable", ignoreCase = true)
+                val status = if (isMainnetDataUnavailable) {
+                    SgtVerificationStatus.MAINNET_DATA_UNAVAILABLE
+                } else {
+                    SgtVerificationStatus.UNABLE_TO_VERIFY
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        seekerVerification = null,
+                        sgtStatus = status,
+                        isLoadingSgt = false,
+                        sgtErrorMessage = errMsg,
+                    )
+                }
+            }
         }
     }
 
@@ -712,51 +932,65 @@ class AppViewModel(
 
     fun handleGateInput(rawInput: String, source: String) {
         val trimmed = rawInput.trim()
-        _uiState.update { it.copy(isQrScannerOpen = false) }
+        _uiState.update {
+            it.copy(
+                isQrScannerOpen = false,
+                scanSuspiciousSiteSheet = null,
+                scanUnsupportedInputError = null,
+            )
+        }
         if (trimmed.isEmpty()) {
             _uiState.update { it.copy(inputBannerMessage = "Enter a token address, link, or transaction URI.") }
             return
         }
 
-        // 1. Raw unsigned transaction deep link: gatolana://review-tx?tx=<base64>&cluster=...
-        parseReviewTxUri(trimmed)?.let { (base64Tx, cluster) ->
-            _uiState.update {
-                it.copy(
-                    inputBannerMessage = null,
-                    tokenSheet = it.tokenSheet.copy(isVisible = false),
-                )
+        val invocationSource = mapInvocationSource(source)
+        val routed = UnifiedUrlRouter.route(trimmed, invocationSource)
+        val target = routed.parsedTarget ?: GateIntentParser.parse(trimmed, invocationSource)
+        val onScanSurface = source == "QR_SCAN" ||
+            _uiState.value.currentDestination == AppDestination.SCAN ||
+            _uiState.value.currentDestination == AppDestination.HOME_SCAN
+
+        // 1. Security warnings (BLOCKLISTED / SUSPICIOUS) always win
+        if (routed.destination == RouteDestination.SECURITY_WARNING) {
+            val analysis = routed.domainAnalysis
+            val isBlocklisted = routed.classification == UrlClassification.BLOCKLISTED
+            val warningInfo = SuspiciousWebsiteInfo(
+                host = analysis.normalizedHost.ifBlank { routed.normalizedHost.ifBlank { trimmed } },
+                url = routed.normalizedUrl,
+                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
+                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
+                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+                matchedKnownDomain = analysis.resemblesKnownDomain,
+            )
+            if (onScanSurface) {
+                pendingProceedScanSuspiciousUrl = if (isBlocklisted) null else routed.normalizedUrl
+                _uiState.update {
+                    it.copy(
+                        inputBannerMessage = null,
+                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                        scanSuspiciousSiteSheet = warningInfo,
+                    )
+                }
+            } else {
+                pendingProceedSuspiciousUrl = if (isBlocklisted) null else routed.normalizedUrl
+                navigateTo(AppDestination.BROWSER)
+                _uiState.update { current ->
+                    current.copy(
+                        inputBannerMessage = null,
+                        tokenSheet = current.tokenSheet.copy(isVisible = false),
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = warningInfo,
+                            errorMessage = null,
+                        ),
+                    )
+                }
             }
-            reviewRawTransaction(base64Tx = base64Tx, cluster = cluster)
             return
         }
 
-        // 2. Pool URLs (DexScreener / GeckoTerminal pool) -> open token sheet immediately & resolve via Worker
-        parsePoolUrlTarget(trimmed)?.let { poolTarget ->
-            _uiState.update { it.copy(inputBannerMessage = null, activeSolanaPayRequest = null) }
-            inspectPoolUrl(
-                dex = poolTarget.dex,
-                pool = poolTarget.pool,
-                originalUrl = poolTarget.originalUrl,
-                source = source,
-            )
-            return
-        }
-
-        // 3. Direct token platform URLs (Pump.fun, Solscan, Birdeye, Jupiter, GeckoTerminal token)
-        parseDirectTokenPlatformUrl(trimmed)?.let { (mint, originalUrl) ->
-            _uiState.update { it.copy(inputBannerMessage = null, activeSolanaPayRequest = null) }
-            inspectToken(
-                mint = mint,
-                cluster = SolanaCluster.MAINNET_BETA,
-                openSheet = true,
-                originalUrl = originalUrl,
-                source = source,
-            )
-            return
-        }
-
-        // 4. Delegate to GateIntentParser for Squads Proposals, Pool URLs, Raw TXs, solana: URIs, and Token Mints
-        when (val target = GateIntentParser.parse(trimmed)) {
+        // 2. Delegate directly to the unified GateTarget produced by UnifiedUrlRouter / GateIntentParser
+        when (target) {
             is GateTarget.SquadsProposal -> {
                 _uiState.update {
                     it.copy(
@@ -778,6 +1012,7 @@ class AppViewModel(
                     pool = target.poolAddress,
                     originalUrl = target.originalUrl,
                     source = source,
+                    decisionKey = routed.decisionKey ?: UnifiedUrlRouter.tokenDecisionKey(target),
                 )
             }
             is GateTarget.RawTransactionReview -> {
@@ -801,6 +1036,8 @@ class AppViewModel(
                     openSheet = true,
                     originalUrl = target.originalUrl ?: extractFirstHttpUrl(trimmed),
                     source = source,
+                    verifyAccountType = target.verifyAccountType,
+                    decisionKey = routed.decisionKey ?: UnifiedUrlRouter.tokenDecisionKey(target),
                 )
             }
             is GateTarget.SolanaPayRequest -> {
@@ -825,7 +1062,12 @@ class AppViewModel(
                 navigateBrowserUrl(target.url)
             }
             is GateTarget.Unsupported -> {
-                _uiState.update { it.copy(inputBannerMessage = target.reason) }
+                _uiState.update {
+                    it.copy(
+                        inputBannerMessage = if (onScanSurface) null else target.reason,
+                        scanUnsupportedInputError = if (onScanSurface) target.reason else null,
+                    )
+                }
             }
             else -> {
                 val fallbackMint = extractFirstBase58Key(trimmed)
@@ -838,8 +1080,12 @@ class AppViewModel(
                         source = source,
                     )
                 } else {
+                    val msg = "Unsupported input. Paste a Solana address, token link, or transaction URI."
                     _uiState.update {
-                        it.copy(inputBannerMessage = "Unsupported input. Paste a Solana address, token link, or transaction URI.")
+                        it.copy(
+                            inputBannerMessage = if (onScanSurface) null else msg,
+                            scanUnsupportedInputError = if (onScanSurface) msg else null,
+                        )
                     }
                 }
             }
@@ -866,6 +1112,9 @@ class AppViewModel(
         openSheet: Boolean = true,
         originalUrl: String? = null,
         source: String? = null,
+        verifyAccountType: Boolean = false,
+        decisionKey: String? = null,
+        triggeredFromBrowserSpa: Boolean = false,
     ) {
         val cleanMint = mint.trim()
         if (!GateIntentParser.isValidSolanaPublicKey(cleanMint)) {
@@ -882,6 +1131,8 @@ class AppViewModel(
                             tokenReview = null,
                             error = "Invalid Solana mint address.",
                             cluster = cluster,
+                            decisionKey = decisionKey,
+                            triggeredFromBrowserSpa = triggeredFromBrowserSpa,
                         )
                     } else {
                         it.tokenSheet
@@ -891,7 +1142,9 @@ class AppViewModel(
             return
         }
 
-        // Open sheet synchronously BEFORE dispatching IO work so QR scans never drop back to Home
+        pendingTokenContinueUrl = originalUrl
+
+        // Open sheet synchronously BEFORE dispatching IO work so QR scans & browser links show immediately
         _uiState.update { current ->
             current.copy(
                 isLoadingTokenReview = true,
@@ -907,6 +1160,14 @@ class AppViewModel(
                         tokenReview = null,
                         error = null,
                         cluster = cluster,
+                        isNonMintAccount = false,
+                        accountOwnerProgram = null,
+                        accountKindLabel = null,
+                        accountSolBalanceUi = null,
+                        accountExecutable = false,
+                        accountDataLengthBytes = null,
+                        decisionKey = decisionKey,
+                        triggeredFromBrowserSpa = triggeredFromBrowserSpa,
                     )
                 } else {
                     current.tokenSheet
@@ -916,6 +1177,51 @@ class AppViewModel(
 
         tokenInspectJob?.cancel()
         tokenInspectJob = scope.launch(workDispatcher) {
+            // Honest on-chain account-type check for ambiguous explorer/account routes
+            // (e.g., solscan.io/account/<ADDR>, explorer.solana.com/address/<ADDR>).
+            if (verifyAccountType) {
+                val accountResult = runCatching { rpcClient.getAccountInfo(cluster, cleanMint) }
+                if (accountResult.isSuccess) {
+                    val account = accountResult.getOrNull()
+                    val isMint = account != null && isVerifiedTokenMintAccount(account)
+                    if (!isMint) {
+                        val ownerProgram = account?.owner ?: LocalSolanaPrimitives.SYSTEM_PROGRAM_ID
+                        val kindLabel = classifyNonMintAccountLabel(account)
+                        val solBalanceUi = account?.let {
+                            IndependentVerificationGate.formatUnits(it.lamports.coerceAtLeast(0L).toULong(), 9)
+                        } ?: "0"
+                        _uiState.update { current ->
+                            current.copy(
+                                activeTokenReview = null,
+                                isLoadingTokenReview = false,
+                                tokenReviewError = null,
+                                tokenSheet = if (openSheet) {
+                                    current.tokenSheet.copy(
+                                        isVisible = true,
+                                        isLoading = false,
+                                        mint = cleanMint,
+                                        tokenReview = null,
+                                        error = null,
+                                        cluster = cluster,
+                                        isNonMintAccount = true,
+                                        accountOwnerProgram = ownerProgram,
+                                        accountKindLabel = kindLabel,
+                                        accountSolBalanceUi = solBalanceUi,
+                                        accountExecutable = account?.executable ?: false,
+                                        accountDataLengthBytes = account?.data?.size ?: 0,
+                                        decisionKey = decisionKey,
+                                        triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                                    )
+                                } else {
+                                    current.tokenSheet
+                                },
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            }
+
             val workerResult = proxyApiClient.reviewToken(cleanMint, cluster)
             when (workerResult) {
                 is ApiResult.Success -> {
@@ -932,6 +1238,7 @@ class AppViewModel(
                                     tokenReview = workerResult.data,
                                     error = null,
                                     cluster = workerResult.data.cluster,
+                                    isNonMintAccount = false,
                                 )
                             } else {
                                 current.tokenSheet
@@ -957,6 +1264,7 @@ class AppViewModel(
                                         tokenReview = fallback,
                                         error = null,
                                         cluster = fallback.cluster,
+                                        isNonMintAccount = false,
                                     )
                                 } else {
                                     current.tokenSheet
@@ -992,7 +1300,10 @@ class AppViewModel(
         pool: String,
         originalUrl: String,
         source: String = "LINK_CLICK",
+        decisionKey: String? = null,
+        triggeredFromBrowserSpa: Boolean = false,
     ) {
+        pendingTokenContinueUrl = originalUrl
         // Open bottom sheet immediately with loading state before network roundtrip
         _uiState.update {
             it.copy(
@@ -1008,6 +1319,8 @@ class AppViewModel(
                     tokenReview = null,
                     error = null,
                     cluster = SolanaCluster.MAINNET_BETA,
+                    decisionKey = decisionKey,
+                    triggeredFromBrowserSpa = triggeredFromBrowserSpa,
                 ),
             )
         }
@@ -1033,6 +1346,7 @@ class AppViewModel(
                                         tokenReview = directReview,
                                         error = null,
                                         cluster = directReview.cluster,
+                                        isNonMintAccount = false,
                                     ),
                                 )
                             }
@@ -1050,6 +1364,8 @@ class AppViewModel(
                                 openSheet = true,
                                 originalUrl = originalUrl,
                                 source = source,
+                                decisionKey = decisionKey,
+                                triggeredFromBrowserSpa = triggeredFromBrowserSpa,
                             )
                         }
                         else -> {
@@ -2189,19 +2505,23 @@ class AppViewModel(
     fun navigateBrowserUrl(rawUrl: String) {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return
-        val analysis = LocalDomainAnalyzer.analyze(trimmed)
+        val decision = UnifiedUrlRouter.route(trimmed, GateInvocationSource.LINK_CLICK)
+        val analysis = decision.domainAnalysis
         val label = analysis.trustLabel.toBrowserLabel()
-        when (analysis.classification) {
-            UrlClassification.BLOCKLISTED -> {
-                pendingProceedSuspiciousUrl = null
+
+        when (decision.destination) {
+            RouteDestination.SECURITY_WARNING -> {
+                clearApprovedTokenDecision()
+                val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
+                pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
                 _uiState.update { current ->
                     current.copy(
                         browserState = current.browserState.copy(
                             suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { trimmed },
-                                url = trimmed,
-                                domainLabel = DomainRiskLabel.BLOCKLISTED,
-                                headline = "Blocklisted website",
+                                host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { trimmed } },
+                                url = decision.normalizedUrl,
+                                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
+                                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
                                 reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
                                 matchedKnownDomain = analysis.resemblesKnownDomain,
                             ),
@@ -2210,33 +2530,36 @@ class AppViewModel(
                     )
                 }
             }
-            UrlClassification.SUSPICIOUS -> {
-                pendingProceedSuspiciousUrl = trimmed
-                _uiState.update { current ->
-                    current.copy(
-                        browserState = current.browserState.copy(
-                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { trimmed },
-                                url = trimmed,
-                                domainLabel = DomainRiskLabel.SUSPICIOUS,
-                                headline = "Suspicious website",
-                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
-                                matchedKnownDomain = analysis.resemblesKnownDomain,
+            RouteDestination.TOKEN_OR_TX_REVIEW -> {
+                if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                    pendingProceedSuspiciousUrl = null
+                    _uiState.update { current ->
+                        current.copy(
+                            tokenSheet = current.tokenSheet.copy(isVisible = false),
+                            browserState = current.browserState.copy(
+                                currentUrl = decision.normalizedUrl,
+                                currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                                domainLabel = label,
+                                suspiciousSiteSheet = null,
+                                errorMessage = null,
                             ),
-                            errorMessage = null,
-                        ),
-                    )
+                        )
+                    }
+                } else {
+                    clearApprovedTokenDecision()
+                    pendingProceedSuspiciousUrl = null
+                    handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = false)
                 }
             }
-            UrlClassification.NORMAL,
-            UrlClassification.KNOWN_DOMAIN,
-            UrlClassification.TOKEN_LINK -> {
+            RouteDestination.INTERNAL_DAPP_BROWSER,
+            RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
+                clearApprovedTokenDecision()
                 pendingProceedSuspiciousUrl = null
                 _uiState.update { current ->
                     current.copy(
                         browserState = current.browserState.copy(
-                            currentUrl = trimmed,
-                            currentHost = analysis.normalizedHost,
+                            currentUrl = decision.normalizedUrl,
+                            currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
                             domainLabel = label,
                             suspiciousSiteSheet = null,
                             errorMessage = null,
@@ -2249,11 +2572,21 @@ class AppViewModel(
 
     fun onBrowserPageUrlChanged(url: String?) {
         if (url.isNullOrBlank()) return
-        val analysis = LocalDomainAnalyzer.analyze(url)
+        val decision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
+        val analysis = decision.domainAnalysis
         val label = if (url == BrowserFirewallBridge.DEMO_DAPP_URL) {
             DomainRiskLabel.KNOWN_DOMAIN
         } else {
             analysis.trustLabel.toBrowserLabel()
+        }
+        // Clear exact-once token approval immediately once navigating away to a non-token URL
+        // or to a different token decision.
+        if (decision.destination != RouteDestination.TOKEN_OR_TX_REVIEW ||
+            !UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)
+        ) {
+            if (approvedTokenDecisionKey != null) {
+                clearApprovedTokenDecision()
+            }
         }
         _uiState.update { current ->
             current.copy(
@@ -2269,23 +2602,37 @@ class AppViewModel(
         }
     }
 
+    fun onBrowserPageFinished(url: String?) {
+        if (url.isNullOrBlank()) return
+        val decision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
+        if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
+            UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)
+        ) {
+            // Exact-once token approval consumed cleanly on page load completion
+            clearApprovedTokenDecision()
+        }
+    }
+
     fun shouldAllowBrowserNavigation(targetUrl: String): Boolean {
         if (targetUrl == allowedSuspiciousUrlOnce) {
             allowedSuspiciousUrlOnce = null
             return true
         }
-        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
-        return when (analysis.classification) {
-            UrlClassification.BLOCKLISTED -> {
-                pendingProceedSuspiciousUrl = null
+        val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
+        val analysis = decision.domainAnalysis
+        return when (decision.destination) {
+            RouteDestination.SECURITY_WARNING -> {
+                clearApprovedTokenDecision()
+                val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
+                pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
                 _uiState.update { current ->
                     current.copy(
                         browserState = current.browserState.copy(
                             suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { targetUrl },
-                                url = targetUrl,
-                                domainLabel = DomainRiskLabel.BLOCKLISTED,
-                                headline = "Blocklisted website",
+                                host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { targetUrl } },
+                                url = decision.normalizedUrl,
+                                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
+                                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
                                 reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
                                 matchedKnownDomain = analysis.resemblesKnownDomain,
                             ),
@@ -2294,32 +2641,165 @@ class AppViewModel(
                 }
                 false
             }
-            UrlClassification.SUSPICIOUS -> {
-                pendingProceedSuspiciousUrl = targetUrl
+            RouteDestination.TOKEN_OR_TX_REVIEW -> {
+                if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                    true
+                } else {
+                    clearApprovedTokenDecision()
+                    handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = false)
+                    false
+                }
+            }
+            RouteDestination.INTERNAL_DAPP_BROWSER,
+            RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
+                if (approvedTokenDecisionKey != null) {
+                    clearApprovedTokenDecision()
+                }
+                true
+            }
+        }
+    }
+
+    fun onBrowserSpaRouteCandidate(targetUrl: String) {
+        val clean = targetUrl.trim()
+        if (clean.isEmpty()) return
+        val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
+        when (decision.destination) {
+            RouteDestination.SECURITY_WARNING -> {
+                clearApprovedTokenDecision()
+                val analysis = decision.domainAnalysis
+                val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
+                pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
                 _uiState.update { current ->
                     current.copy(
                         browserState = current.browserState.copy(
                             suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { targetUrl },
-                                url = targetUrl,
-                                domainLabel = DomainRiskLabel.SUSPICIOUS,
-                                headline = "Suspicious website",
+                                host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { clean } },
+                                url = decision.normalizedUrl,
+                                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
+                                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
                                 reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
                                 matchedKnownDomain = analysis.resemblesKnownDomain,
                             ),
                         ),
                     )
                 }
-                false
             }
-            else -> true
+            RouteDestination.TOKEN_OR_TX_REVIEW -> {
+                if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                    return
+                }
+                val currentSheet = _uiState.value.tokenSheet
+                if (currentSheet.isVisible &&
+                    UnifiedUrlRouter.isSameDecision(currentSheet.decisionKey, decision.decisionKey)
+                ) {
+                    return
+                }
+                handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = true)
+            }
+            RouteDestination.INTERNAL_DAPP_BROWSER,
+            RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
+                if (approvedTokenDecisionKey != null) {
+                    clearApprovedTokenDecision()
+                }
+            }
+        }
+    }
+
+    fun continueTokenToBrowserWebsite(urlOverride: String? = null) {
+        val sheet = _uiState.value.tokenSheet
+        val targetUrl = urlOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: sheet.originalUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: pendingTokenContinueUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return
+
+        val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
+        val decisionKey = sheet.decisionKey ?: decision.decisionKey
+        approvedTokenDecisionKey = decisionKey
+        pendingTokenContinueUrl = null
+
+        val analysis = decision.domainAnalysis
+        _uiState.update { current ->
+            current.copy(
+                currentDestination = AppDestination.BROWSER,
+                approvedTokenDecisionKey = decisionKey,
+                tokenSheet = current.tokenSheet.copy(isVisible = false),
+                browserState = current.browserState.copy(
+                    currentUrl = decision.normalizedUrl,
+                    currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                    domainLabel = analysis.trustLabel.toBrowserLabel(),
+                    suspiciousSiteSheet = null,
+                    errorMessage = null,
+                ),
+            )
+        }
+    }
+
+    private fun handleBrowserTokenOrTxDecision(
+        decision: RoutedUrlDecision,
+        triggeredFromSpa: Boolean,
+    ) {
+        when (val target = decision.parsedTarget) {
+            is GateTarget.TokenInspection -> {
+                inspectToken(
+                    mint = target.mint,
+                    cluster = target.cluster,
+                    openSheet = true,
+                    originalUrl = target.originalUrl ?: decision.normalizedUrl,
+                    source = "BROWSER_LINK",
+                    verifyAccountType = target.verifyAccountType,
+                    decisionKey = decision.decisionKey ?: UnifiedUrlRouter.tokenDecisionKey(target),
+                    triggeredFromBrowserSpa = triggeredFromSpa,
+                )
+            }
+            is GateTarget.PoolUrlTarget -> {
+                inspectPoolUrl(
+                    dex = target.dex,
+                    pool = target.poolAddress,
+                    originalUrl = target.originalUrl,
+                    source = "BROWSER_LINK",
+                    decisionKey = decision.decisionKey ?: UnifiedUrlRouter.tokenDecisionKey(target),
+                    triggeredFromBrowserSpa = triggeredFromSpa,
+                )
+            }
+            is GateTarget.SquadsProposal -> {
+                openSquadsProposal(
+                    multisigPda = target.multisigPda,
+                    transactionIndex = target.transactionIndex,
+                    cluster = target.cluster,
+                )
+            }
+            is GateTarget.SolanaPayRequest -> {
+                reviewSolanaUri(target.rawInput)
+            }
+            is GateTarget.RawTransactionReview -> {
+                reviewRawTransaction(
+                    base64Tx = target.transactionBase64,
+                    cluster = target.cluster,
+                )
+            }
+            else -> Unit
+        }
+    }
+
+    private fun clearApprovedTokenDecision() {
+        approvedTokenDecisionKey = null
+        pendingTokenContinueUrl = null
+        _uiState.update { current ->
+            if (current.approvedTokenDecisionKey != null) {
+                current.copy(approvedTokenDecisionKey = null)
+            } else {
+                current
+            }
         }
     }
 
     fun goBrowserHome() {
         pendingProceedSuspiciousUrl = null
+        clearApprovedTokenDecision()
         _uiState.update { current ->
             current.copy(
+                tokenSheet = current.tokenSheet.copy(isVisible = false),
                 browserState = current.browserState.copy(
                     currentUrl = null,
                     currentHost = "",
@@ -2345,12 +2825,13 @@ class AppViewModel(
         val targetUrl = pendingProceedSuspiciousUrl ?: return
         pendingProceedSuspiciousUrl = null
         allowedSuspiciousUrlOnce = targetUrl
-        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
+        val analysis = decision.domainAnalysis
         _uiState.update { current ->
             current.copy(
                 browserState = current.browserState.copy(
-                    currentUrl = targetUrl,
-                    currentHost = analysis.normalizedHost,
+                    currentUrl = decision.normalizedUrl,
+                    currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
                     domainLabel = analysis.trustLabel.toBrowserLabel(),
                     suspiciousSiteSheet = null,
                 ),
@@ -2373,7 +2854,7 @@ class AppViewModel(
         if (host.equals(BrowserFirewallBridge.APP_ASSETS_DOMAIN, ignoreCase = true)) {
             DomainRiskLabel.KNOWN_DOMAIN
         } else {
-            LocalDomainAnalyzer.analyze(host).trustLabel.toBrowserLabel()
+            UnifiedUrlRouter.route(host, GateInvocationSource.LINK_CLICK).domainAnalysis.trustLabel.toBrowserLabel()
         }
 
     fun approvePendingBrowserRequest(host: ComponentActivity) {
@@ -2412,6 +2893,7 @@ class AppViewModel(
             browserImpactJob?.cancel()
             _uiState.update { current ->
                 current.copy(
+                    connectedWebsites = ctrl.connectedOrigins.toList(),
                     browserState = current.browserState.copy(
                         connectedWalletAddress = connectedWallet,
                         activeCluster = cluster,
@@ -2833,6 +3315,8 @@ class AppViewModel(
 
                 _uiState.update { current ->
                     current.copy(
+                        skrBalanceUi = summary.skrBalanceUi ?: current.skrBalanceUi,
+                        skrUsdValue = summary.skrUsdValue ?: current.skrUsdValue,
                         walletExposure = WalletExposureUiState(
                             isWalletConnected = true,
                             isLoading = false,
@@ -2962,78 +3446,32 @@ class AppViewModel(
     }
 
     // -------------------------------------------------------------------------
-    // Internal Parsing & Device Discovery Helpers
+    // Internal Parsing, Account-Type Verification & Device Discovery Helpers
     // -------------------------------------------------------------------------
 
-    private data class PoolUrlTarget(
-        val dex: String,
-        val pool: String,
-        val originalUrl: String,
-    )
-
-    private fun parseReviewTxUri(raw: String): Pair<String, SolanaCluster>? {
-        val uriMatch = Regex("""(?:gatolana://review-tx[^\s"'<>]*|https?://[^\s"'<>]+/review\?[^\s"'<>]+)""", RegexOption.IGNORE_CASE)
-            .find(raw)?.value ?: return null
-        val uri = runCatching { URI(uriMatch) }.getOrNull() ?: return null
-        val params = parseQueryParams(uri.rawQuery)
-        val tx = params["tx"] ?: params["transaction"] ?: return null
-        if (tx.isBlank()) return null
-        val cluster = GateIntentParser.parseCluster(params["cluster"], default = _uiState.value.wallet.activeCluster)
-        return tx to cluster
+    private fun mapInvocationSource(source: String): GateInvocationSource = when (source.trim().uppercase()) {
+        "LINK_CLICK", "BROWSER_LINK" -> GateInvocationSource.LINK_CLICK
+        "PROCESS_TEXT" -> GateInvocationSource.PROCESS_TEXT
+        "SHARE_SEND" -> GateInvocationSource.SHARE_SEND
+        "SOLANA_URI" -> GateInvocationSource.SOLANA_URI
+        else -> GateInvocationSource.DEEP_LINK
     }
 
-    private fun parsePoolUrlTarget(raw: String): PoolUrlTarget? {
-        val urlStr = extractFirstHttpUrl(raw) ?: return null
-        val uri = runCatching { URI(urlStr) }.getOrNull() ?: return null
-        val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
-        val segments = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
-
-        return when {
-            host == "dexscreener.com" && segments.size >= 2 && segments[0].equals("solana", ignoreCase = true) -> {
-                PoolUrlTarget(dex = "dexscreener", pool = segments[1], originalUrl = urlStr)
-            }
-            host == "geckoterminal.com" && segments.size >= 3 &&
-                segments[0].equals("solana", ignoreCase = true) &&
-                segments[1].equals("pools", ignoreCase = true) -> {
-                PoolUrlTarget(dex = "geckoterminal", pool = segments[2], originalUrl = urlStr)
-            }
-            else -> null
-        }
+    private fun isVerifiedTokenMintAccount(account: SolanaAccountInfo): Boolean {
+        val isTokenProgram = account.owner == LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID ||
+            account.owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID
+        if (!isTokenProgram) return false
+        return runCatching { LocalSolanaPrimitives.decodeTokenMint(account.data) }.getOrNull() != null
     }
 
-    private fun parseDirectTokenPlatformUrl(raw: String): Pair<String, String>? {
-        val urlStr = extractFirstHttpUrl(raw) ?: return null
-        val uri = runCatching { URI(urlStr) }.getOrNull() ?: return null
-        val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
-        val segments = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
-
-        val mintCandidate: String? = when (host) {
-            "pump.fun" -> if (segments.size >= 2 && segments[0].equals("coin", ignoreCase = true)) segments[1] else null
-            "solscan.io" -> if (segments.size >= 2 && segments[0].equals("token", ignoreCase = true)) segments[1] else null
-            "birdeye.so" -> if (segments.size >= 2 && segments[0].equals("token", ignoreCase = true)) segments[1] else null
-            "geckoterminal.com" -> if (segments.size >= 3 &&
-                segments[0].equals("solana", ignoreCase = true) &&
-                segments[1].equals("tokens", ignoreCase = true)
-            ) {
-                segments[2]
-            } else {
-                null
-            }
-            "jup.ag" -> when {
-                segments.size >= 2 && segments[0].equals("tokens", ignoreCase = true) -> segments[1]
-                segments.size >= 2 && segments[0].equals("swap", ignoreCase = true) -> {
-                    val parts = segments[1].split('-')
-                    parts.lastOrNull {
-                        it != LocalSolanaPrimitives.WRAPPED_SOL_MINT && GateIntentParser.isValidSolanaPublicKey(it)
-                    } ?: parts.lastOrNull { GateIntentParser.isValidSolanaPublicKey(it) }
-                }
-                else -> null
-            }
-            else -> null
-        }
-
-        val cleanMint = mintCandidate?.takeIf { GateIntentParser.isValidSolanaPublicKey(it) } ?: return null
-        return cleanMint to urlStr
+    private fun classifyNonMintAccountLabel(account: SolanaAccountInfo?): String = when {
+        account == null -> "Wallet / non-mint account"
+        account.owner == LocalSolanaPrimitives.SYSTEM_PROGRAM_ID -> "Wallet / non-mint account"
+        account.executable -> "Solana program"
+        (account.owner == LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID ||
+            account.owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID) &&
+            account.data.size >= 165 -> "Token account (not a mint)"
+        else -> "Program-owned account"
     }
 
     private fun extractFirstHttpUrl(raw: String): String? =
@@ -3044,23 +3482,6 @@ class AppViewModel(
             .findAll(raw)
             .map { it.value }
             .firstOrNull { GateIntentParser.isValidSolanaPublicKey(it) }
-
-    private fun parseQueryParams(rawQuery: String?): Map<String, String> {
-        if (rawQuery.isNullOrBlank()) return emptyMap()
-        val result = LinkedHashMap<String, String>()
-        for (pair in rawQuery.split('&')) {
-            if (pair.isBlank()) continue
-            val idx = pair.indexOf('=')
-            val rawKey = if (idx >= 0) pair.substring(0, idx) else pair
-            val rawVal = if (idx >= 0) pair.substring(idx + 1) else ""
-            val key = runCatching { URLDecoder.decode(rawKey, Charsets.UTF_8.name()) }.getOrDefault(rawKey)
-            val value = runCatching { URLDecoder.decode(rawVal, Charsets.UTF_8.name()) }.getOrDefault(rawVal)
-            if (key.isNotEmpty()) {
-                result[key] = value
-            }
-        }
-        return result
-    }
 
     private fun decodeBase64Flexible(raw: String): ByteArray? {
         val compact = raw.filterNot { it.isWhitespace() }

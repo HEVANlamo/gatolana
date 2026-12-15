@@ -7,6 +7,8 @@ import app.gatolana.mobile.browser.EconomicImpactLine
 import app.gatolana.mobile.browser.MessageReviewInfo
 import app.gatolana.mobile.browser.SuspiciousWebsiteInfo
 import app.gatolana.mobile.browser.TransactionImpactInfo
+import app.gatolana.mobile.data.AssetChangeDirection
+import app.gatolana.mobile.data.AssetChangeItem
 import app.gatolana.mobile.data.CoinGeckoAttribution
 import app.gatolana.mobile.data.MarketQualityInfo
 import app.gatolana.mobile.data.PermissionItem
@@ -31,6 +33,10 @@ object DemoRiskFixtures {
 
     const val CANONICAL_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
     const val FAKE_USDC_MINT = "7xK9pQ2vR8nW4cB6tY1mL5hD3jF9sE2aU8xV4nK7mP28"
+    const val OFFICIAL_SKR_MINT = FakeTokenDetector.OFFICIAL_SKR_MINT
+    const val OFFICIAL_SGT_GROUP_ADDRESS = FakeTokenDetector.OFFICIAL_SGT_GROUP_ADDRESS
+    const val FAKE_SKR_MINT = "9NHUh3TzaQ9MzoZm73NfKLWL7MxiVKgBozJuxqoBZx6t"
+    const val DEMO_SKR_CLAIM_HOST = "seeker-claim-airdrop.example"
     const val PYUSD_MINT = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"
     const val DEMO_OWNER_WALLET = "CoEyC3RHa3x8oMQ51GsM49oDDzb2LdgnxP4Rf9sirZJz"
     const val DEMO_USDC_TOKEN_ACCOUNT = "GmZ9LmVj8SKsLFRLXdG21LZsHM8z7F8yWtioGAjFsHDB"
@@ -334,5 +340,110 @@ object DemoRiskFixtures {
         attribution = CoinGeckoAttribution(),
         simulationOnly = true,
         simulationReason = "Read-only Token-2022 demo: signing is disabled.",
+    )
+
+    /**
+     * Controlled read-only (`simulationOnly = true`) counterfeit SKR / fake Seeker claim fixture.
+     * Exercises [FakeTokenDetector.inspect] and [TransactionEconomicImpactAnalyzer.analyze] with a
+     * non-canonical SKR mint (`receivedMint != OFFICIAL_SKR_MINT`) and unavailable reference price.
+     */
+    fun counterfeitSkrClaim(): TransactionImpactInfo {
+        val solMarket = MarketQualityInfo(
+            mint = LocalSolanaPrimitives.WRAPPED_SOL_MINT,
+            symbol = "SOL",
+            name = "Wrapped SOL",
+            referencePriceUsd = 170.0,
+            priceStatusMessage = "Reference price available",
+            largestPoolLiquidityUsd = 50_000_000.0,
+            dataTier = "pro",
+            sourceCluster = SolanaCluster.MAINNET_BETA,
+            fetchedAtIso = "2026-12-15T14:00:00Z",
+        )
+        val fakeSkrMarket = MarketQualityInfo(
+            mint = FAKE_SKR_MINT,
+            symbol = "SKR",
+            name = "Seeker",
+            referencePriceUsd = null,
+            largestPoolLiquidityUsd = 890.0,
+            poolAgeDays = 0.15,
+            dataTier = "pro",
+            sourceCluster = SolanaCluster.MAINNET_BETA,
+            fetchedAtIso = "2026-12-15T14:00:00Z",
+        )
+        val mismatch = FakeTokenDetector.inspect(
+            mint = FAKE_SKR_MINT,
+            symbol = "SKR",
+            name = "Seeker",
+            cluster = SolanaCluster.MAINNET_BETA,
+            marketQuality = fakeSkrMarket,
+        )
+        val impact = TransactionEconomicImpactAnalyzer.analyze(
+            cluster = SolanaCluster.MAINNET_BETA,
+            assetChanges = listOf(
+                AssetChangeItem(
+                    mint = LocalSolanaPrimitives.WRAPPED_SOL_MINT,
+                    symbol = "SOL",
+                    decimals = 9,
+                    direction = AssetChangeDirection.OUTGOING,
+                    requestedAmountUi = "0.5",
+                ),
+                AssetChangeItem(
+                    mint = FAKE_SKR_MINT,
+                    symbol = "SKR",
+                    decimals = FakeTokenDetector.OFFICIAL_SKR_DECIMALS,
+                    direction = AssetChangeDirection.INCOMING,
+                    requestedAmountUi = "2500",
+                ),
+            ),
+            marketByMint = mapOf(
+                LocalSolanaPrimitives.WRAPPED_SOL_MINT to solMarket,
+                FAKE_SKR_MINT to fakeSkrMarket,
+            ),
+        )
+
+        return TransactionImpactInfo(
+            origin = "https://$DEMO_SKR_CLAIM_HOST",
+            host = DEMO_SKR_CLAIM_HOST,
+            domainLabel = DomainRiskLabel.SUSPICIOUS,
+            cluster = SolanaCluster.MAINNET_BETA,
+            title = "Counterfeit SKR claim",
+            sendItems = impact.sendItems,
+            receiveItems = impact.receiveItems,
+            estimatedValueChangeUsd = impact.estimatedValueChangeUsd,
+            poolLiquidityUsd = impact.primaryPoolLiquidityUsd,
+            priceImpactPct = impact.priceImpactPct,
+            lowLiquidityWarning = impact.lowLiquidityWarning,
+            highPriceImpactWarning = impact.highPriceImpactWarning,
+            tokenMismatch = mismatch ?: impact.tokenMismatches.firstOrNull(),
+            warnings = listOf(
+                "Mint address does not match official SKR (SKRb...ZhW3).",
+                "Claim domain ($DEMO_SKR_CLAIM_HOST) is unverified.",
+                "Reference price unavailable for this unverified mint.",
+            ),
+            technicalDetailsLines = listOf(
+                "Claimed symbol: SKR (Seeker)",
+                "Official SKR mint: $OFFICIAL_SKR_MINT",
+                "Received mint: $FAKE_SKR_MINT",
+                "Official SGT group: $OFFICIAL_SGT_GROUP_ADDRESS",
+            ),
+            attribution = CoinGeckoAttribution(),
+            simulationOnly = true,
+            simulationReason = "Read-only risk demo: signing is disabled.",
+        )
+    }
+
+    fun fakeSeekerClaimDomain(): SuspiciousWebsiteInfo = SuspiciousWebsiteInfo(
+        host = DEMO_SKR_CLAIM_HOST,
+        url = "https://$DEMO_SKR_CLAIM_HOST/claim-skr",
+        domainLabel = DomainRiskLabel.SUSPICIOUS,
+        headline = "Suspicious website",
+        reasons = listOf(
+            "Unverified domain impersonating a Seeker / SKR claim.",
+            "Contains airdrop-claim domain pattern; verify official Solana Mobile links before continuing.",
+            "Navigation paused before page scripts run.",
+        ),
+        matchedKnownDomain = "solanamobile.com",
+        simulationOnly = true,
+        simulationReason = "Read-only risk demo: navigation and wallet signing are disabled.",
     )
 }

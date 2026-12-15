@@ -399,6 +399,20 @@ data class WalletConnectionSummary(
     val isConnected: Boolean get() = !address.isNullOrBlank()
 }
 
+@Serializable
+enum class RegularWebsiteBehavior {
+    EXTERNAL_BROWSER,
+    INSIDE_GATOLANA,
+}
+
+@Serializable
+enum class SgtVerificationStatus {
+    VERIFIED,
+    NO_SGT_FOUND,
+    UNABLE_TO_VERIFY,
+    MAINNET_DATA_UNAVAILABLE,
+}
+
 data class InstantTokenSheetState(
     val isVisible: Boolean = false,
     val isLoading: Boolean = false,
@@ -408,6 +422,14 @@ data class InstantTokenSheetState(
     val tokenReview: TokenReviewResponse? = null,
     val error: String? = null,
     val cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
+    val isNonMintAccount: Boolean = false,
+    val accountOwnerProgram: String? = null,
+    val accountKindLabel: String? = null,
+    val accountSolBalanceUi: String? = null,
+    val accountExecutable: Boolean = false,
+    val accountDataLengthBytes: Int? = null,
+    val decisionKey: String? = null,
+    val triggeredFromBrowserSpa: Boolean = false,
 )
 
 @Serializable

@@ -1,5 +1,6 @@
 package app.gatolana.mobile.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -16,21 +17,25 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,7 +47,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -62,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.gatolana.mobile.browser.TokenIdentityMismatchCard
+import app.gatolana.mobile.browser.TokenIdentityMismatchInfo
 import app.gatolana.mobile.data.GatolanaContract
 import app.gatolana.mobile.data.RiskSeverity
 import app.gatolana.mobile.data.SolanaCluster
@@ -71,9 +76,30 @@ import app.gatolana.mobile.ui.theme.SunlitMonoStyle
 import app.gatolana.mobile.ui.theme.SunlitPalette
 import java.util.Locale
 
+private val SecondaryButtonContainer = Color(0xFFF3F4F6)
+private const val SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
+private const val SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+private const val TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
 /**
- * Expanded bottom sheet presenting token market data and on-chain permissions
- * above the fold with zero scrolling required.
+ * Metadata for an on-chain Solana address that was verified NOT to be an SPL or Token-2022 mint
+ * (for example, a wallet or program inspected via `solscan.io/account/<ADDRESS>`).
+ */
+data class NonMintAccountInfo(
+    val address: String,
+    val cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
+    val ownerProgramId: String? = null,
+    val ownerLabel: String? = null,
+    val solBalanceUi: String? = null,
+    val solUsdValue: Double? = null,
+    val isExecutable: Boolean = false,
+    val dataLengthBytes: Int? = null,
+    val accountNote: String? = null,
+)
+
+/**
+ * Shared expanded bottom sheet presenting token market data, on-chain permissions,
+ * and honest non-mint account inspection across Browser, Scan, and GateActivity.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,45 +111,53 @@ fun TokenResultSheet(
     error: String? = null,
     originalUrl: String? = null,
     onDismiss: () -> Unit,
-    onScanAgain: () -> Unit,
+    onScanAgain: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onOpenTechnicalDetails: ((TokenReviewResponse) -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    onContinueToWebsite: (() -> Unit)? = null,
+    onGoBack: (() -> Unit)? = null,
+    isNonMintAccount: Boolean = false,
+    nonMintAccountInfo: NonMintAccountInfo? = null,
+    accountOwnerProgram: String? = null,
+    accountKindLabel: String? = null,
+    sourceLabel: String? = null,
+    resolvedFromPool: String? = null,
+    tokenMismatchOverride: TokenIdentityMismatchInfo? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
 
-    val effectiveCluster = tokenReview?.cluster ?: cluster
-    val effectiveMint = tokenReview?.mint?.takeIf { it.isNotBlank() } ?: mint.orEmpty()
+    val resolvedNonMint = nonMintAccountInfo != null ||
+        isNonMintAccount ||
+        isVerifiedNonMintReview(tokenReview)
+
+    val effectiveCluster = nonMintAccountInfo?.cluster ?: tokenReview?.cluster ?: cluster
+    val effectiveAddress = nonMintAccountInfo?.address?.takeIf { it.isNotBlank() }
+        ?: tokenReview?.mint?.takeIf { it.isNotBlank() }
+        ?: mint.orEmpty()
+
     val symbol = tokenReview?.marketQuality?.symbol?.takeIf { it.isNotBlank() }
     val name = tokenReview?.marketQuality?.name?.takeIf {
         it.isNotBlank() && !it.equals(symbol, ignoreCase = true)
     }
+
     val headerTitle = when {
+        resolvedNonMint -> "Wallet / non-mint account"
         symbol != null && name != null -> "$symbol · $name"
         symbol != null -> symbol
         name != null -> name
-        isLoading -> "Token details"
-        error != null -> "Token details"
         else -> "Token details"
     }
 
-    var copiedMint by remember(effectiveMint) { mutableStateOf(false) }
-    var showTechnicalDialog by remember { mutableStateOf(false) }
+    val isLinkMode = onContinueToWebsite != null || (!originalUrl.isNullOrBlank() && onScanAgain == null)
 
-    if (showTechnicalDialog && tokenReview != null) {
-        TokenTechnicalDetailsDialog(
-            review = tokenReview,
-            onDismiss = { showTechnicalDialog = false },
-            onOpenUrl = { url ->
-                openExternalUrlSafely(context, uriHandler, url, onOpenUrl)
-            },
-        )
-    }
+    var copiedAddress by remember(effectiveAddress) { mutableStateOf(false) }
+    var technicalExpanded by remember(effectiveAddress) { mutableStateOf(false) }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = onGoBack ?: onDismiss,
         sheetState = sheetState,
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
@@ -144,7 +178,7 @@ fun TokenResultSheet(
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 1. Header: Symbol + Mint copy row on left (weighted) + single-line ClusterBadge on right
+            // 1. Header: Symbol / Account title + copyable address on left + single-line ClusterBadge on right
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -165,29 +199,41 @@ fun TokenResultSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (effectiveMint.isNotBlank()) {
+                    if (effectiveAddress.isNotBlank()) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.clickable {
-                                copiedMint = copyTextToClipboard(context, "Token mint", effectiveMint)
+                                copiedAddress = copyTextToClipboard(
+                                    context,
+                                    if (resolvedNonMint) "Account address" else "Token mint",
+                                    effectiveAddress,
+                                )
                             },
                         ) {
                             Text(
-                                text = if (copiedMint) "Copied" else truncateAddress(effectiveMint, 8, 6),
+                                text = if (copiedAddress) "Copied" else truncateAddress(effectiveAddress, 8, 6),
                                 style = SunlitMonoStyle.copy(
-                                    color = if (copiedMint) SunlitPalette.Positive else SunlitPalette.TextSecondary,
+                                    color = if (copiedAddress) SunlitPalette.Positive else SunlitPalette.TextSecondary,
                                 ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Icon(
-                                imageVector = if (copiedMint) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
-                                contentDescription = "Copy mint address",
-                                tint = if (copiedMint) SunlitPalette.Positive else SunlitPalette.TextSecondary,
+                                imageVector = if (copiedAddress) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy address",
+                                tint = if (copiedAddress) SunlitPalette.Positive else SunlitPalette.TextSecondary,
                                 modifier = Modifier.size(13.dp),
                             )
                         }
+                    }
+                    if (!sourceLabel.isNullOrBlank()) {
+                        Text(
+                            text = sourceLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 ClusterBadge(cluster = effectiveCluster)
@@ -195,83 +241,136 @@ fun TokenResultSheet(
 
             HorizontalDivider(color = SunlitPalette.Border)
 
-            // 2. Body: Shimmer skeleton while loading, Error card on failure, or Zero-scroll data rows
-            when {
-                isLoading -> {
-                    TokenSheetSkeleton()
-                }
+            // 2. Scroll-safe Body (fits above fold when Technical details is collapsed)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when {
+                    isLoading -> {
+                        TokenSheetSkeleton()
+                    }
 
-                tokenReview != null -> {
-                    TokenSheetDataBody(
-                        review = tokenReview,
-                        onOpenTechnicalDetails = {
-                            if (onOpenTechnicalDetails != null) {
-                                onOpenTechnicalDetails(tokenReview)
-                            } else {
-                                showTechnicalDialog = true
-                            }
-                        },
-                        onOpenCoinGecko = {
-                            val targetUrl = tokenReview.attribution.url.ifBlank {
-                                GatolanaContract.COINGECKO_ATTRIBUTION_URL
-                            }
-                            openExternalUrlSafely(context, uriHandler, targetUrl, onOpenUrl)
-                        },
-                    )
-                }
+                    resolvedNonMint -> {
+                        val effectiveNonMintInfo = nonMintAccountInfo ?: NonMintAccountInfo(
+                            address = effectiveAddress,
+                            cluster = effectiveCluster,
+                            ownerProgramId = accountOwnerProgram?.takeIf { it.isNotBlank() }
+                                ?: tokenReview?.tokenProgram?.takeIf {
+                                    it.isNotBlank() && !it.equals("unknown", ignoreCase = true)
+                                },
+                            ownerLabel = accountKindLabel?.takeIf { it.isNotBlank() },
+                            accountNote = tokenReview?.warnings?.firstOrNull(),
+                        )
+                        NonMintAccountBody(
+                            info = effectiveNonMintInfo,
+                            originalUrl = originalUrl,
+                            technicalExpanded = technicalExpanded,
+                            onToggleTechnical = { technicalExpanded = !technicalExpanded },
+                            onOpenExplorer = {
+                                if (effectiveAddress.isNotBlank()) {
+                                    openExternalUrlSafely(
+                                        context,
+                                        uriHandler,
+                                        solanaExplorerAddressUrl(effectiveAddress, effectiveCluster),
+                                        onOpenUrl,
+                                    )
+                                }
+                            },
+                        )
+                    }
 
-                else -> {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = SunlitPalette.CriticalSoft,
-                        border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.25f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.Top,
+                    tokenReview != null -> {
+                        TokenSheetDataBody(
+                            review = tokenReview,
+                            originalUrl = originalUrl,
+                            resolvedFromPool = resolvedFromPool,
+                            tokenMismatchOverride = tokenMismatchOverride,
+                            technicalExpanded = technicalExpanded,
+                            onToggleTechnical = {
+                                if (onOpenTechnicalDetails != null) {
+                                    onOpenTechnicalDetails(tokenReview)
+                                } else {
+                                    technicalExpanded = !technicalExpanded
+                                }
+                            },
+                            onOpenCoinGecko = {
+                                val targetUrl = tokenReview.attribution.url.ifBlank {
+                                    GatolanaContract.COINGECKO_ATTRIBUTION_URL
+                                }
+                                openExternalUrlSafely(context, uriHandler, targetUrl, onOpenUrl)
+                            },
+                            onOpenExplorer = {
+                                openExternalUrlSafely(
+                                    context,
+                                    uriHandler,
+                                    solanaExplorerAddressUrl(tokenReview.mint, tokenReview.cluster),
+                                    onOpenUrl,
+                                )
+                            },
+                        )
+                    }
+
+                    else -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = SunlitPalette.CriticalSoft,
+                            border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.25f)),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = SunlitPalette.Critical,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(
-                                    text = "Unable to load token data",
-                                    style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.Critical),
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = SunlitPalette.Critical,
+                                    modifier = Modifier.size(18.dp),
                                 )
-                                Text(
-                                    text = error ?: "Check the mint address and try again.",
-                                    style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = "Unable to load token data",
+                                        style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.Critical),
+                                    )
+                                    Text(
+                                        text = error ?: "Check the address and try again.",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+                                    )
+                                }
                             }
                         }
-                    }
-                    if (onRetry != null) {
-                        OutlinedButton(
-                            onClick = onRetry,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                tint = SunlitPalette.TextPrimary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Retry", color = SunlitPalette.TextPrimary)
+                        if (onRetry != null) {
+                            OutlinedButton(
+                                onClick = onRetry,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = SecondaryButtonContainer,
+                                    contentColor = SunlitPalette.TextPrimary,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = SunlitPalette.TextPrimary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry", color = SunlitPalette.TextPrimary)
+                            }
                         }
                     }
                 }
             }
 
-            // Optional source URL action if opened from a web link
-            if (!originalUrl.isNullOrBlank()) {
+            // Optional source URL link when in QR/Direct mode and a source URL is present
+            if (!isLinkMode && !originalUrl.isNullOrBlank()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -283,7 +382,7 @@ fun TokenResultSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Open link in browser",
+                        text = "Continue to website",
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = SunlitPalette.Action,
                             textDecoration = TextDecoration.Underline,
@@ -299,45 +398,267 @@ fun TokenResultSheet(
                 }
             }
 
-            // 3. Bottom Action Row: Scan again + Close (×)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Button(
-                    onClick = onScanAgain,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SunlitPalette.Action,
-                        contentColor = Color.White,
-                    ),
+            // 3. Bottom Action Row (High-contrast buttons)
+            if (isLinkMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCodeScanner,
-                        contentDescription = null,
-                        modifier = Modifier.size(17.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onGoBack ?: onDismiss,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SecondaryButtonContainer,
+                            contentColor = SunlitPalette.TextPrimary,
+                        ),
+                    ) {
+                        Text(
+                            text = "Go back",
+                            style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            if (onContinueToWebsite != null) {
+                                onContinueToWebsite()
+                            } else if (!originalUrl.isNullOrBlank()) {
+                                openExternalUrlSafely(context, uriHandler, originalUrl, onOpenUrl)
+                                onDismiss()
+                            }
+                        },
+                        modifier = Modifier.weight(1.3f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SunlitPalette.Action,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text(
+                            text = "Continue to website",
+                            style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onScanAgain != null) {
+                        Button(
+                            onClick = onScanAgain,
+                            modifier = Modifier.weight(1.2f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SunlitPalette.Action,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Scan again",
+                                style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SecondaryButtonContainer,
+                            contentColor = SunlitPalette.TextPrimary,
+                        ),
+                    ) {
+                        Text(
+                            text = "Close",
+                            style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun isVerifiedNonMintReview(review: TokenReviewResponse?): Boolean {
+    if (review == null) return false
+    val prog = review.tokenProgram.trim().lowercase(Locale.US)
+    if (prog == "non-mint" || prog == "non_mint" || prog == "wallet" || prog == "system" || prog == "program") {
+        return true
+    }
+    if (prog == SYSTEM_PROGRAM_ID.lowercase(Locale.US)) {
+        return true
+    }
+    return review.warnings.any { warning ->
+        val lower = warning.lowercase(Locale.US)
+        lower.contains("not an spl") ||
+            lower.contains("not a token mint") ||
+            lower.contains("non-mint account") ||
+            lower.contains("wallet account")
+    }
+}
+
+@Composable
+private fun NonMintAccountBody(
+    info: NonMintAccountInfo,
+    originalUrl: String?,
+    technicalExpanded: Boolean,
+    onToggleTechnical: () -> Unit,
+    onOpenExplorer: () -> Unit,
+) {
+    // Clear honest banner: never mislabel a wallet or program as a token mint
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = SunlitPalette.ActionSoft,
+        border = BorderStroke(1.dp, SunlitPalette.Action.copy(alpha = 0.25f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AccountBalanceWallet,
+                contentDescription = null,
+                tint = SunlitPalette.Action,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = "Wallet / non-mint account",
+                    style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.Action),
+                )
+                Text(
+                    text = info.accountNote?.takeIf { it.isNotBlank() }
+                        ?: "Verified on-chain as a non-mint Solana account. Token market metrics and mint permissions do not apply.",
+                    style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+                )
+            }
+        }
+    }
+
+    // Account summary metrics
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = SunlitPalette.SurfaceSubtle,
+        border = BorderStroke(1.dp, SunlitPalette.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "Account details",
+                style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+            )
+            TabularMetricRow(
+                label = "Account type",
+                value = when {
+                    !info.ownerLabel.isNullOrBlank() -> info.ownerLabel
+                    info.isExecutable -> "Program account"
+                    info.ownerProgramId == SYSTEM_PROGRAM_ID -> "Wallet (System)"
+                    else -> "Non-mint account"
+                },
+                valueColor = SunlitPalette.TextPrimary,
+            )
+            info.solBalanceUi?.takeIf { it.isNotBlank() }?.let { sol ->
+                TabularMetricRow(
+                    label = "SOL balance",
+                    value = "$sol SOL",
+                    valueColor = SunlitPalette.TextPrimary,
+                )
+                TabularMetricRow(
+                    label = "Reference value",
+                    value = info.solUsdValue?.let(::formatUsdPrice) ?: "Reference price unavailable",
+                    valueColor = if (info.solUsdValue != null) SunlitPalette.TextPrimary else SunlitPalette.Warning,
+                )
+            }
+            info.dataLengthBytes?.let { bytes ->
+                TabularMetricRow(
+                    label = "Account data",
+                    value = "$bytes bytes",
+                    valueColor = SunlitPalette.TextSecondary,
+                )
+            }
+        }
+    }
+
+    // Expandable Technical details
+    TechnicalDetailsExpandableHeader(
+        expanded = technicalExpanded,
+        onToggle = onToggleTechnical,
+        trailing = null,
+    )
+    AnimatedVisibility(visible = technicalExpanded) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = SunlitPalette.SurfaceSubtle,
+            border = BorderStroke(1.dp, SunlitPalette.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (info.address.isNotBlank()) {
+                    CopyableAddressRow(label = "Address", address = info.address, truncate = false)
+                }
+                info.ownerProgramId?.takeIf { it.isNotBlank() }?.let { owner ->
+                    CopyableAddressRow(label = "Owner program", address = owner)
+                }
+                if (!originalUrl.isNullOrBlank()) {
                     Text(
-                        text = "Scan again",
-                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                        text = "Source URL",
+                        style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+                    )
+                    Text(
+                        text = originalUrl,
+                        style = SunlitMonoStyle.copy(color = SunlitPalette.TextPrimary),
                     )
                 }
-
-                OutlinedButton(
-                    onClick = onDismiss,
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenExplorer)
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = SunlitPalette.TextPrimary,
-                        modifier = Modifier.size(18.dp),
+                    Text(
+                        text = "Open in Solana Explorer ↗",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = SunlitPalette.Action,
+                            textDecoration = TextDecoration.Underline,
+                        ),
                     )
                 }
             }
@@ -365,7 +686,7 @@ private fun TokenSheetSkeleton() {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ShimmerBox(width = 124.dp, height = 24.dp, alpha = alpha)
+            ShimmerBox(width = 132.dp, height = 24.dp, alpha = alpha)
             ShimmerBox(width = 74.dp, height = 20.dp, alpha = alpha)
         }
 
@@ -380,6 +701,10 @@ private fun TokenSheetSkeleton() {
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Text(
+                    text = "Market data",
+                    style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+                )
                 SkeletonTableRow("Liquidity", alpha)
                 SkeletonTableRow("24h volume", alpha)
                 SkeletonTableRow("Top 10 holders", alpha)
@@ -397,9 +722,14 @@ private fun TokenSheetSkeleton() {
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Text(
+                    text = "Permissions",
+                    style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+                )
                 SkeletonTableRow("Mint authority", alpha)
                 SkeletonTableRow("Freeze authority", alpha)
                 SkeletonTableRow("Transfer fee", alpha)
+                SkeletonTableRow("Permanent delegate", alpha)
             }
         }
     }
@@ -442,8 +772,13 @@ private fun SkeletonTableRow(
 @Composable
 private fun TokenSheetDataBody(
     review: TokenReviewResponse,
-    onOpenTechnicalDetails: () -> Unit,
+    originalUrl: String?,
+    resolvedFromPool: String?,
+    tokenMismatchOverride: TokenIdentityMismatchInfo?,
+    technicalExpanded: Boolean,
+    onToggleTechnical: () -> Unit,
     onOpenCoinGecko: () -> Unit,
+    onOpenExplorer: () -> Unit,
 ) {
     val mq = review.marketQuality
     val perms = review.existingTokenPermissions
@@ -451,20 +786,28 @@ private fun TokenSheetDataBody(
 
     val mintActive = perms.any { it.kind == "MINT_AUTHORITY_ACTIVE" }
     val freezeActive = perms.any { it.kind == "FREEZE_AUTHORITY_ACTIVE" }
+    val permanentDelegateItem = perms.firstOrNull { it.kind == "PERMANENT_DELEGATE" }
+    val permanentDelegateActive = permanentDelegateItem != null
     val transferFeeBps = perms.firstOrNull {
         it.kind == "TRANSFER_FEE_CONFIG" || it.transferFeeBps != null
     }?.transferFeeBps ?: 0
 
-    val criticalExtensions = perms.filter {
+    val otherCriticalExtensions = perms.filter {
         it.kind in setOf(
-            "PERMANENT_DELEGATE",
             "TRANSFER_HOOK",
             "DEFAULT_ACCOUNT_STATE_FROZEN",
             "NON_TRANSFERABLE",
-        ) || it.severity == RiskSeverity.CRITICAL
+        ) || (it.severity == RiskSeverity.CRITICAL && it.kind != "PERMANENT_DELEGATE")
     }
 
-    val tokenMismatch = remember(review.mint, mq.symbol, mq.name, mq.largestPoolLiquidityUsd, mq.poolAgeDays, review.cluster) {
+    val tokenMismatch = tokenMismatchOverride ?: remember(
+        review.mint,
+        mq.symbol,
+        mq.name,
+        mq.largestPoolLiquidityUsd,
+        mq.poolAgeDays,
+        review.cluster,
+    ) {
         FakeTokenDetector.check(
             mint = review.mint,
             symbol = mq.symbol,
@@ -478,7 +821,7 @@ private fun TokenSheetDataBody(
         TokenIdentityMismatchCard(info = tokenMismatch)
     }
 
-    // 1. Price + 24h change row (NEVER show $0.00 when null!)
+    // 1. Reference price + 24h change + Token Program badge (NEVER show $0.00 when null!)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -496,12 +839,16 @@ private fun TokenSheetDataBody(
             )
         } else {
             Text(
-                text = "Price unavailable",
+                text = "Reference price unavailable",
                 style = MaterialTheme.typography.titleSmall.copy(
                     color = SunlitPalette.Warning,
                     fontWeight = FontWeight.SemiBold,
                 ),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
             )
         }
 
@@ -517,24 +864,18 @@ private fun TokenSheetDataBody(
                     containerColor = if (isPositive) SunlitPalette.PositiveSoft else SunlitPalette.CriticalSoft,
                 )
             }
+            val isToken2022 = review.tokenProgram.contains("2022", ignoreCase = true) ||
+                review.tokenProgram == TOKEN_2022_PROGRAM_ID
             SunlitPillBadge(
-                text = if (review.tokenProgram.contains("2022", ignoreCase = true)) {
-                    "Token-2022"
-                } else {
-                    "SPL"
-                },
-                textColor = if (review.tokenProgram.contains("2022", ignoreCase = true)) {
-                    SunlitPalette.Warning
-                } else {
-                    SunlitPalette.TextSecondary
-                },
+                text = if (isToken2022) "Token-2022" else "SPL",
+                textColor = if (isToken2022) SunlitPalette.Warning else SunlitPalette.TextSecondary,
                 containerColor = SunlitPalette.SurfaceSubtle,
                 borderColor = SunlitPalette.Border,
             )
         }
     }
 
-    // 2. Tabular Market Data Card (Liquidity, 24h volume, Top 10 holders)
+    // 2. Market data (Liquidity, 24h volume, Top 10 holders)
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = SunlitPalette.SurfaceSubtle,
@@ -545,6 +886,10 @@ private fun TokenSheetDataBody(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Text(
+                text = "Market data",
+                style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+            )
             TabularMetricRow(
                 label = "Liquidity",
                 value = mq.largestPoolLiquidityUsd?.let(::formatCompactUsd) ?: "Unavailable",
@@ -572,7 +917,7 @@ private fun TokenSheetDataBody(
         }
     }
 
-    // 3. Compact Permissions Card (Mint authority, Freeze authority, Transfer fee)
+    // 3. Permissions (Mint authority, Freeze authority, Transfer fee, Permanent delegate)
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = SunlitPalette.SurfaceSubtle,
@@ -583,6 +928,10 @@ private fun TokenSheetDataBody(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Text(
+                text = "Permissions",
+                style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+            )
             TabularMetricRow(
                 label = "Mint authority",
                 value = when {
@@ -622,11 +971,24 @@ private fun TokenSheetDataBody(
                     else -> SunlitPalette.Positive
                 },
             )
+            TabularMetricRow(
+                label = "Permanent delegate",
+                value = when {
+                    isUnknownProgram -> "Unknown"
+                    permanentDelegateActive -> "Active"
+                    else -> "None"
+                },
+                valueColor = when {
+                    isUnknownProgram -> SunlitPalette.TextSecondary
+                    permanentDelegateActive -> SunlitPalette.Critical
+                    else -> SunlitPalette.Positive
+                },
+            )
         }
     }
 
-    // Optional single-line critical extension flag (only when present)
-    if (criticalExtensions.isNotEmpty()) {
+    // Optional single-line critical extension alert when additional critical extensions exist
+    if (otherCriticalExtensions.isNotEmpty()) {
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = SunlitPalette.CriticalSoft,
@@ -645,7 +1007,7 @@ private fun TokenSheetDataBody(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "Risks: ${criticalExtensions.joinToString(", ") { it.title }}",
+                    text = "Extensions: ${otherCriticalExtensions.joinToString(", ") { it.title }}",
                     style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.Critical),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -654,7 +1016,118 @@ private fun TokenSheetDataBody(
         }
     }
 
-    // 4. Footer links row: Technical details ›  |  Data by CoinGecko ↗
+    // 4. Footer row: Expandable Technical details  |  Data by CoinGecko ↗
+    TechnicalDetailsExpandableHeader(
+        expanded = technicalExpanded,
+        onToggle = onToggleTechnical,
+        trailing = {
+            Text(
+                text = "Data by CoinGecko ↗",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = SunlitPalette.TextSecondary,
+                    textDecoration = TextDecoration.Underline,
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onOpenCoinGecko)
+                    .padding(vertical = 4.dp, horizontal = 2.dp),
+            )
+        },
+    )
+
+    // 5. Inline Expandable Technical details (raw program ID, full mint, source URL)
+    AnimatedVisibility(visible = technicalExpanded) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = SunlitPalette.SurfaceSubtle,
+            border = BorderStroke(1.dp, SunlitPalette.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CopyableAddressRow(label = "Mint", address = review.mint, truncate = false)
+                CopyableAddressRow(
+                    label = "Program ID",
+                    address = resolveRawTokenProgramId(review.tokenProgram),
+                )
+                review.decimals?.let { dec ->
+                    TabularMetricRow(
+                        label = "Decimals",
+                        value = dec.toString(),
+                        valueColor = SunlitPalette.TextPrimary,
+                    )
+                }
+                mq.poolAgeDays?.let { days ->
+                    TabularMetricRow(
+                        label = "Pool age",
+                        value = formatPoolAgeDays(days),
+                        valueColor = SunlitPalette.TextPrimary,
+                    )
+                }
+                if (!resolvedFromPool.isNullOrBlank()) {
+                    CopyableAddressRow(label = "Pool", address = resolvedFromPool)
+                }
+                if (!originalUrl.isNullOrBlank()) {
+                    Text(
+                        text = "Source URL",
+                        style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+                    )
+                    Text(
+                        text = originalUrl,
+                        style = SunlitMonoStyle.copy(color = SunlitPalette.TextPrimary),
+                    )
+                }
+                if (perms.isNotEmpty()) {
+                    HorizontalDivider(color = SunlitPalette.Border)
+                    Text(
+                        text = "On-chain permissions (${perms.size})",
+                        style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+                    )
+                    perms.forEach { perm ->
+                        Text(
+                            text = "• ${perm.title}: ${perm.detail}",
+                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+                        )
+                    }
+                }
+                if (review.warnings.isNotEmpty()) {
+                    HorizontalDivider(color = SunlitPalette.Border)
+                    review.warnings.forEach { warn ->
+                        Text(
+                            text = "• $warn",
+                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Warning),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenExplorer)
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Open in Solana Explorer ↗",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = SunlitPalette.Action,
+                            textDecoration = TextDecoration.Underline,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TechnicalDetailsExpandableHeader(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    trailing: (@Composable () -> Unit)?,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -662,26 +1135,37 @@ private fun TokenSheetDataBody(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = "Technical details ›",
-            style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.Action),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
-                .clickable(onClick = onOpenTechnicalDetails)
+                .clickable(onClick = onToggle)
                 .padding(vertical = 4.dp, horizontal = 2.dp),
-        )
+        ) {
+            Text(
+                text = "Technical details",
+                style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.Action),
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "Collapse technical details" else "Expand technical details",
+                tint = SunlitPalette.Action,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        trailing?.invoke()
+    }
+}
 
-        Text(
-            text = "Data by CoinGecko ↗",
-            style = MaterialTheme.typography.labelSmall.copy(
-                color = SunlitPalette.TextSecondary,
-                textDecoration = TextDecoration.Underline,
-            ),
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(onClick = onOpenCoinGecko)
-                .padding(vertical = 4.dp, horizontal = 2.dp),
-        )
+private fun resolveRawTokenProgramId(tokenProgram: String): String {
+    val trimmed = tokenProgram.trim()
+    return when {
+        trimmed.length >= 32 -> trimmed
+        trimmed.contains("2022", ignoreCase = true) -> TOKEN_2022_PROGRAM_ID
+        trimmed.equals("spl", ignoreCase = true) || trimmed.contains("spl", ignoreCase = true) -> SPL_TOKEN_PROGRAM_ID
+        trimmed.isBlank() -> "Unknown"
+        else -> trimmed
     }
 }
 
@@ -713,90 +1197,4 @@ private fun TabularMetricRow(
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-private fun TokenTechnicalDetailsDialog(
-    review: TokenReviewResponse,
-    onDismiss: () -> Unit,
-    onOpenUrl: (String) -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = SunlitPalette.Surface,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Technical details",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.weight(1f),
-                )
-                ClusterBadge(cluster = review.cluster)
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                CopyableAddressRow(label = "Mint", address = review.mint)
-                TabularMetricRow(
-                    label = "Token program",
-                    value = review.tokenProgram,
-                    valueColor = SunlitPalette.TextPrimary,
-                )
-                review.decimals?.let { dec ->
-                    TabularMetricRow(
-                        label = "Decimals",
-                        value = dec.toString(),
-                        valueColor = SunlitPalette.TextPrimary,
-                    )
-                }
-                review.marketQuality.poolAgeDays?.let { days ->
-                    TabularMetricRow(
-                        label = "Pool age",
-                        value = formatPoolAgeDays(days),
-                        valueColor = SunlitPalette.TextPrimary,
-                    )
-                }
-                if (review.existingTokenPermissions.isNotEmpty()) {
-                    HorizontalDivider(color = SunlitPalette.Border)
-                    Text(
-                        text = "Detected permissions (${review.existingTokenPermissions.size})",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                    review.existingTokenPermissions.forEach { perm ->
-                        Text(
-                            text = "• ${perm.title}: ${perm.detail}",
-                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
-                        )
-                    }
-                }
-                if (review.warnings.isNotEmpty()) {
-                    HorizontalDivider(color = SunlitPalette.Border)
-                    review.warnings.forEach { warn ->
-                        Text(
-                            text = "• $warn",
-                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Warning),
-                        )
-                    }
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = {
-                    onOpenUrl(solanaExplorerAddressUrl(review.mint, review.cluster))
-                },
-            ) {
-                Text("Explorer ↗", color = SunlitPalette.Action)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", color = SunlitPalette.TextPrimary)
-            }
-        },
-    )
 }

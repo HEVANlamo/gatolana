@@ -103,20 +103,43 @@ class AndroidWebViewBridgeHost(
  *
  * Security invariants:
  * - Exposes ONLY ONE `@JavascriptInterface` method: [postMessage].
- * - Rejects any method outside [BrowserRpcMethod].
+ * - Rejects any wallet method outside [BrowserRpcMethod].
+ * - Whitelists [ROUTE_CHECK_METHOD] strictly as a read-only navigation inspection hook
+ *   that NEVER invokes wallet signing or [onValidatedRequest].
  * - NEVER trusts any origin string reported by JS; reads the active URL strictly from
  *   [BrowserWebViewHost.readCurrentUrlOnMainThread] (`webView.url` on the Android main thread).
  */
 class BrowserFirewallBridge(
     private val webViewHost: BrowserWebViewHost,
     private val onValidatedRequest: (BrowserBridgeRequest) -> Unit,
+    private val onSpaRouteCandidate: ((String) -> Unit)?,
 ) {
+    constructor(
+        webViewHost: BrowserWebViewHost,
+        onValidatedRequest: (BrowserBridgeRequest) -> Unit,
+    ) : this(
+        webViewHost = webViewHost,
+        onValidatedRequest = onValidatedRequest,
+        onSpaRouteCandidate = null,
+    )
+
     constructor(
         webView: WebView,
         onValidatedRequest: (BrowserBridgeRequest) -> Unit,
     ) : this(
         webViewHost = AndroidWebViewBridgeHost(webView),
         onValidatedRequest = onValidatedRequest,
+        onSpaRouteCandidate = null,
+    )
+
+    constructor(
+        webView: WebView,
+        onValidatedRequest: (BrowserBridgeRequest) -> Unit,
+        onSpaRouteCandidate: ((String) -> Unit)?,
+    ) : this(
+        webViewHost = AndroidWebViewBridgeHost(webView),
+        onValidatedRequest = onValidatedRequest,
+        onSpaRouteCandidate = onSpaRouteCandidate,
     )
 
     @JavascriptInterface
@@ -132,13 +155,18 @@ class BrowserFirewallBridge(
             return
         }
 
+        val methodName = root["method"]?.jsonPrimitive?.contentOrNull
+        if (methodName == ROUTE_CHECK_METHOD) {
+            handleSpaRouteCheck(root)
+            return
+        }
+
         val requestId = root["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         if (requestId == null) {
             sendError(requestId = UNKNOWN_REQUEST_ID, code = ERROR_INVALID_REQUEST, message = "Missing request id.")
             return
         }
 
-        val methodName = root["method"]?.jsonPrimitive?.contentOrNull
         val method = BrowserRpcMethod.fromWireName(methodName)
         if (method == null) {
             sendError(
@@ -178,6 +206,23 @@ class BrowserFirewallBridge(
         }
     }
 
+    private fun handleSpaRouteCheck(root: JsonObject) {
+        val callback = onSpaRouteCandidate ?: return
+        val params = runCatching { root["params"]?.jsonObject }.getOrNull() ?: return
+        val rawCandidate = params["url"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() && it.length <= MAX_ROUTE_URL_CHARS }
+            ?: return
+
+        webViewHost.readCurrentUrlOnMainThread { activeUrl ->
+            val trustedOrigin = extractTrustedOrigin(activeUrl) ?: return@readCurrentUrlOnMainThread
+            val resolvedUrl = resolveSpaCandidateUrl(trustedOrigin.fullUrl, rawCandidate)
+                ?: return@readCurrentUrlOnMainThread
+            if (extractTrustedOrigin(resolvedUrl) != null) {
+                callback(resolvedUrl)
+            }
+        }
+    }
+
     fun sendSuccess(requestId: String, result: JsonElement) {
         val payload = buildJsonObject {
             put("id", JsonPrimitive(requestId))
@@ -203,8 +248,10 @@ class BrowserFirewallBridge(
     companion object {
         const val APP_ASSETS_DOMAIN = "appassets.androidplatform.net"
         const val DEMO_DAPP_URL = "https://$APP_ASSETS_DOMAIN/assets/demo_dapp.html"
+        const val ROUTE_CHECK_METHOD = SolanaProviderJs.ROUTE_CHECK_METHOD
 
         const val MAX_REQUEST_CHARS = 256 * 1024
+        const val MAX_ROUTE_URL_CHARS = 4 * 1024
         const val UNKNOWN_REQUEST_ID = "unknown"
 
         const val ERROR_USER_REJECTED = 4001
@@ -216,6 +263,25 @@ class BrowserFirewallBridge(
         const val ERROR_UNTRUSTED_ORIGIN = -32603
 
         private val json = Json { ignoreUnknownKeys = true }
+
+        internal fun resolveSpaCandidateUrl(baseUrl: String, candidate: String): String? {
+            val trimmed = candidate.trim()
+            if (trimmed.isEmpty()) return null
+            val lower = trimmed.lowercase()
+            if (
+                lower.startsWith("javascript:") ||
+                lower.startsWith("file:") ||
+                lower.startsWith("content:") ||
+                lower.startsWith("data:") ||
+                lower.startsWith("about:") ||
+                lower.startsWith("intent:")
+            ) {
+                return null
+            }
+            return runCatching {
+                URI(baseUrl).resolve(trimmed).toString().takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
 
         /**
          * Extracts the canonical `https://host[:port]` origin from [url].
@@ -272,6 +338,8 @@ class BrowserFirewallBridge(
             initialChainProvider: () -> String,
             onUrlChanged: (String?) -> Unit,
             shouldAllowNavigation: (String) -> Boolean = { url -> extractTrustedOrigin(url) != null },
+            onVisitedHistoryUpdated: ((url: String?, isReload: Boolean) -> Unit)? = null,
+            onPageFinishedCallback: ((String?) -> Unit)? = null,
         ): WebViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView,
@@ -286,6 +354,15 @@ class BrowserFirewallBridge(
                 return !shouldAllowNavigation(targetUrl)
             }
 
+            override fun doUpdateVisitedHistory(
+                view: WebView,
+                url: String?,
+                isReload: Boolean,
+            ) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                onVisitedHistoryUpdated?.invoke(url, isReload)
+            }
+
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 onUrlChanged(url)
@@ -296,6 +373,7 @@ class BrowserFirewallBridge(
                 super.onPageFinished(view, url)
                 onUrlChanged(url)
                 injectProvider(view)
+                onPageFinishedCallback?.invoke(url)
             }
 
             private fun injectProvider(view: WebView) {

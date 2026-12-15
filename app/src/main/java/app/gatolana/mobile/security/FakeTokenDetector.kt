@@ -6,6 +6,8 @@ import app.gatolana.mobile.data.SolanaCluster
 import java.text.Normalizer
 import java.util.Locale
 
+typealias TokenIdentityMismatch = TokenIdentityMismatchInfo
+
 data class CanonicalTokenSpec(
     val mint: String,
     val symbol: String,
@@ -56,6 +58,13 @@ data class FakeTokenCheckResult(
  * Transaction Review (`TransactionEconomicImpactAnalyzer`).
  */
 object FakeTokenDetector {
+
+    const val OFFICIAL_SKR_MINT = "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3"
+    const val OFFICIAL_SKR_DECIMALS = 6
+    const val OFFICIAL_SGT_GROUP_ADDRESS = "GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te"
+
+    private val WORD_SPLIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
+    private val SKR_IMPERSONATION_WORDS: Set<String> = setOf("skr", "seeker")
 
     val CANONICAL_TOKENS: List<CanonicalTokenSpec> = listOf(
         CanonicalTokenSpec(
@@ -108,11 +117,20 @@ object FakeTokenDetector {
             decimals = 6,
         ),
         CanonicalTokenSpec(
-            mint = "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3",
+            mint = OFFICIAL_SKR_MINT,
             symbol = "SKR",
             name = "Seeker",
-            aliases = setOf("skr", "seeker"),
-            decimals = 6,
+            aliases = setOf(
+                "skr",
+                "seeker",
+                "seekertoken",
+                "skrtoken",
+                "seekerskr",
+                "solanaseeker",
+                "solanamobileseeker",
+                "solanamobileskr",
+            ),
+            decimals = OFFICIAL_SKR_DECIMALS,
         ),
         CanonicalTokenSpec(
             mint = "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4",
@@ -196,6 +214,9 @@ object FakeTokenDetector {
     private val CANONICAL_BY_MINT: Map<String, CanonicalTokenSpec> =
         CANONICAL_TOKENS.associateBy { it.mint }
 
+    val OFFICIAL_SKR_SPEC: CanonicalTokenSpec =
+        CANONICAL_BY_MINT.getValue(OFFICIAL_SKR_MINT)
+
     private val ZERO_WIDTH_OR_FORMAT_CHARS: Set<Char> = setOf(
         '\u200B', // ZERO WIDTH SPACE
         '\u200C', // ZERO WIDTH NON-JOINER
@@ -250,6 +271,44 @@ object FakeTokenDetector {
 
     fun canonicalForMint(mint: String): CanonicalTokenSpec? =
         CANONICAL_BY_MINT[mint.trim()]
+
+    fun isOfficialSkrMint(mint: String?): Boolean =
+        mint?.trim() == OFFICIAL_SKR_MINT
+
+    fun isOfficialSgtGroup(groupAddress: String?): Boolean =
+        groupAddress?.trim() == OFFICIAL_SGT_GROUP_ADDRESS
+
+    private fun tokenizeNormalizedWords(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val nfkc = Normalizer.normalize(raw, Normalizer.Form.NFKC)
+        val stripped = StringBuilder(nfkc.length)
+        for (ch in nfkc) {
+            if (ch !in ZERO_WIDTH_OR_FORMAT_CHARS) stripped.append(ch)
+        }
+        return stripped
+            .toString()
+            .split(WORD_SPLIT_REGEX)
+            .mapNotNull { token -> normalizeLabel(token).takeIf { it.isNotEmpty() } }
+    }
+
+    /**
+     * Inspects a token mint against the canonical registry and returns a [TokenIdentityMismatch]
+     * when metadata spoofs a canonical asset (including counterfeit SKR / Seeker tokens whose
+     * mint does not equal [OFFICIAL_SKR_MINT]), or `null` otherwise.
+     */
+    fun inspect(
+        mint: String,
+        symbol: String? = null,
+        name: String? = null,
+        cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
+        marketQuality: MarketQualityInfo? = null,
+    ): TokenIdentityMismatch? = check(
+        mint = mint,
+        symbol = symbol,
+        name = name,
+        cluster = cluster,
+        marketQuality = marketQuality,
+    ).toMismatchInfo()
 
     fun normalizeLabel(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
@@ -314,6 +373,12 @@ object FakeTokenDetector {
         val matched = CANONICAL_TOKENS.firstOrNull { entry ->
             (normSymbol.isNotEmpty() && normSymbol in entry.aliases) ||
                 (normName.isNotEmpty() && normName in entry.aliases)
+        } ?: run {
+            val symbolWords = tokenizeNormalizedWords(symbol)
+            val nameWords = tokenizeNormalizedWords(name)
+            val matchesSkrOrSeeker = symbolWords.any { it in SKR_IMPERSONATION_WORDS } ||
+                nameWords.any { it in SKR_IMPERSONATION_WORDS }
+            if (matchesSkrOrSeeker) OFFICIAL_SKR_SPEC else null
         }
 
         if (matched == null) {

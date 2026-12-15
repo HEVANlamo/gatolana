@@ -112,7 +112,7 @@ val P04_DEMO_SCENARIOS: List<DemoScenarioItem> = listOf(
         description = "SPL Approve u64::MAX on USDC exposing $4,820.00 priced via CoinGecko.",
         simulationOnly = true,
         isHero = true,
-        riskTag = "HERO DEMO",
+        riskTag = "CRITICAL",
     ),
     DemoScenarioItem(
         id = DemoScenarioId.FAKE_TOKEN_POISONING,
@@ -216,7 +216,7 @@ fun DemoScenariosScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Demo scenarios",
+                        text = "Test scenarios",
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -274,7 +274,7 @@ fun DemoScenariosScreen(
                             style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.Action),
                         )
                         Text(
-                            text = "Wallet signing is disabled on all risk demos. Scenario 7 launches demo_dapp.html for a 0.0001 SOL Devnet self-transfer via MWA.",
+                            text = "Wallet signing is disabled on all simulated checks. Scenario 7 launches demo_dapp.html for a 0.0001 SOL Devnet self-transfer via MWA.",
                             style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
                         )
                     }
@@ -399,8 +399,10 @@ private fun DemoScenarioCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Preview hero demo",
+                    text = "Preview scenario",
                     style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         } else if (isLiveDevnet) {
@@ -422,8 +424,10 @@ private fun DemoScenarioCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Open Demo dApp",
+                    text = "Open Devnet Demo dApp",
                     style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         } else {
@@ -433,6 +437,10 @@ private fun DemoScenarioCard(
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(vertical = 11.dp),
                 border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = Color(0xFFF3F4F6),
+                    contentColor = SunlitPalette.TextPrimary,
+                ),
             ) {
                 Text(
                     text = "Preview scenario",
@@ -440,6 +448,8 @@ private fun DemoScenarioCard(
                         color = SunlitPalette.TextPrimary,
                         fontWeight = FontWeight.SemiBold,
                     ),
+                    maxLines = 1,
+                    softWrap = false,
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Icon(

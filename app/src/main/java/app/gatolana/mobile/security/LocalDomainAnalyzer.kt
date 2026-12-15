@@ -176,11 +176,29 @@ object LocalDomainAnalyzer {
         BrandSignature("phantom.app", "phantom", setOf("phantom")),
         BrandSignature("solflare.com", "solflare", setOf("solflare")),
         BrandSignature("magiceden.io", "magiceden", setOf("magiceden")),
+        BrandSignature(
+            canonicalDomain = "solanamobile.com",
+            primaryLabel = "solanamobile",
+            aliases = setOf("seeker", "skr", "solanamobile", "seekergenesis", "skrtoken"),
+            requiresContextForShortAlias = true,
+        ),
+    )
+
+    private val EXPLICIT_SUBSTRING_BRAND_ALIASES: Set<String> = setOf(
+        "pumpfun",
+        "solanamobile",
+        "seekergenesis",
+        "skrtoken",
+        "solana",
     )
 
     private val DECEPTIVE_HOST_KEYWORDS: Set<String> = setOf(
         "airdrop",
         "claim",
+        "claimairdrop",
+        "claimrewards",
+        "airdropclaim",
+        "claimdrop",
         "reward",
         "rewards",
         "bonus",
@@ -220,6 +238,7 @@ object LocalDomainAnalyzer {
         "claim",
         "reward",
         "rewards",
+        "bonus",
         "connect-wallet",
         "verify-wallet",
         "verify-seed",
@@ -528,8 +547,17 @@ object LocalDomainAnalyzer {
             )
         }
 
-        // 5d. Typosquatting & brand-resemblance check
-        val hasDeceptiveContext = matchedDeceptiveKeywords.isNotEmpty() || matchedHighRiskKeywords.isNotEmpty()
+        // 5d. Path lure cues (computed before brand check as multi-signal context; scored only with other cues)
+        val lowerPath = parts.rawPath.lowercase()
+        val pathHits = DECEPTIVE_PATH_KEYWORDS.filter { lowerPath.contains("/$it") || lowerPath.contains(it) }
+        val distinctPathConceptCount = pathHits
+            .map { if (it == "rewards") "reward" else it }
+            .distinct()
+            .size
+
+        // 5e. Typosquatting & brand-resemblance check
+        val hasHostDeceptiveContext = matchedDeceptiveKeywords.isNotEmpty() || matchedHighRiskKeywords.isNotEmpty()
+        val hasDeceptiveContext = hasHostDeceptiveContext || distinctPathConceptCount >= 2
         if (resemblesDomain == null) {
             val brandMatch = detectBrandResemblance(asciiHost, hostTokens, hasDeceptiveContext)
             if (brandMatch != null) {
@@ -546,17 +574,14 @@ object LocalDomainAnalyzer {
             }
         }
 
-        // 5e. Path lure cues (supporting signal only)
-        val lowerPath = parts.rawPath.lowercase()
-        val pathHits = DECEPTIVE_PATH_KEYWORDS.filter { lowerPath.contains("/$it") || lowerPath.contains(it) }
-        if (pathHits.isNotEmpty() && (resemblesDomain != null || hasDeceptiveContext)) {
+        if (pathHits.isNotEmpty() && (resemblesDomain != null || hasHostDeceptiveContext)) {
             signals.add(
                 DomainSignal(
                     code = "DECEPTIVE_PATH_LURE",
                     severity = RiskSeverity.LOW,
                     title = "Claim or wallet-connect path",
                     detail = "URL path references ${pathHits.take(2).joinToString(", ")}.",
-                    scoreImpact = 10,
+                    scoreImpact = if (distinctPathConceptCount >= 2) 15 else 10,
                 ),
             )
         }
@@ -662,6 +687,9 @@ object LocalDomainAnalyzer {
         // 1. Check direct Levenshtein typosquat against full registrable domain or main label
         for (brand in BRAND_SIGNATURES) {
             val canonical = brand.canonicalDomain
+            if (asciiHost == canonical || asciiHost.endsWith(".$canonical")) {
+                continue
+            }
             val canonicalReg = extractRegistrableDomain(canonical)
             val canonicalLabel = brand.primaryLabel
 
@@ -694,25 +722,39 @@ object LocalDomainAnalyzer {
             }
         }
 
-        // 2. Check brand token / alias presence inside a non-official host (e.g. jupiter-rewards.example, jup-airdrop.xyz)
+        // 2. Check brand token / alias presence inside a non-official host (e.g. jupiter-rewards.example, seeker-claim-airdrop.example)
         for (brand in BRAND_SIGNATURES) {
+            if (asciiHost == brand.canonicalDomain || asciiHost.endsWith(".${brand.canonicalDomain}")) {
+                continue
+            }
             val matchedAlias = brand.aliases.firstOrNull { alias ->
+                val allowSubstring = !brand.requiresContextForShortAlias || alias in EXPLICIT_SUBSTRING_BRAND_ALIASES
                 alias in hostTokens ||
-                    (alias.length >= 6 && compactHostPrefix.contains(alias)) ||
-                    (alias.length >= 5 && normalizeLeet(registrableLabel).contains(alias))
+                    (allowSubstring && alias.length >= 6 && compactHostPrefix.contains(alias)) ||
+                    (allowSubstring && alias.length >= 5 && normalizeLeet(registrableLabel).contains(alias))
             }
             if (matchedAlias != null) {
                 if (brand.requiresContextForShortAlias) {
-                    // Generic or ecosystem-wide words ("solana", "pump", "orca", "axiom") need deceptive context
-                    // or combined form like "pumpfun" / "pump-fun"
-                    val isExplicitCombined = matchedAlias == "pumpfun" ||
+                    // Generic or ecosystem-wide words ("solana", "pump", "orca", "axiom", "seeker", "skr") need
+                    // deceptive lure context or explicit combined form like "pumpfun" / "pump-fun"
+                    val isExplicitPumpCombined = matchedAlias == "pumpfun" ||
                         registrableLabel == "pump-fun" ||
                         registrableLabel.startsWith("pump-fun-")
-                    if (isExplicitCombined) {
+                    if (isExplicitPumpCombined) {
                         return BrandMatch(
                             canonicalDomain = brand.canonicalDomain,
                             code = "BRAND_TOKEN_MATCH",
                             scoreImpact = 50,
+                        )
+                    }
+                    val isExplicitSeekerCombined = matchedAlias == "solanamobile" ||
+                        matchedAlias == "seekergenesis" ||
+                        matchedAlias == "skrtoken"
+                    if (isExplicitSeekerCombined) {
+                        return BrandMatch(
+                            canonicalDomain = brand.canonicalDomain,
+                            code = if (hasDeceptiveContext) "BRAND_WITH_CLAIM_CONTEXT" else "BRAND_TOKEN_MATCH",
+                            scoreImpact = if (hasDeceptiveContext) 40 else 35,
                         )
                     }
                     if (hasDeceptiveContext) {
@@ -803,8 +845,9 @@ object LocalDomainAnalyzer {
     }
 
     private fun findMatchingKnownWeb3Domain(asciiHost: String): String? {
+        val withoutWww = asciiHost.removePrefix("www.")
         for (known in KNOWN_WEB3_DOMAINS) {
-            if (asciiHost == known || asciiHost == "www.$known") {
+            if (asciiHost == known || asciiHost == "www.$known" || withoutWww == known) {
                 return known
             }
             // Allow arbitrary subdomains only for standard 2-label known domains (e.g. station.jup.ag, v3.raydium.io)
@@ -821,8 +864,9 @@ object LocalDomainAnalyzer {
     }
 
     private fun findMatchingDomain(asciiHost: String, domains: Set<String>): String? {
+        val withoutWww = asciiHost.removePrefix("www.")
         for (domain in domains) {
-            if (asciiHost == domain || asciiHost.endsWith(".$domain")) {
+            if (asciiHost == domain || withoutWww == domain || asciiHost.endsWith(".$domain")) {
                 return domain
             }
         }
@@ -830,7 +874,7 @@ object LocalDomainAnalyzer {
     }
 
     /**
-     * Checks whether a known Web3 host URL directly points to a Solana token or pool
+     * Checks whether a known Web3 host URL directly points to a Solana token, account, or pool
      * so [analyze] can classify it as [UrlClassification.TOKEN_LINK] without circular dependencies.
      */
     private fun isSupportedTokenLink(
@@ -843,26 +887,45 @@ object LocalDomainAnalyzer {
         val third = segments.getOrNull(2)?.let(::decodeUrlSegment)
 
         return when (matchedKnownDomain) {
-            "pump.fun" ->
-                first == "coin" && second != null && isValidSolanaPubkey(second)
+            "pump.fun" -> {
+                val coinIdx = segments.indexOfFirst { it.equals("coin", ignoreCase = true) }
+                when {
+                    segments.size >= 2 && first == "coin" ->
+                        second != null && isValidSolanaPubkey(second)
+                    segments.size >= 3 && segments[segments.size - 2].equals("coin", ignoreCase = true) ->
+                        isValidSolanaPubkey(decodeUrlSegment(segments.last()))
+                    coinIdx in 1 until segments.lastIndex ->
+                        isValidSolanaPubkey(decodeUrlSegment(segments[coinIdx + 1]))
+                    segments.size == 1 ->
+                        isValidSolanaPubkey(decodeUrlSegment(segments[0]))
+                    else -> false
+                }
+            }
 
             "dexscreener.com" ->
                 first == "solana" && second != null && isValidSolanaPubkey(second)
 
             "solscan.io" ->
-                first == "token" && second != null && isValidSolanaPubkey(second)
+                (first == "token" || first == "account") && second != null && isValidSolanaPubkey(second)
 
             "birdeye.so" -> {
-                val chain = query["chain"]?.lowercase()
-                first == "token" && (chain == null || chain == "solana") &&
-                    second != null && isValidSolanaPubkey(second)
+                val chain = queryValue(query, "chain")?.trim()?.lowercase()
+                val solanaChainOk = chain == null || chain == "solana"
+                solanaChainOk && (
+                    (first == "token" && second != null && isValidSolanaPubkey(second)) ||
+                        (first == "solana" && second.equals("token", ignoreCase = true) && third != null && isValidSolanaPubkey(third))
+                    )
             }
 
             "jup.ag" -> when (first) {
-                "tokens" -> second != null && isValidSolanaPubkey(second)
+                "tokens", "token" -> second != null && isValidSolanaPubkey(second)
                 "swap" -> {
-                    val queryMint = listOfNotNull(query["buy"], query["outputMint"], query["sell"], query["inputMint"])
-                        .any(::isValidSolanaPubkey)
+                    val queryMint = listOfNotNull(
+                        queryValue(query, "buy"),
+                        queryValue(query, "outputMint"),
+                        queryValue(query, "sell"),
+                        queryValue(query, "inputMint"),
+                    ).any(::isValidSolanaPubkey)
                     val pathMint = segments.drop(1).any { seg ->
                         decodeUrlSegment(seg).split('-').any(::isValidSolanaPubkey)
                     }
@@ -872,11 +935,12 @@ object LocalDomainAnalyzer {
             }
 
             "geckoterminal.com" ->
-                first == "solana" && (second.equals("tokens", ignoreCase = true) || second.equals("pools", ignoreCase = true)) &&
+                first == "solana" &&
+                    (second.equals("tokens", ignoreCase = true) || second.equals("pools", ignoreCase = true)) &&
                     third != null && isValidSolanaPubkey(third)
 
             "gmgn.ai" -> {
-                if (first == "sol" && second.equals("token", ignoreCase = true) && third != null) {
+                if ((first == "sol" || first == "solana") && second.equals("token", ignoreCase = true) && third != null) {
                     isValidSolanaPubkey(third) || isValidSolanaPubkey(third.substringAfterLast('_'))
                 } else {
                     false
@@ -884,17 +948,22 @@ object LocalDomainAnalyzer {
             }
 
             "raydium.io" -> {
+                val isPoolSection = first == "pools" || first == "liquidity-pools" || first == "clmm"
                 val queryCandidates = listOfNotNull(
-                    query["outputMint"],
-                    query["inputMint"],
-                    query["outputCurrency"],
-                    query["inputCurrency"],
-                    query["token"],
-                    query["pool_id"],
-                    query["poolId"],
+                    queryValue(query, "outputMint"),
+                    queryValue(query, "inputMint"),
+                    queryValue(query, "outputCurrency"),
+                    queryValue(query, "inputCurrency"),
+                    queryValue(query, "token"),
+                    queryValue(query, "pool_id"),
+                    queryValue(query, "poolId"),
+                    queryValue(query, "amm_id"),
+                    queryValue(query, "ammId"),
+                    if (isPoolSection) queryValue(query, "id") else null,
                 )
                 queryCandidates.any(::isValidSolanaPubkey) ||
-                    (first == "pools" && second != null && isValidSolanaPubkey(second))
+                    (first == "pools" && second != null && isValidSolanaPubkey(second)) ||
+                    ((first == "liquidity-pools" || first == "clmm") && segments.drop(1).map(::decodeUrlSegment).any(::isValidSolanaPubkey))
             }
 
             "rugcheck.xyz" ->
@@ -907,17 +976,23 @@ object LocalDomainAnalyzer {
                 (first == "meme" || first == "t" || first == "token") && second != null && isValidSolanaPubkey(second)
 
             "photon-sol.tinyastro.io" -> {
-                val lpIdx = segments.indexOfFirst {
-                    it.equals("lp", ignoreCase = true) || it.equals("token", ignoreCase = true)
-                }
-                val candidate = if (lpIdx >= 0) segments.getOrNull(lpIdx + 1)?.let(::decodeUrlSegment) else null
-                (candidate != null && isValidSolanaPubkey(candidate)) ||
-                    segments.lastOrNull()?.let(::decodeUrlSegment)?.let(::isValidSolanaPubkey) == true
+                val lpIdx = segments.indexOfFirst { it.equals("lp", ignoreCase = true) }
+                val tokenIdx = segments.indexOfFirst { it.equals("token", ignoreCase = true) }
+                val refIdx = segments.indexOfFirst { it.equals("r", ignoreCase = true) }
+                val lpCandidate = if (lpIdx >= 0) segments.getOrNull(lpIdx + 1)?.let(::decodeUrlSegment) else null
+                val tokenCandidate = if (tokenIdx >= 0) segments.getOrNull(tokenIdx + 1)?.let(::decodeUrlSegment) else null
+                val refCandidate = if (refIdx >= 0 && segments.lastIndex > refIdx) segments.lastOrNull()?.let(::decodeUrlSegment) else null
+                (lpCandidate != null && isValidSolanaPubkey(lpCandidate)) ||
+                    (tokenCandidate != null && isValidSolanaPubkey(tokenCandidate)) ||
+                    (refCandidate != null && isValidSolanaPubkey(refCandidate))
             }
 
             else -> false
         }
     }
+
+    private fun queryValue(query: Map<String, String>, key: String): String? =
+        query[key] ?: query.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
 
     private fun parseUrlParts(rawInput: String?): ParsedUrlParts? {
         val trimmed = rawInput?.trim().orEmpty()

@@ -43,6 +43,7 @@ interface GateTarget {
         override val originalUrl: String? = null,
         val sourcePlatform: String? = null,
         override val source: GateInvocationSource = GateInvocationSource.DEEP_LINK,
+        val verifyAccountType: Boolean = false,
     ) : GateTarget
 
     data class PoolUrlTarget(
@@ -125,6 +126,7 @@ object GateIntentParser {
         val pathSegments: List<String>,
         val rawPath: String,
         val rawQuery: String?,
+        val hasUserInfo: Boolean = false,
     )
 
     @JvmOverloads
@@ -241,7 +243,9 @@ object GateIntentParser {
 
     fun parseCluster(raw: String?, default: SolanaCluster): SolanaCluster {
         return when (raw?.trim()?.lowercase()) {
-            "devnet", "solana:devnet" -> SolanaCluster.DEVNET
+            // SolanaCluster models mainnet-beta vs non-mainnet devnet; map testnet to DEVNET
+            // so non-mainnet tokens are never mistaken for mainnet-beta assets while preserving originalUrl.
+            "devnet", "solana:devnet", "testnet", "solana:testnet" -> SolanaCluster.DEVNET
             "mainnet", "mainnet-beta", "solana:mainnet", "solana:mainnet-beta" -> SolanaCluster.MAINNET_BETA
             else -> default
         }
@@ -290,7 +294,7 @@ object GateIntentParser {
     private fun parseHttpUrlComponents(urlStr: String): ParsedHttpUrl? {
         val parsedUri = runCatching { URI(urlStr) }.getOrNull()
         if (parsedUri != null && !parsedUri.host.isNullOrBlank()) {
-            val host = parsedUri.host.lowercase()
+            val host = parsedUri.host.lowercase().trimEnd('.')
             val rawPath = parsedUri.rawPath.orEmpty()
             val segments = rawPath.split('/').filter { it.isNotBlank() }
             return ParsedHttpUrl(
@@ -299,6 +303,7 @@ object GateIntentParser {
                 pathSegments = segments,
                 rawPath = rawPath,
                 rawQuery = parsedUri.rawQuery,
+                hasUserInfo = !parsedUri.rawUserInfo.isNullOrBlank(),
             )
         }
 
@@ -313,7 +318,12 @@ object GateIntentParser {
         val slashIndex = authorityAndPath.indexOf('/')
         val authority = if (slashIndex >= 0) authorityAndPath.substring(0, slashIndex) else authorityAndPath
         val rawPath = if (slashIndex >= 0) authorityAndPath.substring(slashIndex) else ""
-        val host = authority.substringAfterLast('@').substringBefore(':').lowercase()
+        val atIndex = authority.lastIndexOf('@')
+        val hasUserInfo = atIndex >= 0 && authority.substring(0, atIndex).isNotBlank()
+        val host = (if (atIndex >= 0) authority.substring(atIndex + 1) else authority)
+            .substringBefore(':')
+            .lowercase()
+            .trimEnd('.')
         if (host.isBlank()) return null
 
         val segments = rawPath.split('/').filter { it.isNotBlank() }
@@ -323,6 +333,7 @@ object GateIntentParser {
             pathSegments = segments,
             rawPath = rawPath,
             rawQuery = rawQuery,
+            hasUserInfo = hasUserInfo,
         )
     }
 
@@ -332,9 +343,14 @@ object GateIntentParser {
         source: GateInvocationSource,
     ): GateTarget? {
         val parsed = parseHttpUrlComponents(urlStr) ?: return null
+        // URLs with '@' authority obfuscation must always fall through to WebsiteCheck security review.
+        if (parsed.hasUserInfo) return null
+
         val host = parsed.host
+        val canonicalHost = host.removePrefix("www.")
         val segments = parsed.pathSegments
         val query = parseQueryParams(parsed.rawQuery)
+        val cluster = parseCluster(queryValue(query, "cluster"), default = SolanaCluster.MAINNET_BETA)
 
         // A. Gatolana Worker HTTPS App Links & proposal links (/proposal, /token, /review)
         if (host == GATOLANA_WORKER_HOST || parsed.rawPath.equals("/proposal", ignoreCase = true)) {
@@ -357,11 +373,11 @@ object GateIntentParser {
                     }
                 }
                 "token" -> if (host == GATOLANA_WORKER_HOST) {
-                    val mint = query["mint"] ?: segments.getOrNull(1)
+                    val mint = queryValue(query, "mint") ?: segments.getOrNull(1)?.let(::decodeSegment)
                     if (mint != null && isValidSolanaPublicKey(mint)) {
                         return GateTarget.TokenInspection(
                             mint = mint,
-                            cluster = parseCluster(query["cluster"], default = SolanaCluster.MAINNET_BETA),
+                            cluster = cluster,
                             rawInput = originalInput,
                             originalUrl = urlStr,
                             sourcePlatform = "gatolana",
@@ -386,34 +402,99 @@ object GateIntentParser {
             }
         }
 
-        // B. 12 supported token platforms
-        return when (host) {
-            "pump.fun", "www.pump.fun" -> {
-                if (segments.size >= 2 && segments[0].equals("coin", ignoreCase = true)) {
-                    val mint = decodeSegment(segments[1])
-                    if (isValidSolanaPublicKey(mint)) {
-                        GateTarget.TokenInspection(
-                            mint = mint,
-                            cluster = SolanaCluster.MAINNET_BETA,
-                            rawInput = originalInput,
-                            originalUrl = urlStr,
-                            sourcePlatform = "pump.fun",
-                            source = source,
-                        )
-                    } else {
-                        GateTarget.Unsupported(
-                            rawInput = originalInput,
-                            reason = "Pump.fun link does not contain a valid Solana mint address.",
-                            originalUrl = urlStr,
-                            source = source,
-                        )
+        // B. 12 supported token and explorer platforms (case-insensitive host, optional www., preserved cluster & originalUrl)
+        return when (canonicalHost) {
+            "pump.fun" -> {
+                val coinIdx = segments.indexOfFirst { it.equals("coin", ignoreCase = true) }
+                when {
+                    // /coin/<MINT>
+                    segments.size >= 2 && segments[0].equals("coin", ignoreCase = true) -> {
+                        val mint = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "pump.fun",
+                                source = source,
+                                verifyAccountType = false,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Pump.fun link does not contain a valid Solana mint address.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
                     }
-                } else {
-                    null
+
+                    // /<any_segment>/coin/<MINT> (generic 3+-segment coin subpath)
+                    segments.size >= 3 && segments[segments.size - 2].equals("coin", ignoreCase = true) -> {
+                        val mint = decodeSegment(segments.last())
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "pump.fun",
+                                source = source,
+                                verifyAccountType = false,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Pump.fun link does not contain a valid Solana mint address.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    // Deeper coin routes such as /<prefix>/coin/<MINT>/<tab>
+                    coinIdx in 1 until segments.lastIndex -> {
+                        val mint = decodeSegment(segments[coinIdx + 1])
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "pump.fun",
+                                source = source,
+                                verifyAccountType = false,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+
+                    // Root /<MINT> (exact 1 path segment AND valid 32-byte Base58 pubkey only;
+                    // ordinary routes like /, /board, /profile, /create, /coins remain WebsiteCheck)
+                    segments.size == 1 -> {
+                        val candidate = decodeSegment(segments[0])
+                        if (isValidSolanaPublicKey(candidate)) {
+                            GateTarget.TokenInspection(
+                                mint = candidate,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "pump.fun",
+                                source = source,
+                                verifyAccountType = false,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+
+                    else -> null
                 }
             }
 
-            "dexscreener.com", "www.dexscreener.com" -> {
+            "dexscreener.com" -> {
                 if (segments.size >= 2 && segments[0].equals("solana", ignoreCase = true)) {
                     val poolAddress = decodeSegment(segments[1])
                     if (isValidSolanaPublicKey(poolAddress)) {
@@ -421,7 +502,7 @@ object GateIntentParser {
                             dex = "dexscreener",
                             poolAddress = poolAddress,
                             originalUrl = urlStr,
-                            cluster = SolanaCluster.MAINNET_BETA,
+                            cluster = cluster,
                             rawInput = originalInput,
                             source = source,
                         )
@@ -438,105 +519,47 @@ object GateIntentParser {
                 }
             }
 
-            "solscan.io", "www.solscan.io" -> {
-                if (segments.size >= 2 && segments[0].equals("token", ignoreCase = true)) {
-                    val mint = decodeSegment(segments[1])
-                    if (isValidSolanaPublicKey(mint)) {
-                        val cluster = parseCluster(query["cluster"], default = SolanaCluster.MAINNET_BETA)
-                        GateTarget.TokenInspection(
-                            mint = mint,
-                            cluster = cluster,
-                            rawInput = originalInput,
-                            originalUrl = urlStr,
-                            sourcePlatform = "solscan.io",
-                            source = source,
-                        )
-                    } else {
-                        GateTarget.Unsupported(
-                            rawInput = originalInput,
-                            reason = "Solscan link does not contain a valid Solana token mint.",
-                            originalUrl = urlStr,
-                            source = source,
-                        )
-                    }
-                } else {
-                    null
-                }
-            }
-
-            "birdeye.so", "www.birdeye.so" -> {
-                if (segments.size >= 2 && segments[0].equals("token", ignoreCase = true)) {
-                    val chain = query["chain"]?.trim()?.lowercase()
-                    if (chain != null && chain != "solana") {
-                        return GateTarget.Unsupported(
-                            rawInput = originalInput,
-                            reason = "Birdeye link targets non-Solana chain '$chain'.",
-                            originalUrl = urlStr,
-                            source = source,
-                        )
-                    }
-                    val mint = decodeSegment(segments[1])
-                    if (isValidSolanaPublicKey(mint)) {
-                        GateTarget.TokenInspection(
-                            mint = mint,
-                            cluster = SolanaCluster.MAINNET_BETA,
-                            rawInput = originalInput,
-                            originalUrl = urlStr,
-                            sourcePlatform = "birdeye.so",
-                            source = source,
-                        )
-                    } else {
-                        GateTarget.Unsupported(
-                            rawInput = originalInput,
-                            reason = "Birdeye link does not contain a valid Solana token mint.",
-                            originalUrl = urlStr,
-                            source = source,
-                        )
-                    }
-                } else {
-                    null
-                }
-            }
-
-            "jup.ag", "www.jup.ag" -> {
+            "solscan.io" -> {
                 val first = segments.firstOrNull()?.lowercase()
-                when (first) {
-                    "tokens" -> {
-                        val mint = segments.getOrNull(1)?.let(::decodeSegment)
-                        if (mint != null && isValidSolanaPublicKey(mint)) {
+                when {
+                    segments.size >= 2 && first == "token" -> {
+                        val mint = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(mint)) {
                             GateTarget.TokenInspection(
                                 mint = mint,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 originalUrl = urlStr,
-                                sourcePlatform = "jup.ag",
+                                sourcePlatform = "solscan.io",
                                 source = source,
+                                verifyAccountType = false,
                             )
                         } else {
                             GateTarget.Unsupported(
                                 rawInput = originalInput,
-                                reason = "Jupiter token link does not contain a valid Solana mint.",
+                                reason = "Solscan link does not contain a valid Solana token mint.",
                                 originalUrl = urlStr,
                                 source = source,
                             )
                         }
                     }
 
-                    "swap" -> {
-                        val mint = extractJupiterSwapMint(segments.drop(1), query)
-                        if (mint != null) {
+                    segments.size >= 2 && first == "account" -> {
+                        val address = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(address)) {
                             GateTarget.TokenInspection(
-                                mint = mint,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                mint = address,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 originalUrl = urlStr,
-                                sourcePlatform = "jup.ag",
+                                sourcePlatform = "solscan.io",
                                 source = source,
+                                verifyAccountType = true,
                             )
                         } else {
                             GateTarget.Unsupported(
                                 rawInput = originalInput,
-                                reason = "Could not extract a Solana mint address from this Jupiter swap link.",
+                                reason = "Solscan account link does not contain a valid Solana address.",
                                 originalUrl = urlStr,
                                 source = source,
                             )
@@ -547,7 +570,140 @@ object GateIntentParser {
                 }
             }
 
-            "geckoterminal.com", "www.geckoterminal.com" -> {
+            "birdeye.so" -> {
+                val chain = queryValue(query, "chain")?.trim()?.lowercase()
+                when {
+                    segments.size >= 2 && segments[0].equals("token", ignoreCase = true) -> {
+                        if (chain != null && chain != "solana") {
+                            return GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Birdeye link targets non-Solana chain '$chain'.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                        val mint = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "birdeye.so",
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Birdeye link does not contain a valid Solana token mint.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    segments.size >= 3 && segments[1].equals("token", ignoreCase = true) -> {
+                        val pathChain = segments[0].lowercase()
+                        if (pathChain != "solana") {
+                            return GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Birdeye link targets non-Solana chain '$pathChain'.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                        if (chain != null && chain != "solana") {
+                            return GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Birdeye link targets non-Solana chain '$chain'.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                        val mint = decodeSegment(segments[2])
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "birdeye.so",
+                                source = source,
+                            )
+                        } else {
+                            GateTarget.Unsupported(
+                                rawInput = originalInput,
+                                reason = "Birdeye link does not contain a valid Solana token mint.",
+                                originalUrl = urlStr,
+                                source = source,
+                            )
+                        }
+                    }
+
+                    else -> null
+                }
+            }
+
+            "jup.ag" -> {
+                val first = segments.firstOrNull()?.lowercase()
+                when (first) {
+                    "tokens", "token" -> {
+                        if (segments.size < 2) {
+                            null
+                        } else {
+                            val mint = decodeSegment(segments[1])
+                            if (isValidSolanaPublicKey(mint)) {
+                                GateTarget.TokenInspection(
+                                    mint = mint,
+                                    cluster = cluster,
+                                    rawInput = originalInput,
+                                    originalUrl = urlStr,
+                                    sourcePlatform = "jup.ag",
+                                    source = source,
+                                )
+                            } else {
+                                GateTarget.Unsupported(
+                                    rawInput = originalInput,
+                                    reason = "Jupiter token link does not contain a valid Solana mint.",
+                                    originalUrl = urlStr,
+                                    source = source,
+                                )
+                            }
+                        }
+                    }
+
+                    "swap" -> {
+                        val hasSwapArgs = segments.size >= 2 ||
+                            listOf("buy", "sell", "inputMint", "outputMint").any { queryValue(query, it) != null }
+                        if (!hasSwapArgs) {
+                            null
+                        } else {
+                            val mint = extractJupiterSwapMint(segments.drop(1), query)
+                            if (mint != null) {
+                                GateTarget.TokenInspection(
+                                    mint = mint,
+                                    cluster = cluster,
+                                    rawInput = originalInput,
+                                    originalUrl = urlStr,
+                                    sourcePlatform = "jup.ag",
+                                    source = source,
+                                )
+                            } else {
+                                GateTarget.Unsupported(
+                                    rawInput = originalInput,
+                                    reason = "Could not extract a Solana mint address from this Jupiter swap link.",
+                                    originalUrl = urlStr,
+                                    source = source,
+                                )
+                            }
+                        }
+                    }
+
+                    else -> null
+                }
+            }
+
+            "geckoterminal.com" -> {
                 if (segments.size >= 3 && segments[0].equals("solana", ignoreCase = true)) {
                     val kind = segments[1].lowercase()
                     val addr = decodeSegment(segments[2])
@@ -556,7 +712,7 @@ object GateIntentParser {
                             if (isValidSolanaPublicKey(addr)) {
                                 GateTarget.TokenInspection(
                                     mint = addr,
-                                    cluster = SolanaCluster.MAINNET_BETA,
+                                    cluster = cluster,
                                     rawInput = originalInput,
                                     originalUrl = urlStr,
                                     sourcePlatform = "geckoterminal.com",
@@ -578,7 +734,7 @@ object GateIntentParser {
                                     dex = "geckoterminal",
                                     poolAddress = addr,
                                     originalUrl = urlStr,
-                                    cluster = SolanaCluster.MAINNET_BETA,
+                                    cluster = cluster,
                                     rawInput = originalInput,
                                     source = source,
                                 )
@@ -599,7 +755,7 @@ object GateIntentParser {
                 }
             }
 
-            "gmgn.ai", "www.gmgn.ai" -> {
+            "gmgn.ai" -> {
                 if (segments.size >= 3 && segments[1].equals("token", ignoreCase = true)) {
                     val chain = segments[0].lowercase()
                     if (chain != "sol" && chain != "solana") {
@@ -620,7 +776,7 @@ object GateIntentParser {
                     if (mint != null) {
                         GateTarget.TokenInspection(
                             mint = mint,
-                            cluster = SolanaCluster.MAINNET_BETA,
+                            cluster = cluster,
                             rawInput = originalInput,
                             originalUrl = urlStr,
                             sourcePlatform = "gmgn.ai",
@@ -639,16 +795,21 @@ object GateIntentParser {
                 }
             }
 
-            "raydium.io", "www.raydium.io", "v3.raydium.io" -> {
+            "raydium.io", "v3.raydium.io" -> {
                 val first = segments.firstOrNull()?.lowercase()
-                val poolIdQuery = query["pool_id"] ?: query["poolId"]
-                val tokenQuery = query["token"]
+                val isPoolSection = first == "pools" || first == "liquidity-pools" || first == "clmm"
+                val poolIdQuery = queryValue(query, "pool_id")
+                    ?: queryValue(query, "poolId")
+                    ?: queryValue(query, "amm_id")
+                    ?: queryValue(query, "ammId")
+                    ?: if (isPoolSection) queryValue(query, "id") else null
+                val tokenQuery = queryValue(query, "token")
                 val swapMint = extractRaydiumSwapMint(query)
 
                 when {
                     swapMint != null -> GateTarget.TokenInspection(
                         mint = swapMint,
-                        cluster = SolanaCluster.MAINNET_BETA,
+                        cluster = cluster,
                         rawInput = originalInput,
                         originalUrl = urlStr,
                         sourcePlatform = "raydium.io",
@@ -657,7 +818,7 @@ object GateIntentParser {
 
                     tokenQuery != null && isValidSolanaPublicKey(tokenQuery) -> GateTarget.TokenInspection(
                         mint = tokenQuery,
-                        cluster = SolanaCluster.MAINNET_BETA,
+                        cluster = cluster,
                         rawInput = originalInput,
                         originalUrl = urlStr,
                         sourcePlatform = "raydium.io",
@@ -668,7 +829,7 @@ object GateIntentParser {
                         dex = "raydium",
                         poolAddress = poolIdQuery,
                         originalUrl = urlStr,
-                        cluster = SolanaCluster.MAINNET_BETA,
+                        cluster = cluster,
                         rawInput = originalInput,
                         source = source,
                     )
@@ -680,7 +841,7 @@ object GateIntentParser {
                                 dex = "raydium",
                                 poolAddress = poolAddr,
                                 originalUrl = urlStr,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 source = source,
                             )
@@ -694,17 +855,35 @@ object GateIntentParser {
                         }
                     }
 
+                    (first == "liquidity-pools" || first == "clmm") && segments.size >= 2 -> {
+                        val pathPoolAddr = segments.drop(1)
+                            .map(::decodeSegment)
+                            .firstOrNull(::isValidSolanaPublicKey)
+                        if (pathPoolAddr != null) {
+                            GateTarget.PoolUrlTarget(
+                                dex = "raydium",
+                                poolAddress = pathPoolAddr,
+                                originalUrl = urlStr,
+                                cluster = cluster,
+                                rawInput = originalInput,
+                                source = source,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+
                     else -> null
                 }
             }
 
-            "rugcheck.xyz", "www.rugcheck.xyz" -> {
+            "rugcheck.xyz" -> {
                 if (segments.size >= 2 && segments[0].equals("tokens", ignoreCase = true)) {
                     val mint = decodeSegment(segments[1])
                     if (isValidSolanaPublicKey(mint)) {
                         GateTarget.TokenInspection(
                             mint = mint,
-                            cluster = SolanaCluster.MAINNET_BETA,
+                            cluster = cluster,
                             rawInput = originalInput,
                             originalUrl = urlStr,
                             sourcePlatform = "rugcheck.xyz",
@@ -723,72 +902,47 @@ object GateIntentParser {
                 }
             }
 
-            "explorer.solana.com", "www.explorer.solana.com" -> {
+            "explorer.solana.com" -> {
                 val first = segments.firstOrNull()?.lowercase()
-                if (segments.size >= 2 && (first == "address" || first == "token")) {
-                    val addr = decodeSegment(segments[1])
-                    if (isValidSolanaPublicKey(addr)) {
-                        val cluster = parseCluster(query["cluster"], default = SolanaCluster.MAINNET_BETA)
-                        GateTarget.TokenInspection(
-                            mint = addr,
-                            cluster = cluster,
-                            rawInput = originalInput,
-                            originalUrl = urlStr,
-                            sourcePlatform = "explorer.solana.com",
-                            source = source,
-                        )
-                    } else {
-                        GateTarget.Unsupported(
-                            rawInput = originalInput,
-                            reason = "Solana Explorer link does not contain a valid Solana address.",
-                            originalUrl = urlStr,
-                            source = source,
-                        )
-                    }
-                } else {
-                    null
-                }
-            }
-
-            "axiom.trade", "www.axiom.trade" -> {
-                val first = segments.firstOrNull()?.lowercase()
-                when (first) {
-                    "meme" -> {
-                        val addr = segments.getOrNull(1)?.let(::decodeSegment)
-                        if (addr != null && isValidSolanaPublicKey(addr)) {
-                            GateTarget.PoolUrlTarget(
-                                dex = "axiom",
-                                poolAddress = addr,
-                                originalUrl = urlStr,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                when {
+                    segments.size >= 2 && first == "token" -> {
+                        val mint = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(mint)) {
+                            GateTarget.TokenInspection(
+                                mint = mint,
+                                cluster = cluster,
                                 rawInput = originalInput,
+                                originalUrl = urlStr,
+                                sourcePlatform = "explorer.solana.com",
                                 source = source,
+                                verifyAccountType = false,
                             )
                         } else {
                             GateTarget.Unsupported(
                                 rawInput = originalInput,
-                                reason = "Axiom link does not contain a valid Solana pool or token address.",
+                                reason = "Solana Explorer link does not contain a valid Solana address.",
                                 originalUrl = urlStr,
                                 source = source,
                             )
                         }
                     }
 
-                    "t", "token" -> {
-                        val mint = segments.getOrNull(1)?.let(::decodeSegment)
-                        if (mint != null && isValidSolanaPublicKey(mint)) {
+                    segments.size >= 2 && first == "address" -> {
+                        val addr = decodeSegment(segments[1])
+                        if (isValidSolanaPublicKey(addr)) {
                             GateTarget.TokenInspection(
-                                mint = mint,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                mint = addr,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 originalUrl = urlStr,
-                                sourcePlatform = "axiom.trade",
+                                sourcePlatform = "explorer.solana.com",
                                 source = source,
+                                verifyAccountType = true,
                             )
                         } else {
                             GateTarget.Unsupported(
                                 rawInput = originalInput,
-                                reason = "Axiom link does not contain a valid Solana token mint.",
+                                reason = "Solana Explorer link does not contain a valid Solana address.",
                                 originalUrl = urlStr,
                                 source = source,
                             )
@@ -799,7 +953,64 @@ object GateIntentParser {
                 }
             }
 
-            "photon-sol.tinyastro.io", "www.photon-sol.tinyastro.io" -> {
+            "axiom.trade" -> {
+                val first = segments.firstOrNull()?.lowercase()
+                when (first) {
+                    "meme" -> {
+                        if (segments.size < 2) {
+                            null
+                        } else {
+                            val addr = decodeSegment(segments[1])
+                            if (isValidSolanaPublicKey(addr)) {
+                                GateTarget.PoolUrlTarget(
+                                    dex = "axiom",
+                                    poolAddress = addr,
+                                    originalUrl = urlStr,
+                                    cluster = cluster,
+                                    rawInput = originalInput,
+                                    source = source,
+                                )
+                            } else {
+                                GateTarget.Unsupported(
+                                    rawInput = originalInput,
+                                    reason = "Axiom link does not contain a valid Solana pool or token address.",
+                                    originalUrl = urlStr,
+                                    source = source,
+                                )
+                            }
+                        }
+                    }
+
+                    "t", "token" -> {
+                        if (segments.size < 2) {
+                            null
+                        } else {
+                            val mint = decodeSegment(segments[1])
+                            if (isValidSolanaPublicKey(mint)) {
+                                GateTarget.TokenInspection(
+                                    mint = mint,
+                                    cluster = cluster,
+                                    rawInput = originalInput,
+                                    originalUrl = urlStr,
+                                    sourcePlatform = "axiom.trade",
+                                    source = source,
+                                )
+                            } else {
+                                GateTarget.Unsupported(
+                                    rawInput = originalInput,
+                                    reason = "Axiom link does not contain a valid Solana token mint.",
+                                    originalUrl = urlStr,
+                                    source = source,
+                                )
+                            }
+                        }
+                    }
+
+                    else -> null
+                }
+            }
+
+            "photon-sol.tinyastro.io" -> {
                 val lpIdx = segments.indexOfFirst { it.equals("lp", ignoreCase = true) }
                 val tokenIdx = segments.indexOfFirst { it.equals("token", ignoreCase = true) }
                 val refIdx = segments.indexOfFirst { it.equals("r", ignoreCase = true) }
@@ -811,7 +1022,7 @@ object GateIntentParser {
                                 dex = "photon",
                                 poolAddress = poolAddr,
                                 originalUrl = urlStr,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 source = source,
                             )
@@ -830,7 +1041,7 @@ object GateIntentParser {
                         if (isValidSolanaPublicKey(mint)) {
                             GateTarget.TokenInspection(
                                 mint = mint,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 originalUrl = urlStr,
                                 sourcePlatform = "photon-sol.tinyastro.io",
@@ -851,7 +1062,7 @@ object GateIntentParser {
                         if (isValidSolanaPublicKey(mint)) {
                             GateTarget.TokenInspection(
                                 mint = mint,
-                                cluster = SolanaCluster.MAINNET_BETA,
+                                cluster = cluster,
                                 rawInput = originalInput,
                                 originalUrl = urlStr,
                                 sourcePlatform = "photon-sol.tinyastro.io",
@@ -869,6 +1080,9 @@ object GateIntentParser {
             else -> null
         }
     }
+
+    private fun queryValue(query: Map<String, String>, key: String): String? =
+        query[key] ?: query.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
 
     private fun buildWebsiteCheckTarget(
         urlStr: String,
@@ -890,8 +1104,8 @@ object GateIntentParser {
     }
 
     private fun extractRaydiumSwapMint(query: Map<String, String>): String? {
-        val outputParam = query["outputMint"] ?: query["outputCurrency"]
-        val inputParam = query["inputMint"] ?: query["inputCurrency"]
+        val outputParam = queryValue(query, "outputMint") ?: queryValue(query, "outputCurrency")
+        val inputParam = queryValue(query, "inputMint") ?: queryValue(query, "inputCurrency")
         val candidates = listOfNotNull(outputParam, inputParam)
             .map { it.trim() }
             .filter { isValidSolanaPublicKey(it) }
@@ -904,8 +1118,8 @@ object GateIntentParser {
         query: Map<String, String>,
     ): String? {
         // Handle query-based Jupiter swap URLs (e.g., ?sell=...&buy=<mint>)
-        val buyParam = query["buy"] ?: query["outputMint"]
-        val sellParam = query["sell"] ?: query["inputMint"]
+        val buyParam = queryValue(query, "buy") ?: queryValue(query, "outputMint")
+        val sellParam = queryValue(query, "sell") ?: queryValue(query, "inputMint")
         val queryCandidates = listOfNotNull(buyParam, sellParam).filter { isValidSolanaPublicKey(it) }
         if (queryCandidates.isNotEmpty()) {
             return queryCandidates.firstOrNull { it !in COMMON_QUOTE_MINTS } ?: queryCandidates.first()

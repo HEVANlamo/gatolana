@@ -7,6 +7,8 @@ import app.gatolana.mobile.data.MarketQualityInfo
 import app.gatolana.mobile.data.PermissionItem
 import app.gatolana.mobile.data.ProxyApiClient
 import app.gatolana.mobile.data.RiskSeverity
+import app.gatolana.mobile.data.SeekerVerifyResponse
+import app.gatolana.mobile.data.SgtVerificationStatus
 import app.gatolana.mobile.data.SolanaAccountInfo
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SolanaRpcClient
@@ -16,6 +18,7 @@ import app.gatolana.mobile.solana.token2022.Token2022Inspector
 import app.gatolana.mobile.wallet.IndependentVerificationGate
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import java.math.BigDecimal
+import java.math.BigInteger
 
 enum class ExposureKind {
     SPL_DELEGATE,
@@ -81,7 +84,10 @@ data class WalletExposureItem(
     val priceUnavailableReason: String?,
     val existingMintPermissions: List<PermissionItem> = emptyList(),
     val isToken2022: Boolean,
-)
+) {
+    val isOfficialSkr: Boolean
+        get() = mint == WalletExposureScanner.OFFICIAL_SKR_MINT
+}
 
 data class WalletTokenHolding(
     val tokenAccountAddress: String,
@@ -104,7 +110,10 @@ data class WalletTokenHolding(
     val isToken2022: Boolean,
     val canRevoke: Boolean,
     val isPriceUnavailable: Boolean,
-)
+) {
+    val isOfficialSkr: Boolean
+        get() = mint == WalletExposureScanner.OFFICIAL_SKR_MINT
+}
 
 data class WalletExposureSummary(
     val cluster: SolanaCluster,
@@ -123,6 +132,17 @@ data class WalletExposureSummary(
     val exposedItems: List<WalletExposureItem>,
     val attribution: CoinGeckoAttribution,
     val dataTier: String? = null,
+    val skrHolding: WalletTokenHolding? = holdings.firstOrNull { it.mint == WalletExposureScanner.OFFICIAL_SKR_MINT },
+    val skrBalanceUi: String? = skrHolding?.balanceUi,
+    val skrUsdValue: Double? = skrHolding?.balanceUsd,
+    val skrExposedUsd: Double? = when {
+        skrHolding == null -> null
+        !skrHolding.delegateAddress.isNullOrBlank() || skrHolding.hasPermanentDelegate -> skrHolding.balanceExposedUsd
+        else -> 0.0
+    },
+    val skrHasActiveDelegate: Boolean = skrHolding?.let {
+        !it.delegateAddress.isNullOrBlank() || it.hasPermanentDelegate
+    } ?: false,
 )
 
 /**
@@ -142,6 +162,36 @@ class WalletExposureScanner(
         const val ACCOUNT_STATE_INITIALIZED = 1
         const val ACCOUNT_STATE_FROZEN = 2
         const val PRICE_UNAVAILABLE_LABEL = "Price unavailable"
+        const val OFFICIAL_SKR_MINT = FakeTokenDetector.OFFICIAL_SKR_MINT
+        const val OFFICIAL_SKR_DECIMALS = FakeTokenDetector.OFFICIAL_SKR_DECIMALS
+        const val OFFICIAL_SGT_GROUP_ADDRESS = FakeTokenDetector.OFFICIAL_SGT_GROUP_ADDRESS
+        const val HARDWARE_ORIGIN_LABEL = "Not verifiable via RPC"
+
+        /**
+         * Resolves the 4-state Seeker Genesis Token (SGT) verification status honestly against
+         * [OFFICIAL_SGT_GROUP_ADDRESS]. Never marks unverified, mismatched-group, or missing-mint
+         * payloads as [SgtVerificationStatus.VERIFIED].
+         */
+        fun resolveSgtVerificationStatus(
+            verification: SeekerVerifyResponse?,
+            mainnetDataUnavailable: Boolean = false,
+            hasVerificationError: Boolean = false,
+        ): SgtVerificationStatus = when {
+            mainnetDataUnavailable -> SgtVerificationStatus.MAINNET_DATA_UNAVAILABLE
+            hasVerificationError -> SgtVerificationStatus.UNABLE_TO_VERIFY
+            verification == null || !verification.ok -> SgtVerificationStatus.UNABLE_TO_VERIFY
+            verification.sgtGroupAddress.trim() != OFFICIAL_SGT_GROUP_ADDRESS -> SgtVerificationStatus.UNABLE_TO_VERIFY
+            verification.ownsValidSgt && !verification.sgtMint.isNullOrBlank() -> SgtVerificationStatus.VERIFIED
+            verification.ownsValidSgt -> SgtVerificationStatus.UNABLE_TO_VERIFY
+            else -> SgtVerificationStatus.NO_SGT_FOUND
+        }
+
+        fun sgtStatusDisplayLabel(status: SgtVerificationStatus): String = when (status) {
+            SgtVerificationStatus.VERIFIED -> "Verified"
+            SgtVerificationStatus.NO_SGT_FOUND -> "No SGT found"
+            SgtVerificationStatus.UNABLE_TO_VERIFY -> "Unable to verify"
+            SgtVerificationStatus.MAINNET_DATA_UNAVAILABLE -> "Mainnet data unavailable"
+        }
 
         /**
          * Decodes the 165-byte SPL Token / Token-2022 Token Account layout:
@@ -222,6 +272,15 @@ class WalletExposureScanner(
             if (rawAmount == 0UL) return 0.0
             val ui = BigDecimal(rawAmount.toString()).movePointLeft(decimals.coerceIn(0, 18))
             return ui.multiply(BigDecimal.valueOf(priceUsd)).toDouble()
+        }
+
+        private fun formatBigIntegerUnits(rawAmount: BigInteger, decimals: Int): String {
+            if (rawAmount == BigInteger.ZERO) return "0"
+            if (decimals <= 0) return rawAmount.toString()
+            return BigDecimal(rawAmount)
+                .movePointLeft(decimals.coerceIn(0, 18))
+                .stripTrailingZeros()
+                .toPlainString()
         }
     }
 
@@ -318,12 +377,15 @@ class WalletExposureScanner(
 
         for (acc in decodedAccounts) {
             val mintMeta = inspectedMints[acc.mint]
-            val decimals = mintMeta?.decimals ?: 6
+            val canonical = FakeTokenDetector.canonicalForMint(acc.mint)
+            val decimals = mintMeta?.decimals ?: canonical?.decimals ?: 6
             val market = marketByMint[acc.mint]
             val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
-            val symbol = market?.symbol?.takeIf { it.isNotBlank() }
-                ?: acc.mint.take(6)
+            val resolvedItemSymbol = market?.symbol?.takeIf { it.isNotBlank() }
+                ?: canonical?.symbol
+            val symbol = resolvedItemSymbol ?: acc.mint.take(6)
             val name = market?.name?.takeIf { it.isNotBlank() }
+                ?: canonical?.name
             val balanceUi = IndependentVerificationGate.formatUnits(acc.amount, decimals)
             val balanceUsd = computeAmountUsd(acc.amount, decimals, priceUsd)
 
@@ -373,7 +435,7 @@ class WalletExposureScanner(
                         owner = acc.owner,
                         tokenProgramId = acc.tokenProgramId,
                         mint = acc.mint,
-                        symbol = market?.symbol?.takeIf { it.isNotBlank() },
+                        symbol = resolvedItemSymbol,
                         name = name,
                         decimals = decimals,
                         kind = ExposureKind.SPL_DELEGATE,
@@ -409,7 +471,7 @@ class WalletExposureScanner(
                         owner = acc.owner,
                         tokenProgramId = acc.tokenProgramId,
                         mint = acc.mint,
-                        symbol = market?.symbol?.takeIf { it.isNotBlank() },
+                        symbol = resolvedItemSymbol,
                         name = name,
                         decimals = decimals,
                         kind = ExposureKind.PERMANENT_DELEGATE,
@@ -485,6 +547,33 @@ class WalletExposureScanner(
                 .thenByDescending { it.balanceUsd ?: -1.0 },
         )
 
+        val skrHoldings = sortedHoldings.filter { it.mint == OFFICIAL_SKR_MINT }
+        val primarySkrHolding = skrHoldings.firstOrNull()
+        val skrHasActiveDelegate = skrHoldings.any { !it.delegateAddress.isNullOrBlank() || it.hasPermanentDelegate }
+        val skrBalanceUi = when {
+            skrHoldings.isEmpty() -> null
+            skrHoldings.size == 1 -> primarySkrHolding?.balanceUi
+            else -> {
+                val totalSkrRaw = skrHoldings.fold(BigInteger.ZERO) { accRaw, holding ->
+                    accRaw.add(BigInteger(holding.balanceRaw.toString()))
+                }
+                formatBigIntegerUnits(totalSkrRaw, primarySkrHolding?.decimals ?: OFFICIAL_SKR_DECIMALS)
+            }
+        }
+        val skrUsdValue = when {
+            skrHoldings.isEmpty() -> null
+            skrHoldings.size == 1 -> primarySkrHolding?.balanceUsd
+            skrHoldings.any { it.balanceRaw > 0UL && it.balanceUsd == null } -> null
+            else -> skrHoldings.mapNotNull { it.balanceUsd }.takeIf { it.isNotEmpty() }?.sum()
+        }
+        val delegatedSkrHoldings = skrHoldings.filter { !it.delegateAddress.isNullOrBlank() || it.hasPermanentDelegate }
+        val skrExposedUsd = when {
+            skrHoldings.isEmpty() -> null
+            !skrHasActiveDelegate -> 0.0
+            delegatedSkrHoldings.any { it.balanceExposedUsd == null } -> null
+            else -> delegatedSkrHoldings.sumOf { it.balanceExposedUsd ?: 0.0 }
+        }
+
         val totalActiveDelegates = splDelegateCount + permanentDelegateCount
         return WalletExposureSummary(
             cluster = cluster,
@@ -507,6 +596,11 @@ class WalletExposureScanner(
             exposedItems = sortedExposed,
             attribution = attribution,
             dataTier = dataTier,
+            skrHolding = primarySkrHolding,
+            skrBalanceUi = skrBalanceUi,
+            skrUsdValue = skrUsdValue,
+            skrExposedUsd = skrExposedUsd,
+            skrHasActiveDelegate = skrHasActiveDelegate,
         )
     }
 

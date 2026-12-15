@@ -1,18 +1,20 @@
 /**
- * Privacy-first hostname-only domain classification service for Gatolana v2.1.
+ * Privacy-first hostname-only domain classification service for Gatolana v2.2.0.
  *
  * Strict privacy guarantees:
  *   - Accepts ONLY bare hostnames (e.g., `jup.ag`, `jupiter-rewards.example`).
  *   - Rejects ANY input containing URL schemes (`://`), paths (`/` or `\`),
  *     query strings (`?`), fragments (`#`), userinfo (`@`), or encoded path/query
- *     delimiters with `PrivacyHostOnlyError` (`HTTP 400 PRIVACY_HOST_ONLY`).
+ *     delimiters with `DomainGuardError('PRIVACY_HOST_ONLY', ...)` (`HTTP 400`).
  *   - Never echoes or logs rejected full URLs in error responses.
  *
- * Honest 4-label taxonomy (docs/V2_1_IMPLEMENTATION_PLAN.md P0.5):
+ * Honest 4-label taxonomy aligned with Android `LocalDomainAnalyzer`:
  *   - KNOWN_DOMAIN : Recognized Solana ecosystem domain (never equated to "safe").
- *   - UNKNOWN      : Unrecognized domain without impersonation or bait triggers.
- *   - SUSPICIOUS   : Resembles a recognized domain, uses Punycode/homoglyphs,
- *                    uses Web3 bait keywords, or uses a raw IP literal.
+ *   - UNKNOWN      : Unrecognized domain without multi-signal impersonation or bait triggers.
+ *   - SUSPICIOUS   : Resembles a recognized domain, combines Seeker/SKR wording with
+ *                    claim/airdrop lure terms (never on a single word alone), uses
+ *                    Punycode/homoglyphs, uses high-risk credential/drainer wording,
+ *                    or uses a raw IP literal.
  *   - BLOCKLISTED  : Matches a known phishing or malicious blocklist entry.
  */
 
@@ -128,6 +130,36 @@ const BLOCKLISTED_DOMAINS: readonly BlocklistedDomainEntry[] = [
     resemblesDomain: null,
   },
   {
+    domain: 'drainer-demo.example',
+    reason: 'Hostname matches a known wallet-drainer demo blocklist entry.',
+    resemblesDomain: null,
+  },
+  {
+    domain: 'solana-drainer-demo.invalid',
+    reason: 'Hostname matches a known wallet-drainer demo blocklist entry.',
+    resemblesDomain: 'solana.com',
+  },
+  {
+    domain: 'phishing-demo.invalid',
+    reason: 'Hostname matches a known phishing demo blocklist entry.',
+    resemblesDomain: null,
+  },
+  {
+    domain: 'phantom-seed-verify.invalid',
+    reason: 'Hostname matches a known phishing demo blocklist entry impersonating Phantom.',
+    resemblesDomain: 'phantom.app',
+  },
+  {
+    domain: 'solflare-restore-seed.invalid',
+    reason: 'Hostname matches a known phishing demo blocklist entry impersonating Solflare.',
+    resemblesDomain: 'solflare.com',
+  },
+  {
+    domain: 'jup-claim-drainer.invalid',
+    reason: 'Hostname matches a known phishing demo blocklist entry impersonating jup.ag.',
+    resemblesDomain: 'jup.ag',
+  },
+  {
     domain: 'claim-jup-airdrop.com',
     reason: 'Hostname is on the Gatolana phishing blocklist (impersonates jup.ag).',
     resemblesDomain: 'jup.ag',
@@ -185,12 +217,14 @@ const PROTECTED_BRAND_RULES: readonly ProtectedBrandRule[] = [
   { tokens: ['solana'], officialDomain: 'solana.com', brand: 'Solana' },
 ];
 
-const BAIT_KEYWORDS: readonly string[] = [
-  'airdrop',
-  'claim',
-  'reward',
-  'rewards',
-  'giveaway',
+/**
+ * Multi-signal Seeker / SKR ecosystem lure terms.
+ * Never flag a domain as SUSPICIOUS on a single token alone (e.g. `job-seeker.example`
+ * or `skr-tracker.example` stay `UNKNOWN`); require pairing with claim/airdrop/lure terms.
+ */
+const SEEKER_ECOSYSTEM_TOKENS: readonly string[] = ['seeker', 'skr'];
+
+const HIGH_RISK_CREDENTIAL_KEYWORDS: readonly string[] = [
   'drainer',
   'rectify',
   'seedphrase',
@@ -199,6 +233,18 @@ const BAIT_KEYWORDS: readonly string[] = [
   'verify-wallet',
   'sync-wallet',
   'connect-wallet',
+];
+
+const SOFT_BAIT_KEYWORDS: readonly string[] = [
+  'airdrop',
+  'claim',
+  'reward',
+  'rewards',
+  'giveaway',
+  'bonus',
+  'eligibility',
+  'allocation',
+  'presale',
   'free-mint',
   'bonus-sol',
 ];
@@ -371,12 +417,24 @@ function levenshteinDistance(a: string, b: string): number {
   return prev[b.length]!;
 }
 
+function stripLeadingWww(host: string): string {
+  const labels = host.split('.');
+  if (labels.length >= 3 && labels[0] === 'www') {
+    return labels.slice(1).join('.');
+  }
+  return host;
+}
+
 function matchKnownDomain(host: string): KnownDomainEntry | null {
+  const normalized = stripLeadingWww(host);
   for (const entry of KNOWN_SOLANA_DOMAINS) {
-    if (host === entry.domain) {
+    if (host === entry.domain || normalized === entry.domain) {
       return entry;
     }
-    if (entry.allowSubdomains && host.endsWith(`.${entry.domain}`)) {
+    if (
+      entry.allowSubdomains &&
+      (host.endsWith(`.${entry.domain}`) || normalized.endsWith(`.${entry.domain}`))
+    ) {
       return entry;
     }
   }
@@ -384,8 +442,14 @@ function matchKnownDomain(host: string): KnownDomainEntry | null {
 }
 
 function matchBlocklistedDomain(host: string): BlocklistedDomainEntry | null {
+  const normalized = stripLeadingWww(host);
   for (const entry of BLOCKLISTED_DOMAINS) {
-    if (host === entry.domain || host.endsWith(`.${entry.domain}`)) {
+    if (
+      host === entry.domain ||
+      normalized === entry.domain ||
+      host.endsWith(`.${entry.domain}`) ||
+      normalized.endsWith(`.${entry.domain}`)
+    ) {
       return entry;
     }
   }
@@ -516,21 +580,48 @@ function findLookalikeMatch(host: string): {
   return null;
 }
 
-function findBaitKeywords(host: string): string[] {
-  const normalized = normalizeConfusables(host);
-  const tokens = new Set(tokenizeHost(normalized));
-  const matched: string[] = [];
+interface KeywordSignals {
+  seekerTokens: string[];
+  highRiskKeywords: string[];
+  softBaitKeywords: string[];
+}
 
-  for (const kw of BAIT_KEYWORDS) {
-    if (kw.includes('-')) {
-      if (normalized.includes(kw)) {
-        matched.push(kw);
-      }
-    } else if (tokens.has(kw)) {
-      matched.push(kw);
+function findKeywordSignals(host: string): KeywordSignals {
+  const canonical = stripLeadingWww(host);
+  const normalized = normalizeConfusables(canonical);
+  const tokens = new Set(tokenizeHost(normalized));
+  const leetTokens = new Set(tokenizeHost(normalizeLeet(canonical)));
+
+  const seekerTokens: string[] = [];
+  for (const kw of SEEKER_ECOSYSTEM_TOKENS) {
+    if (tokens.has(kw) || leetTokens.has(kw)) {
+      seekerTokens.push(kw);
     }
   }
-  return matched;
+
+  const highRiskKeywords: string[] = [];
+  for (const kw of HIGH_RISK_CREDENTIAL_KEYWORDS) {
+    if (kw.includes('-')) {
+      if (normalized.includes(kw)) {
+        highRiskKeywords.push(kw);
+      }
+    } else if (tokens.has(kw)) {
+      highRiskKeywords.push(kw);
+    }
+  }
+
+  const softBaitKeywords: string[] = [];
+  for (const kw of SOFT_BAIT_KEYWORDS) {
+    if (kw.includes('-')) {
+      if (normalized.includes(kw)) {
+        softBaitKeywords.push(kw);
+      }
+    } else if (tokens.has(kw)) {
+      softBaitKeywords.push(kw);
+    }
+  }
+
+  return { seekerTokens, highRiskKeywords, softBaitKeywords };
 }
 
 export function evaluateDomainGuard(
@@ -538,6 +629,7 @@ export function evaluateDomainGuard(
   now: () => Date = () => new Date()
 ): DomainGuardResult {
   const host = validateBareHostname(rawHost);
+  const canonicalHost = stripLeadingWww(host);
   const checkedAtIso = now().toISOString();
 
   // 1. Blocklist check (highest severity)
@@ -580,38 +672,63 @@ export function evaluateDomainGuard(
     };
   }
 
-  // 3. Suspicious heuristics (lookalike, punycode, non-ASCII, IP literal, Web3 bait terms)
+  // 3. Suspicious heuristics (lookalike, punycode, non-ASCII, IP literal, multi-signal Seeker/SKR & bait terms)
   const reasons: string[] = [];
   let resemblesDomain: string | null = null;
 
-  const lookalike = findLookalikeMatch(host);
+  const lookalike = findLookalikeMatch(canonicalHost);
   if (lookalike) {
     resemblesDomain = lookalike.officialDomain;
     reasons.push(lookalike.reason);
   }
 
-  if (host.split('.').some((label) => label.startsWith('xn--'))) {
+  if (canonicalHost.split('.').some((label) => label.startsWith('xn--'))) {
     reasons.push(
       'Hostname uses Punycode (IDN) encoding; Punycode alone is not automatically malicious, but verify the domain spelling carefully.'
     );
-  } else if (NON_ASCII_RE.test(host)) {
+  } else if (NON_ASCII_RE.test(canonicalHost)) {
     reasons.push(
       'Hostname contains non-ASCII Unicode characters that may visually resemble Latin characters.'
     );
   }
 
-  if (isIpv4Literal(host)) {
+  if (isIpv4Literal(canonicalHost)) {
     reasons.push('Direct IP address host instead of a registered domain name.');
   }
 
-  const baitKeywords = findBaitKeywords(host);
-  if (baitKeywords.length > 0) {
+  const keywordSignals = findKeywordSignals(host);
+
+  if (keywordSignals.highRiskKeywords.length > 0) {
     reasons.push(
-      `Hostname contains Web3 bait keyword(s): ${baitKeywords.join(', ')}. Keywords alone do not prove phishing, so verify the source before connecting a wallet.`
+      `Hostname contains wallet-recovery or drainer wording: ${keywordSignals.highRiskKeywords.join(', ')}.`
     );
   }
 
-  const sld = getSecondLevelLabel(host);
+  // Multi-signal Seeker / SKR + claim/airdrop lure check (never triggers on a single word alone)
+  const combinedLureKeywords = [
+    ...keywordSignals.softBaitKeywords,
+    ...keywordSignals.highRiskKeywords,
+  ];
+  const isSeekerLure =
+    keywordSignals.seekerTokens.length > 0 && combinedLureKeywords.length > 0;
+  if (isSeekerLure) {
+    if (!resemblesDomain) {
+      resemblesDomain = 'solanamobile.com';
+    }
+    reasons.push(
+      `This domain combines Solana Mobile Seeker/SKR wording (${keywordSignals.seekerTokens.join(', ')}) with claim or airdrop lure terms (${combinedLureKeywords.join(', ')}).`
+    );
+  } else if (
+    keywordSignals.softBaitKeywords.length >= 2 ||
+    (keywordSignals.softBaitKeywords.length === 1 && reasons.length > 0)
+  ) {
+    // Require either 2+ lure terms or an accompanying risk signal (never flag a single soft word alone)
+    reasons.push(
+      `Hostname contains Web3 bait keyword(s): ${keywordSignals.softBaitKeywords.join(', ')}. Keywords alone do not prove phishing, so verify the source before connecting a wallet.`
+    );
+  }
+
+  const sld = getSecondLevelLabel(canonicalHost);
   if (sld.split('-').length >= 5) {
     reasons.push('Hostname uses an unusually long hyphenated pattern.');
   }

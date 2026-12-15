@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       build_release:
-        description: "Build signed ABI-split release APKs when release keystore secrets are configured"
+        description: "Build signed ABI-split + universal release APKs when release keystore secrets are configured"
         required: false
         default: true
         type: boolean
@@ -54,7 +54,7 @@ jobs:
         run: node scripts/verify-ui-no-ai-copy.mjs
 
   android-build-test-and-apk:
-    name: Android Unit Tests, APK Build & Secret Scan
+    name: Android Unit Tests, Lint, APK Build & Secret Scan
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -80,10 +80,10 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x ./gradlew
 
-      - name: Run Android unit tests & assemble debug APK
+      - name: Run Android unit tests, lintDebug & assemble debug APK
         env:
           GATOLANA_WORKER_BASE_URL: ${{ vars.GATOLANA_WORKER_BASE_URL || 'https://gatolana-worker.hiehie3829.workers.dev' }}
-        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace
 
       - name: Verify debug APK contains zero secrets
         run: node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/debug
@@ -127,7 +127,7 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/gatolana-release.jks"
           chmod 600 "$RUNNER_TEMP/gatolana-release.jks"
 
-      - name: Assemble signed ABI-split release APKs (arm64-v8a & x86_64)
+      - name: Assemble signed ABI-split + universal release APKs
         if: steps.release_check.outputs.enabled == 'true' && (github.event_name != 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.build_release == true)
         env:
           GATOLANA_WORKER_BASE_URL: ${{ vars.GATOLANA_WORKER_BASE_URL || 'https://gatolana-worker.hiehie3829.workers.dev' }}
@@ -135,7 +135,19 @@ jobs:
           GATOLANA_KEYSTORE_PASSWORD: ${{ secrets.GATOLANA_KEYSTORE_PASSWORD }}
           GATOLANA_KEY_ALIAS: ${{ secrets.GATOLANA_KEY_ALIAS }}
           GATOLANA_KEY_PASSWORD: ${{ secrets.GATOLANA_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease -PenableAbiSplits=true --stacktrace
+        run: |
+          ./gradlew assembleRelease -PenableAbiSplits=true --stacktrace
+          ./gradlew assembleRelease -PenableAbiSplits=false --stacktrace
+
+      - name: Verify signed release APKs signatures and inspect apksigner
+        if: steps.release_check.outputs.enabled == 'true' && (github.event_name != 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.build_release == true)
+        run: |
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          echo "Using apksigner: $APKSIGNER"
+          for apk in app/build/outputs/apk/release/*.apk; do
+            echo "=== Verifying $apk ==="
+            "$APKSIGNER" verify --verbose --print-certs "$apk"
+          done
 
       - name: Verify signed release APKs contain zero secrets
         if: steps.release_check.outputs.enabled == 'true' && (github.event_name != 'pull_request') && (github.event_name != 'workflow_dispatch' || inputs.build_release == true)

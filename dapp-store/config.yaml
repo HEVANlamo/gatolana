@@ -1,23 +1,26 @@
-# Solana Mobile dApp Store Publisher Configuration for Gatolana
+# Solana Mobile dApp Store Publisher Configuration for Gatolana v2.2.0 (versionCode = 4)
 # Reference: https://docs.solanamobile.com/dapp-publishing/overview
 #
 # IMPORTANT BEFORE RUNNING `dapp-store validate` OR `dapp-store create release`:
-# 1. Confirm website/URLs below match the deployed Gatolana Worker domain.
-# 2. Capture REAL screenshots on a physical Android device / Solana Seeker or Android Emulator and save them to:
-#      dapp-store/assets/screenshots/01-home-scan.png
-#      dapp-store/assets/screenshots/02-transaction-review.png
-#      dapp-store/assets/screenshots/03-technical-details.png
-#      dapp-store/assets/screenshots/04-confirmation-history.png
-#    and create a real 1200x600 feature graphic at dapp-store/assets/banner-1200x600.png.
-#    Do NOT use fabricated screenshots.
-# 3. Build a signed arm64-v8a release APK, verify Digital Asset Links SHA-256 via `apksigner`,
-#    run `node scripts/verify-ui-no-ai-copy.mjs`, and verify `0 secrets matched` with
-#    `node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/release`.
+# 1. Confirm website, privacy, terms, and support URLs below match the deployed Gatolana Worker domain.
+# 2. Verify existing icon asset at dapp-store/assets/icon-512.png (present in repository).
+# 3. Capture REAL screenshots on a physical Android device / Solana Seeker or Windows Android Emulator
+#    (PENDING_DEVICE_QA — do NOT fabricate screenshots) and save them to:
+#      dapp-store/assets/screenshots/01-browser-home.png
+#      dapp-store/assets/screenshots/02-token-review.png
+#      dapp-store/assets/screenshots/03-transaction-review.png
+#      dapp-store/assets/screenshots/04-wallet-exposure.png
+#    and place the 1200x600 feature graphic at:
+#      dapp-store/assets/banner-1200x600.png
+# 4. Build the signed arm64-v8a release APK (versionName 2.2.0, versionCode 4), verify
+#    Digital Asset Links SHA-256 via `apksigner`, run `node scripts/verify-ui-no-ai-copy.mjs`,
+#    and confirm `0 secrets matched` via `node scripts/verify-apk-no-secrets.mjs --require-apk`.
 
 publisher:
   name: Gatolana Contributors
   website: https://gatolana-worker.hiehie3829.workers.dev
   email: security@gatolana.app
+  support_url: https://gatolana-worker.hiehie3829.workers.dev/terms
 
 app:
   name: Gatolana
@@ -27,47 +30,50 @@ app:
     license_url: https://gatolana-worker.hiehie3829.workers.dev/terms
     copyright_url: https://gatolana-worker.hiehie3829.workers.dev/terms
     privacy_policy_url: https://gatolana-worker.hiehie3829.workers.dev/privacy
+    support_url: https://gatolana-worker.hiehie3829.workers.dev/terms
     website: https://gatolana-worker.hiehie3829.workers.dev
   media:
     - purpose: icon
-      uri: ./assets/icon-512.png
+      uri: ./assets/icon-512.png # Verified present on disk
 
 release:
+  version: "2.2.0" # Matches app/build.gradle.kts versionName = "2.2.0", versionCode = 4
   address: "" # Populated automatically by `npx dapp-store create release`
   media:
-    # Pending on-device capture — see dapp-store/README.md before running `dapp-store validate`
+    # Pending real on-device capture (PENDING_DEVICE_QA) — capture before `dapp-store validate`
     - purpose: banner
       uri: ./assets/banner-1200x600.png
     - purpose: screenshot
-      uri: ./assets/screenshots/01-home-scan.png
+      uri: ./assets/screenshots/01-browser-home.png
     - purpose: screenshot
-      uri: ./assets/screenshots/02-transaction-review.png
+      uri: ./assets/screenshots/02-token-review.png
     - purpose: screenshot
-      uri: ./assets/screenshots/03-technical-details.png
+      uri: ./assets/screenshots/03-transaction-review.png
     - purpose: screenshot
-      uri: ./assets/screenshots/04-confirmation-history.png
+      uri: ./assets/screenshots/04-wallet-exposure.png
   files:
     - purpose: install
       uri: ../app/build/outputs/apk/release/app-arm64-v8a-release.apk
   catalog:
     en-US:
       name: Gatolana
-      short_description: Wallet-agnostic Solana token and transaction review before signing.
+      short_description: Solana Web3 browser and pre-sign link, token, and transaction review.
       long_description: |
-        Gatolana is a non-custodial, wallet-agnostic Solana transaction and token review layer for Android.
+        Gatolana is a non-custodial, wallet-agnostic Solana Web3 browser and pre-sign review app for Android and Solana Seeker.
 
-        Review tokens and transactions before you sign across Mobile Wallet Adapter (MWA 2.0) wallets including Phantom, Solflare, Backpack, Seeker Seed Vault, and FakeWallet — with no wallet connection or multisig required to inspect tokens.
+        Inspect links, tokens, signatures, transaction impact, and wallet permissions before you sign across Mobile Wallet Adapter (MWA 2.0) wallets including Phantom, Solflare, Backpack, Seeker Seed Vault, and FakeWallet.
 
-        Key features:
-        - Mobile Gate Link & QR Review: Open token links from Pump.fun, DexScreener, Solscan, Birdeye, Jupiter, or GeckoTerminal (when enabled in Android link settings), scan QR codes, highlight addresses (ACTION_PROCESS_TEXT), or share links (ACTION_SEND) to view token details, liquidity, 24h volume, holder concentration, and SPL/Token-2022 permissions in a bottom sheet before continuing to the website or cancelling. Zero background services or AccessibilityService usage.
-        - Pre-Sign Transaction Review Across MWA Wallets: Inspect asset changes, USD reference values, and existing vs. newly requested permissions for solana: payment requests, direct SOL/SPL/Token-2022 transfers, and unsigned transactions routed via gatolana://review-tx before handing off to your chosen MWA wallet. Switch freely between installed MWA wallets.
-        - SPL & Token-2022 Permission Decoding: Decodes Mint/Freeze authorities and Token-2022 TLV extensions (TransferFeeConfig, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook) directly on-device in Pure Kotlin.
-        - Optional Squads v4 Co-Signer & Devnet Demo Vault: Scan identifier-only proposal QR codes from the Desktop Web App to verify Squads v4 Multisig, Proposal, and VaultTransaction accounts directly from Solana RPC, or start an isolated 2-of-2 Devnet Demo Vault to test rejecting a Token-2022 trap proposal and approving a clean transfer.
-        - CoinGecko Market Context: Displays reference price, pool liquidity, pool age, 24h volume, and Top 10 holder share (when enabled). Missing prices are labeled unavailable rather than $0.00. Data provided by CoinGecko.
+        Key capabilities:
+        - Consumer Web3 Browser & Opt-In Link Firewall: Set Gatolana as your Android default browser (ROLE_BROWSER) to check links before opening. Regular websites hand off quietly to your chosen external browser by default (or open inside Gatolana via Settings), while suspicious or blocklisted hosts trigger a warning sheet before connecting.
+        - Token Link & QR Review: Open token links across 12 Solana platforms (Pump.fun, Solscan, Jupiter, DexScreener, Birdeye, GeckoTerminal, GMGN, Raydium, RugCheck, Solana Explorer, Axiom, Photon), scan QR codes, share links (ACTION_SEND), or highlight addresses (ACTION_PROCESS_TEXT) to review reference prices, pool liquidity, holder share, canonical mint matches, and SPL/Token-2022 permissions before continuing.
+        - Pre-Sign Signature & Transaction Review: Inspect signMessage and SIWS payloads, asset changes, USD reference estimates, spender approvals, and SPL/Token-2022 permissions (Mint/Freeze authorities, TransferFeeConfig, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook) before handing off to your MWA 2.0 wallet.
+        - Wallet Exposure, SKR & Seeker Genesis Token (SGT): Review active SPL/Token-2022 token delegates (including official SKR balance and delegated exposure) with one-tap SPL Revoke transaction review, plus read-only Mainnet SGT ownership verification.
+        - Privacy-First Design: Zero AccessibilityService, zero screen-overlay or background clipboard scraping, local-first domain checks, and hostname-only remote domain lookups that reject full URLs, paths, and query strings. Data provided by CoinGecko.
 
-        Gatolana never stores private keys or seed phrases and cannot intercept direct signing sessions between external dApps and wallets without integration. For production Mainnet multisig vaults, a 2-of-3 setup with an offline recovery key is recommended.
-      new_in_version: V2 (2.0.0) adds automatic link review for 6 Solana token platforms, wallet-agnostic MWA switching and direct transaction review outside Squads, immediate QR result bottom sheets, and resilient Devnet Demo Vault RPC failover.
-      saga_features: Built for Solana Seeker and Android MWA 2.0 wallets with verified Digital Asset Links, local CameraX QR scanning, and read-only Seeker Genesis Token (SGT) & SKR lookup.
+        Gatolana never generates or stores private keys or seed phrases. Third-party apps that open links in closed in-app browsers require choosing Open in browser or sharing the link to Gatolana.
+      new_in_version: |
+        v2.2.0 (build 4) introduces the consumer Browser-first home experience, Android default browser (ROLE_BROWSER) and Custom Tabs support with quiet external-browser handoff for regular websites, pre-navigation and SPA token review sheets for Pump.fun, Solscan, and 10 additional Solana platforms, immediate QR scan result sheets, SKR wallet exposure and 4-state SGT verification, and unified on-device URL classification.
+      saga_features: Built for Solana Seeker and Android MWA 2.0 wallets with verified Digital Asset Links, local CameraX QR scanning, SKR balance and delegate exposure checks, and read-only Mainnet Seeker Genesis Token (SGT) verification.
   android_details:
     locales:
       - en-US
@@ -75,7 +81,8 @@ release:
 solana_mobile_dapp_publisher_portal:
   google_store_package: ""
   testing_instructions: |
-    1. Install Gatolana on a Solana Seeker, Android device, or Emulator with an MWA 2.0 wallet (e.g., Phantom, Solflare, or FakeWallet).
-    2. Without connecting a wallet, paste or scan a Solana token mint or link (Pump.fun, DexScreener, Solscan, Birdeye, Jupiter, or GeckoTerminal) to inspect token details, permissions, and CoinGecko market data in the bottom sheet.
-    3. Optionally tap Open Android link settings in the Link review card to enable the 6 supported token domains for automatic bottom-sheet review when tapping external links.
-    4. Tap Connect wallet (or Switch wallet) to authorize via MWA 2.0, then test Review transaction (direct transfer or solana: URI) or expand Squads v4 Co-Signer -> Start Devnet Demo Session to reject Proposal A (Token-2022 trap) and approve Proposal B (clean Devnet SOL transfer).
+    1. Install Gatolana v2.2.0 (versionCode 4) on a Solana Seeker, Android device, or Android Emulator with an MWA 2.0 wallet installed (such as Phantom, Solflare, Backpack, or FakeWallet).
+    2. Browser & Token Review (no wallet required): On the Browser home screen, enter a Pump.fun or Solscan token link (or paste a Solana mint in Scan) to inspect token details, SPL/Token-2022 permissions, and CoinGecko reference data before choosing Continue to website or Go back.
+    3. Default Browser & External Link Firewall: Open Settings -> Default browser to set Gatolana as the Android default browser (ROLE_BROWSER). Tap a regular website link in another app to confirm silent handoff to your preferred external browser (configurable to Open inside Gatolana in Settings), and tap a suspicious or token link to verify the translucent review sheet.
+    4. Wallet, SKR & SGT Review: Open the Wallet tab and tap Connect wallet via MWA 2.0 to inspect Wallet exposure (active delegates and SKR exposure), SPL Revoke review, and read-only SGT verification status.
+    5. Devnet Verification: Open Settings -> Devnet test mode to switch to Devnet and verify harmless pre-sign transaction review and optional Squads v4 co-signer flows without risking Mainnet funds.

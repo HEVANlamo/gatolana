@@ -23,10 +23,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -72,10 +72,12 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.gatolana.mobile.browser.DefaultBrowserManager
 import app.gatolana.mobile.browser.DomainRiskLabel
 import app.gatolana.mobile.browser.DomainStatusBadge
+import app.gatolana.mobile.browser.SuspiciousWebsiteInfo
+import app.gatolana.mobile.browser.SuspiciousWebsiteSheet
 import app.gatolana.mobile.browser.TokenIdentityMismatchCard
-import app.gatolana.mobile.browser.TokenIdentityMismatchInfo
 import app.gatolana.mobile.data.ApiResult
 import app.gatolana.mobile.data.AssetChangeDirection
 import app.gatolana.mobile.data.AssetChangeItem
@@ -85,11 +87,13 @@ import app.gatolana.mobile.data.GateIntentParser
 import app.gatolana.mobile.data.GateInvocationSource
 import app.gatolana.mobile.data.GateTarget
 import app.gatolana.mobile.data.GatolanaContract
+import app.gatolana.mobile.data.HistoryStore
 import app.gatolana.mobile.data.MarketQualityInfo
 import app.gatolana.mobile.data.NormalizedReviewModel
 import app.gatolana.mobile.data.PermissionItem
 import app.gatolana.mobile.data.PermissionScope
 import app.gatolana.mobile.data.ProxyApiClient
+import app.gatolana.mobile.data.RegularWebsiteBehavior
 import app.gatolana.mobile.data.RiskSeverity
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SolanaRpcClient
@@ -100,6 +104,10 @@ import app.gatolana.mobile.security.DomainAnalysisResult
 import app.gatolana.mobile.security.DomainTrustLabel
 import app.gatolana.mobile.security.FakeTokenDetector
 import app.gatolana.mobile.security.LocalDomainAnalyzer
+import app.gatolana.mobile.security.RouteDestination
+import app.gatolana.mobile.security.RoutedUrlDecision
+import app.gatolana.mobile.security.UnifiedUrlRouter
+import app.gatolana.mobile.security.UrlClassification
 import app.gatolana.mobile.solana.review.AssetChangeAnalyzer
 import app.gatolana.mobile.solana.review.InstructionResolver
 import app.gatolana.mobile.solana.review.MintPermissionSnapshot
@@ -110,6 +118,8 @@ import app.gatolana.mobile.solana.squads.SquadsCompiledInstruction
 import app.gatolana.mobile.solana.wire.DecodedWireEnvelope
 import app.gatolana.mobile.solana.wire.VersionedMessageDecoder
 import app.gatolana.mobile.ui.components.GatolanaSymbolCanvas
+import app.gatolana.mobile.ui.components.NonMintAccountInfo
+import app.gatolana.mobile.ui.components.TokenResultSheet
 import app.gatolana.mobile.ui.theme.SunlitPalette
 import app.gatolana.mobile.ui.theme.SunlitTheme
 import app.gatolana.mobile.wallet.IndependentVerificationGate
@@ -128,7 +138,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -152,6 +161,7 @@ object GateHandoffContract {
     const val EXTRA_CLUSTER = "extra_cluster"
     const val EXTRA_MINT = "extra_mint"
     const val EXTRA_ORIGINAL_URL = "extra_original_url"
+    const val EXTRA_APPROVED_DECISION_KEY = "app.gatolana.mobile.EXTRA_APPROVED_DECISION_KEY"
 
     const val ROUTE_PROPOSAL = "proposal"
     const val ROUTE_TOKEN = "token"
@@ -162,6 +172,9 @@ object GateHandoffContract {
 
     fun extractInvocationSource(intent: Intent?): GateInvocationSource {
         if (intent == null) return GateInvocationSource.DEEP_LINK
+        val fromRouter = runCatching {
+            intent.getBooleanExtra(DefaultBrowserManager.EXTRA_GATOLANA_FROM_ROUTER, false)
+        }.getOrDefault(false)
         return when (intent.action) {
             Intent.ACTION_PROCESS_TEXT -> GateInvocationSource.PROCESS_TEXT
             Intent.ACTION_SEND -> GateInvocationSource.SHARE_SEND
@@ -169,7 +182,7 @@ object GateHandoffContract {
                 when (intent.data?.scheme?.lowercase()) {
                     "http", "https" -> {
                         val host = intent.data?.host?.lowercase()
-                        if (host == GATOLANA_WORKER_HOST) {
+                        if (host == GATOLANA_WORKER_HOST && !fromRouter) {
                             GateInvocationSource.DEEP_LINK
                         } else {
                             GateInvocationSource.LINK_CLICK
@@ -177,10 +190,10 @@ object GateHandoffContract {
                     }
                     "solana" -> GateInvocationSource.SOLANA_URI
                     "gatolana" -> GateInvocationSource.DEEP_LINK
-                    else -> GateInvocationSource.DEEP_LINK
+                    else -> if (fromRouter) GateInvocationSource.LINK_CLICK else GateInvocationSource.DEEP_LINK
                 }
             }
-            else -> GateInvocationSource.DEEP_LINK
+            else -> if (fromRouter) GateInvocationSource.LINK_CLICK else GateInvocationSource.DEEP_LINK
         }
     }
 
@@ -199,6 +212,23 @@ object GateHandoffContract {
             else ->
                 intent.getStringExtra(EXTRA_RAW_INPUT) ?: intent.dataString
         }?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun buildMainBrowserHandoffIntent(
+        context: Context,
+        url: String,
+        approvedDecisionKey: String? = null,
+    ): Intent = Intent(context, MainActivity::class.java).apply {
+        action = BrowserRouterActivity.ACTION_OPEN_BROWSER_URL
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL, url)
+        putExtra(DefaultBrowserManager.EXTRA_GATOLANA_FROM_ROUTER, true)
+        putExtra(DefaultBrowserManager.EXTRA_GATOLANA_BYPASS_ROUTER, true)
+        approvedDecisionKey?.takeIf { it.isNotBlank() }?.let {
+            putExtra(EXTRA_APPROVED_DECISION_KEY, it)
+        }
     }
 
     fun buildMainActivityHandoffIntent(
@@ -273,6 +303,10 @@ private sealed interface GateSheetState {
         val review: TokenReviewResponse,
         val sourcePlatform: String? = null,
         val resolvedFromPool: String? = null,
+    ) : GateSheetState
+    data class NonMintAccountReady(
+        val info: NonMintAccountInfo,
+        val sourcePlatform: String? = null,
     ) : GateSheetState
     data class ProposalReady(
         val target: GateTarget.SquadsProposal,
@@ -369,10 +403,50 @@ class GateActivity : ComponentActivity() {
     private fun renderForIntent(incomingIntent: Intent?) {
         val invocationSource = GateHandoffContract.extractInvocationSource(incomingIntent)
         val rawPayload = GateHandoffContract.extractIncomingPayload(incomingIntent)
-        val parsedTarget = GateIntentParser.parse(rawPayload, invocationSource)
+        val routedDecision = rawPayload?.let { UnifiedUrlRouter.route(it, invocationSource) }
+        val parsedTarget = routedDecision?.parsedTarget ?: GateIntentParser.parse(rawPayload, invocationSource)
 
         setContent {
             SunlitTheme {
+                // 1. Security warnings (BLOCKLISTED / SUSPICIOUS) render SuspiciousWebsiteSheet directly
+                val isSecurityWarning = parsedTarget is GateTarget.WebsiteCheck && (
+                    routedDecision?.destination == RouteDestination.SECURITY_WARNING ||
+                        parsedTarget.classification == UrlClassification.BLOCKLISTED ||
+                        parsedTarget.classification == UrlClassification.SUSPICIOUS
+                    )
+
+                if (isSecurityWarning) {
+                    val websiteTarget = parsedTarget as GateTarget.WebsiteCheck
+                    val analysis = websiteTarget.analysis
+                        ?: routedDecision?.domainAnalysis
+                        ?: LocalDomainAnalyzer.analyze(websiteTarget.url)
+                    val riskLabel = analysis.trustLabel.toDomainRiskLabel()
+                    val suspiciousInfo = SuspiciousWebsiteInfo(
+                        host = analysis.normalizedHost.ifBlank { websiteTarget.host },
+                        url = websiteTarget.url,
+                        domainLabel = riskLabel,
+                        headline = if (riskLabel == DomainRiskLabel.BLOCKLISTED) {
+                            "Blocklisted website"
+                        } else {
+                            "Suspicious website"
+                        },
+                        reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+                        matchedKnownDomain = analysis.resemblesKnownDomain,
+                        simulationOnly = false,
+                    )
+                    SuspiciousWebsiteSheet(
+                        info = suspiciousInfo,
+                        onGoBack = { finish() },
+                        onProceedAnyway = if (riskLabel == DomainRiskLabel.SUSPICIOUS) {
+                            { continueToApprovedWebsite(websiteTarget.url, routedDecision) }
+                        } else {
+                            null
+                        },
+                        onDismiss = { finish() },
+                    )
+                    return@SunlitTheme
+                }
+
                 var sheetState by remember(rawPayload, invocationSource) {
                     mutableStateOf<GateSheetState>(GateSheetState.Loading(loadingCaptionFor(parsedTarget)))
                 }
@@ -385,14 +459,74 @@ class GateActivity : ComponentActivity() {
                     sheetState = loadTargetPreview(parsedTarget)
                 }
 
+                // 2. Token, Pool, and Account inspections render shared TokenResultSheet directly
+                if (parsedTarget is GateTarget.TokenInspection || parsedTarget is GateTarget.PoolUrlTarget) {
+                    val httpOriginalUrl = parsedTarget.originalUrl?.takeIf {
+                        DefaultBrowserManager.isHttpOrHttpsUrl(it)
+                    }
+                    val initialAddress = when (parsedTarget) {
+                        is GateTarget.TokenInspection -> parsedTarget.mint
+                        is GateTarget.PoolUrlTarget -> parsedTarget.poolAddress
+                        else -> null
+                    }
+                    val activeState = sheetState
+                    val effectiveMint = when (activeState) {
+                        is GateSheetState.TokenReady -> activeState.review.mint
+                        is GateSheetState.NonMintAccountReady -> activeState.info.address
+                        else -> initialAddress
+                    }
+                    val effectiveCluster = when (activeState) {
+                        is GateSheetState.TokenReady -> activeState.review.cluster
+                        is GateSheetState.NonMintAccountReady -> activeState.info.cluster
+                        else -> clusterOf(parsedTarget)
+                    }
+                    val sourceLabel = when (activeState) {
+                        is GateSheetState.TokenReady -> activeState.sourcePlatform
+                        is GateSheetState.NonMintAccountReady -> activeState.sourcePlatform
+                        else -> (parsedTarget as? GateTarget.TokenInspection)?.sourcePlatform
+                            ?: (parsedTarget as? GateTarget.PoolUrlTarget)?.dex
+                    }
+
+                    Box(modifier = Modifier.statusBarsPadding().imePadding()) {
+                        TokenResultSheet(
+                            isLoading = activeState is GateSheetState.Loading,
+                            mint = effectiveMint,
+                            cluster = effectiveCluster,
+                            tokenReview = (activeState as? GateSheetState.TokenReady)?.review,
+                            error = (activeState as? GateSheetState.Error)?.let { "${it.title}: ${it.message}" },
+                            originalUrl = httpOriginalUrl,
+                            onDismiss = { finish() },
+                            onScanAgain = null,
+                            onRetry = {
+                                scope.launch {
+                                    sheetState = GateSheetState.Loading(loadingCaptionFor(parsedTarget))
+                                    sheetState = loadTargetPreview(parsedTarget)
+                                }
+                            },
+                            onOpenUrl = { url -> openUrlInExternalBrowser(url) },
+                            onContinueToWebsite = if (httpOriginalUrl != null) {
+                                { continueToApprovedWebsite(httpOriginalUrl, routedDecision) }
+                            } else {
+                                null
+                            },
+                            onGoBack = { finish() },
+                            isNonMintAccount = activeState is GateSheetState.NonMintAccountReady,
+                            nonMintAccountInfo = (activeState as? GateSheetState.NonMintAccountReady)?.info,
+                            sourceLabel = sourceLabel,
+                            resolvedFromPool = (activeState as? GateSheetState.TokenReady)?.resolvedFromPool,
+                        )
+                    }
+                    return@SunlitTheme
+                }
+
+                // 3. Squads proposals, Solana Pay, raw transactions, and general checks
                 GateModalBottomSheet(
                     target = parsedTarget,
                     invocationSource = invocationSource,
                     state = sheetState,
                     signingStatus = signingStatus,
                     onContinueToWebsite = { url ->
-                        openUrlInExternalBrowser(url)
-                        finish()
+                        continueToApprovedWebsite(url, routedDecision)
                     },
                     onOpenInApp = { resolvedMint ->
                         startActivity(
@@ -470,7 +604,11 @@ class GateActivity : ComponentActivity() {
 
     private fun loadingCaptionFor(target: GateTarget): String = when (target) {
         is GateTarget.PoolUrlTarget -> "Resolving pool & loading token data…"
-        is GateTarget.TokenInspection -> "Loading market & token data…"
+        is GateTarget.TokenInspection -> if (target.verifyAccountType) {
+            "Checking account on-chain…"
+        } else {
+            "Loading market & token data…"
+        }
         is GateTarget.SquadsProposal -> "Loading proposal on-chain…"
         is GateTarget.SolanaPayRequest -> "Checking payment request…"
         is GateTarget.RawTransactionReview -> "Decoding transaction…"
@@ -485,6 +623,7 @@ class GateActivity : ComponentActivity() {
                 cluster = target.cluster,
                 sourcePlatform = target.sourcePlatform,
                 resolvedFromPool = null,
+                verifyAccountType = target.verifyAccountType,
             )
 
             is GateTarget.PoolUrlTarget -> resolvePoolToTokenReview(target)
@@ -558,7 +697,66 @@ class GateActivity : ComponentActivity() {
         cluster: SolanaCluster,
         sourcePlatform: String?,
         resolvedFromPool: String?,
+        verifyAccountType: Boolean = false,
     ): GateSheetState {
+        if (verifyAccountType) {
+            val accountCheck = runCatching { rpcClient.getAccountInfo(cluster, mint) }
+            if (accountCheck.isSuccess) {
+                val acc = accountCheck.getOrNull()
+                val isRealMint = acc != null && isMintAccount(acc.owner, acc.data)
+                if (!isRealMint) {
+                    val solBalanceUi = acc?.let {
+                        IndependentVerificationGate.formatUnits(it.lamports.coerceAtLeast(0L).toULong(), 9)
+                    }
+                    val solPriceUsd = if (solBalanceUi != null) {
+                        when (val mkt = proxyApiClient.getMarketTokens(listOf(LocalSolanaPrimitives.WRAPPED_SOL_MINT))) {
+                            is ApiResult.Success -> mkt.data.tokens[LocalSolanaPrimitives.WRAPPED_SOL_MINT]?.referencePriceUsd
+                            is ApiResult.Failure -> null
+                        }
+                    } else {
+                        null
+                    }
+                    val solUsdValue = if (solBalanceUi != null && solPriceUsd != null && solPriceUsd > 0.0) {
+                        solBalanceUi.toDoubleOrNull()?.times(solPriceUsd)
+                    } else {
+                        null
+                    }
+                    val ownerLabel = when {
+                        acc == null -> "Wallet / unfunded account"
+                        acc.executable -> "Program account"
+                        acc.owner == LocalSolanaPrimitives.SYSTEM_PROGRAM_ID -> "Wallet (System)"
+                        acc.owner == LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID -> "SPL Token account (non-mint)"
+                        acc.owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> "Token-2022 account (non-mint)"
+                        else -> "Non-mint account"
+                    }
+                    val accountNote = when {
+                        acc == null ->
+                            "No SPL or Token-2022 mint found at this address on ${cluster.wireName()}. Displayed as a wallet or unfunded account, not a token mint."
+                        acc.executable ->
+                            "Verified on-chain as an executable Solana program, not a token mint."
+                        acc.owner == LocalSolanaPrimitives.SYSTEM_PROGRAM_ID ->
+                            "Verified on-chain as a System wallet account, not a token mint."
+                        else ->
+                            "Verified on-chain as a non-mint Solana account. Token market metrics and mint permissions do not apply."
+                    }
+                    return GateSheetState.NonMintAccountReady(
+                        info = NonMintAccountInfo(
+                            address = mint,
+                            cluster = cluster,
+                            ownerProgramId = acc?.owner ?: LocalSolanaPrimitives.SYSTEM_PROGRAM_ID,
+                            ownerLabel = ownerLabel,
+                            solBalanceUi = solBalanceUi,
+                            solUsdValue = solUsdValue,
+                            isExecutable = acc?.executable == true,
+                            dataLengthBytes = acc?.data?.size,
+                            accountNote = accountNote,
+                        ),
+                        sourcePlatform = sourcePlatform,
+                    )
+                }
+            }
+        }
+
         return when (val res = proxyApiClient.reviewToken(mint, cluster)) {
             is ApiResult.Success -> GateSheetState.TokenReady(
                 review = res.data,
@@ -1235,74 +1433,87 @@ class GateActivity : ComponentActivity() {
     }
 
     /**
+     * Opens an approved URL after user confirmation in [GateActivity] without ever looping
+     * back into [GateActivity] or [BrowserRouterActivity].
+     *
+     * Routing rule:
+     * - Listed dApp root (`RouteDestination.INTERNAL_DAPP_BROWSER`) -> opens in [MainActivity] Browser tab.
+     * - Regular/non-dApp/reviewed external links -> respects [RegularWebsiteBehavior]:
+     *   - [RegularWebsiteBehavior.EXTERNAL_BROWSER] (default): hands off via
+     *     [DefaultBrowserManager.openInExternalBrowser] excluding `app.gatolana.mobile`
+     *     (falling back to [MainActivity] Browser tab only if no external browser is installed).
+     *   - [RegularWebsiteBehavior.INSIDE_GATOLANA]: opens in [MainActivity] Browser tab with
+     *     the approved decision key attached so it does not loop back into [GateActivity].
+     */
+    private fun continueToApprovedWebsite(url: String, routed: RoutedUrlDecision?) {
+        val cleanUrl = url.trim()
+        if (!DefaultBrowserManager.isHttpOrHttpsUrl(cleanUrl)) {
+            finish()
+            return
+        }
+        val decision = routed ?: UnifiedUrlRouter.route(cleanUrl, GateInvocationSource.LINK_CLICK)
+        val historyStore = HistoryStore(applicationContext)
+        val behavior = historyStore.getRegularWebsiteBehavior()
+        val preferredPkg = historyStore.getPreferredExternalBrowserPackage()
+
+        val preferInternalBrowser = decision.destination == RouteDestination.INTERNAL_DAPP_BROWSER ||
+            (decision.isKnownDappHost && decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) ||
+            (behavior == RegularWebsiteBehavior.INSIDE_GATOLANA && decision.classification != UrlClassification.SUSPICIOUS)
+
+        if (preferInternalBrowser) {
+            startActivity(
+                GateHandoffContract.buildMainBrowserHandoffIntent(
+                    context = this,
+                    url = cleanUrl,
+                    approvedDecisionKey = decision.decisionKey,
+                ),
+            )
+            finish()
+            return
+        }
+
+        val openedExternal = DefaultBrowserManager.openInExternalBrowser(
+            context = this,
+            url = cleanUrl,
+            preferredPackage = preferredPkg,
+        )
+        if (!openedExternal) {
+            startActivity(
+                GateHandoffContract.buildMainBrowserHandoffIntent(
+                    context = this,
+                    url = cleanUrl,
+                    approvedDecisionKey = decision.decisionKey,
+                ),
+            )
+        }
+        finish()
+    }
+
+    /**
      * Opens an HTTPS/HTTP URL in an external browser while strictly excluding
-     * `app.gatolana.mobile` so tapping "Continue to website" NEVER loops back into GateActivity.
+     * `app.gatolana.mobile` so tapping external attribution/explorer links NEVER loops back into GateActivity.
      */
     private fun openUrlInExternalBrowser(url: String): Boolean {
-        val parsedUri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
-        val scheme = parsedUri.scheme?.lowercase()
-        if (scheme != "https" && scheme != "http") return false
+        val cleanUrl = url.trim()
+        if (!DefaultBrowserManager.isHttpOrHttpsUrl(cleanUrl)) return false
+        val preferredPkg = HistoryStore(applicationContext).getPreferredExternalBrowserPackage()
+        val opened = DefaultBrowserManager.openInExternalBrowser(
+            context = this,
+            url = cleanUrl,
+            preferredPackage = preferredPkg,
+        )
+        if (opened) return true
+        return runCatching {
+            startActivity(GateHandoffContract.buildMainBrowserHandoffIntent(this, cleanUrl))
+            true
+        }.getOrDefault(false)
+    }
 
-        val pm = packageManager
-        val selfPackage = packageName
-
-        val directIntent = Intent(Intent.ACTION_VIEW, parsedUri).addCategory(Intent.CATEGORY_BROWSABLE)
-        val directCandidates = queryViewActivities(pm, directIntent)
-            .filter { info ->
-                val ai = info.activityInfo
-                ai != null && ai.packageName != selfPackage && ai.packageName != "app.gatolana.mobile" && ai.exported
-            }
-
-        val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
-            .addCategory(Intent.CATEGORY_BROWSABLE)
-        val defaultBrowserPkg = resolveDefaultActivity(pm, probeIntent)
-            ?.activityInfo
-            ?.packageName
-            ?.takeIf { it != selfPackage && it != "app.gatolana.mobile" && it != "android" }
-
-        val browserCandidates = queryViewActivities(pm, probeIntent)
-            .filter { info ->
-                val ai = info.activityInfo
-                ai != null && ai.packageName != selfPackage && ai.packageName != "app.gatolana.mobile" && ai.exported
-            }
-
-        val targetActivity = directCandidates.firstOrNull { it.activityInfo.packageName == defaultBrowserPkg }
-            ?: browserCandidates.firstOrNull { it.activityInfo.packageName == defaultBrowserPkg }
-            ?: browserCandidates.firstOrNull()
-            ?: directCandidates.firstOrNull()
-
-        if (targetActivity != null) {
-            val explicitIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
-                addCategory(Intent.CATEGORY_BROWSABLE)
-                setClassName(targetActivity.activityInfo.packageName, targetActivity.activityInfo.name)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (runCatching { startActivity(explicitIntent) }.isSuccess) {
-                return true
-            }
-        }
-
-        val fallbackIntents = (browserCandidates + directCandidates)
-            .distinctBy { it.activityInfo.packageName }
-            .map { info ->
-                Intent(Intent.ACTION_VIEW, parsedUri).apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    `package` = info.activityInfo.packageName
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            }
-        if (fallbackIntents.isNotEmpty()) {
-            val primary = fallbackIntents.first()
-            val chooser = if (fallbackIntents.size > 1) {
-                Intent.createChooser(primary, "Open with").apply {
-                    putExtra(Intent.EXTRA_INITIAL_INTENTS, fallbackIntents.drop(1).toTypedArray())
-                }
-            } else {
-                primary
-            }
-            return runCatching { startActivity(chooser) }.isSuccess
-        }
-        return false
+    private fun DomainTrustLabel.toDomainRiskLabel(): DomainRiskLabel = when (this) {
+        DomainTrustLabel.KNOWN_DOMAIN -> DomainRiskLabel.KNOWN_DOMAIN
+        DomainTrustLabel.UNKNOWN -> DomainRiskLabel.UNKNOWN
+        DomainTrustLabel.SUSPICIOUS -> DomainRiskLabel.SUSPICIOUS
+        DomainTrustLabel.BLOCKLISTED -> DomainRiskLabel.BLOCKLISTED
     }
 
     private fun openExternalSolanaUri(solanaUri: String): Boolean {
@@ -1329,15 +1540,6 @@ class GateActivity : ComponentActivity() {
         } else {
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-        }
-    }
-
-    private fun resolveDefaultActivity(pm: PackageManager, intent: Intent): ResolveInfo? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
         }
     }
 
@@ -1511,6 +1713,7 @@ private fun GateModalBottomSheet(
 
     val activeCluster = when (state) {
         is GateSheetState.TokenReady -> state.review.cluster
+        is GateSheetState.NonMintAccountReady -> state.info.cluster
         is GateSheetState.ProposalReady -> state.target.cluster
         is GateSheetState.SolanaPayReady -> state.target.cluster
         is GateSheetState.RawTxReady -> state.preview.target.cluster
@@ -1525,17 +1728,18 @@ private fun GateModalBottomSheet(
                 sym != null && name != null -> "$sym · $name"
                 sym != null -> sym
                 name != null -> name
-                else -> "Token review"
+                else -> "Token details"
             }
         }
+        is GateSheetState.NonMintAccountReady -> "Wallet / non-mint account"
         is GateSheetState.ProposalReady -> state.preview?.headline ?: "Proposal #${state.target.transactionIndex}"
         is GateSheetState.SolanaPayReady -> state.target.label?.takeIf { it.isNotBlank() } ?: "Payment request"
-        is GateSheetState.RawTxReady -> "Transaction review"
+        is GateSheetState.RawTxReady -> "Review transaction"
         is GateSheetState.WebsiteReady -> state.analysis.normalizedHost.ifBlank { "Website check" }
         is GateSheetState.Loading -> when (target) {
-            is GateTarget.TokenInspection, is GateTarget.PoolUrlTarget -> "Token review"
+            is GateTarget.TokenInspection, is GateTarget.PoolUrlTarget -> "Token details"
             is GateTarget.SolanaPayRequest -> "Payment request"
-            is GateTarget.RawTransactionReview, is GateTarget.SquadsProposal -> "Transaction review"
+            is GateTarget.RawTransactionReview, is GateTarget.SquadsProposal -> "Review transaction"
             is GateTarget.WebsiteCheck -> "Website check"
             else -> "Gatolana"
         }
@@ -1544,6 +1748,7 @@ private fun GateModalBottomSheet(
 
     val headerSubAddress: String? = when (state) {
         is GateSheetState.TokenReady -> state.review.mint
+        is GateSheetState.NonMintAccountReady -> state.info.address
         is GateSheetState.Loading -> when (target) {
             is GateTarget.TokenInspection -> target.mint
             is GateTarget.PoolUrlTarget -> target.poolAddress
@@ -1573,6 +1778,7 @@ private fun GateModalBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1662,6 +1868,23 @@ private fun GateModalBottomSheet(
                                 null
                             },
                         )
+                    }
+
+                    is GateSheetState.NonMintAccountReady -> {
+                        GateMetricRow(
+                            label = "Account type",
+                            value = state.info.ownerLabel ?: "Wallet / non-mint account",
+                        )
+                        state.info.solBalanceUi?.let { bal ->
+                            GateMetricRow(label = "SOL balance", value = "$bal SOL")
+                        }
+                        state.info.accountNote?.let { note ->
+                            Text(
+                                text = note,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = GateColors.SecondaryText,
+                            )
+                        }
                     }
 
                     is GateSheetState.ProposalReady -> {

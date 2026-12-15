@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -298,10 +300,12 @@ fun SuspiciousWebsiteSheet(
     val isBlocklisted = info.domainLabel == DomainRiskLabel.BLOCKLISTED
     val accent = if (isBlocklisted) SunlitPalette.Critical else SunlitPalette.Warning
     val accentSoft = if (isBlocklisted) SunlitPalette.CriticalSoft else SunlitPalette.WarningSoft
+    var detailsExpanded by remember(info.url, info.host) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -317,6 +321,7 @@ fun SuspiciousWebsiteSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -349,48 +354,21 @@ fun SuspiciousWebsiteSheet(
                 DomainStatusBadge(label = info.domainLabel)
             }
 
-            if (info.simulationOnly) {
-                SimulationLockBanner(reason = info.simulationReason)
-            }
-
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = accentSoft,
-                border = BorderStroke(1.dp, accent.copy(alpha = 0.30f)),
-                modifier = Modifier.fillMaxWidth(),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "Website host",
-                        style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
-                    )
-                    Text(
-                        text = info.host,
-                        style = SunlitMonoStyle.copy(
-                            color = SunlitPalette.TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                    )
-                    if (!info.matchedKnownDomain.isNullOrBlank()) {
-                        Text(
-                            text = "Similar to known domain: ${info.matchedKnownDomain}",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                color = accent,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                        )
-                    }
+                if (info.simulationOnly) {
+                    SimulationLockBanner(reason = info.simulationReason)
                 }
-            }
 
-            if (info.reasons.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = SunlitPalette.SurfaceSubtle,
-                    border = BorderStroke(1.dp, SunlitPalette.Border),
+                    color = accentSoft,
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.30f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -398,15 +376,68 @@ fun SuspiciousWebsiteSheet(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "Why this site was flagged",
-                            style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                            text = "Website host",
+                            style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
                         )
-                        info.reasons.forEach { reason ->
+                        Text(
+                            text = info.host,
+                            style = SunlitMonoStyle.copy(
+                                color = SunlitPalette.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                        if (!info.matchedKnownDomain.isNullOrBlank()) {
                             Text(
-                                text = "• $reason",
-                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+                                text = "Similar to known domain: ${info.matchedKnownDomain}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = accent,
+                                    fontWeight = FontWeight.Medium,
+                                ),
                             )
                         }
+                    }
+                }
+
+                if (info.reasons.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SunlitPalette.SurfaceSubtle,
+                        border = BorderStroke(1.dp, SunlitPalette.Border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Why this site was flagged",
+                                style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
+                            )
+                            info.reasons.forEach { reason ->
+                                Text(
+                                    text = "• $reason",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                ExpandableTechnicalDetailsSection(
+                    expanded = detailsExpanded,
+                    onToggle = { detailsExpanded = !detailsExpanded },
+                ) {
+                    SheetKeyValueRow("Host", info.host)
+                    SheetKeyValueRow("Classification", info.domainLabel.displayLabel)
+                    if (info.url.isNotBlank()) {
+                        Text(
+                            text = "URL",
+                            style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+                        )
+                        Text(
+                            text = info.url,
+                            style = SunlitMonoStyle.copy(color = SunlitPalette.TextPrimary),
+                        )
                     }
                 }
             }
@@ -425,6 +456,8 @@ fun SuspiciousWebsiteSheet(
                 Text(
                     text = "Go back",
                     style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
 
@@ -438,8 +471,10 @@ fun SuspiciousWebsiteSheet(
                     border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
                 ) {
                     Text(
-                        text = "Open anyway",
+                        text = "Continue anyway",
                         style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -461,10 +496,12 @@ fun ConnectReviewSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isRiskyDomain = info.domainLabel == DomainRiskLabel.SUSPICIOUS ||
         info.domainLabel == DomainRiskLabel.BLOCKLISTED
+    var detailsExpanded by remember(info.origin, info.host) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onReject,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -480,6 +517,7 @@ fun ConnectReviewSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -512,89 +550,102 @@ fun ConnectReviewSheet(
                 ClusterBadge(cluster = info.cluster)
             }
 
-            if (info.simulationOnly) {
-                SimulationLockBanner(reason = info.simulationReason)
-            }
-
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = if (isRiskyDomain) SunlitPalette.CriticalSoft else SunlitPalette.SurfaceSubtle,
-                border = BorderStroke(
-                    1.dp,
-                    if (isRiskyDomain) SunlitPalette.Critical.copy(alpha = 0.30f) else SunlitPalette.Border,
-                ),
-                modifier = Modifier.fillMaxWidth(),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                if (info.simulationOnly) {
+                    SimulationLockBanner(reason = info.simulationReason)
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isRiskyDomain) SunlitPalette.CriticalSoft else SunlitPalette.SurfaceSubtle,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isRiskyDomain) SunlitPalette.Critical.copy(alpha = 0.30f) else SunlitPalette.Border,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = info.host,
+                                style = MaterialTheme.typography.titleMedium.copy(color = SunlitPalette.TextPrimary),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                            )
+                            DomainStatusBadge(label = info.domainLabel)
+                        }
+                        if (!info.walletAddress.isNullOrBlank()) {
+                            HorizontalDivider(color = SunlitPalette.Border)
+                            CopyableAddressRow(label = "Wallet", address = info.walletAddress)
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = SunlitPalette.SurfaceSubtle,
+                    border = BorderStroke(1.dp, SunlitPalette.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = info.host,
-                            style = MaterialTheme.typography.titleMedium.copy(color = SunlitPalette.TextPrimary),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 8.dp),
+                            text = "Permissions requested",
+                            style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
                         )
-                        DomainStatusBadge(label = info.domainLabel)
-                    }
-                    Text(
-                        text = info.origin,
-                        style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!info.walletAddress.isNullOrBlank()) {
-                        HorizontalDivider(color = SunlitPalette.Border)
-                        CopyableAddressRow(label = "Wallet", address = info.walletAddress)
+                        Text(
+                            text = "• View your public wallet address and active Solana network.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
+                        )
+                        Text(
+                            text = "• Sites cannot sign messages or move funds without a separate approval.",
+                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                        )
                     }
                 }
-            }
 
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = SunlitPalette.SurfaceSubtle,
-                border = BorderStroke(1.dp, SunlitPalette.Border),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                if (info.reasons.isNotEmpty()) {
+                    ReasonsWarningCard(
+                        title = "Review notes",
+                        reasons = info.reasons,
+                        critical = isRiskyDomain,
+                    )
+                }
+
+                ExpandableTechnicalDetailsSection(
+                    expanded = detailsExpanded,
+                    onToggle = { detailsExpanded = !detailsExpanded },
                 ) {
-                    Text(
-                        text = "What this site can see",
-                        style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
-                    )
-                    Text(
-                        text = "• Your public wallet address and active Solana network.",
-                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
-                    )
-                    Text(
-                        text = "• Sites cannot sign messages or move funds without a separate approval.",
-                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                    SheetKeyValueRow("Origin", info.origin)
+                    SheetKeyValueRow(
+                        "Network",
+                        if (info.cluster == SolanaCluster.DEVNET) "DEVNET" else "MAINNET",
                     )
                 }
-            }
-
-            if (info.reasons.isNotEmpty()) {
-                ReasonsWarningCard(
-                    title = "Review notes",
-                    reasons = info.reasons,
-                    critical = isRiskyDomain,
-                )
             }
 
             SheetDecisionActionBar(
                 simulationOnly = info.simulationOnly,
                 isProcessing = info.isProcessing,
-                approveLabel = "Connect",
+                approveLabel = "Connect wallet",
                 onReject = onReject,
                 onApprove = onApprove,
             )
@@ -616,10 +667,12 @@ fun MessageReviewSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val hasHighRisk = info.domainMismatch || info.isBlindBinaryPayload ||
         info.domainLabel == DomainRiskLabel.BLOCKLISTED
+    var detailsExpanded by remember(info.origin, info.messagePreview) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onReject,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -635,6 +688,7 @@ fun MessageReviewSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -767,8 +821,8 @@ fun MessageReviewSheet(
                     }
                 }
 
-                // SIWS structured metadata when applicable
-                if (info.isSignIn && (!info.statement.isNullOrBlank() || !info.uri.isNullOrBlank() || !info.nonce.isNullOrBlank())) {
+                // SIWS high-level fields (domain + statement) above fold; technical URI/nonce in expandable section
+                if (info.isSignIn && (!info.claimedDomain.isNullOrBlank() || !info.statement.isNullOrBlank())) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = SunlitPalette.SurfaceSubtle,
@@ -784,15 +838,6 @@ fun MessageReviewSheet(
                             }
                             info.statement?.takeIf { it.isNotBlank() }?.let {
                                 SheetKeyValueRow("Statement", it)
-                            }
-                            info.uri?.takeIf { it.isNotBlank() }?.let {
-                                SheetKeyValueRow("URI", it)
-                            }
-                            info.nonce?.takeIf { it.isNotBlank() }?.let {
-                                SheetKeyValueRow("Nonce", it)
-                            }
-                            info.issuedAt?.takeIf { it.isNotBlank() }?.let {
-                                SheetKeyValueRow("Issued at", it)
                             }
                         }
                     }
@@ -830,6 +875,23 @@ fun MessageReviewSheet(
                         reasons = info.warnings,
                         critical = hasHighRisk,
                     )
+                }
+
+                ExpandableTechnicalDetailsSection(
+                    expanded = detailsExpanded,
+                    onToggle = { detailsExpanded = !detailsExpanded },
+                ) {
+                    SheetKeyValueRow("Origin", info.origin)
+                    SheetKeyValueRow("Encoding", info.displayEncoding)
+                    info.uri?.takeIf { it.isNotBlank() }?.let {
+                        SheetKeyValueRow("URI", it)
+                    }
+                    info.nonce?.takeIf { it.isNotBlank() }?.let {
+                        SheetKeyValueRow("Nonce", it)
+                    }
+                    info.issuedAt?.takeIf { it.isNotBlank() }?.let {
+                        SheetKeyValueRow("Issued at", it)
+                    }
                 }
             }
 
@@ -972,6 +1034,7 @@ fun TransactionImpactSheet(
     ModalBottomSheet(
         onDismissRequest = onReject,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -987,21 +1050,20 @@ fun TransactionImpactSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Header: Title + ClusterBadge
-            Row(
+            // Header: Title + single-line ClusterBadge; host + DomainStatusBadge on second row so badges never wrap
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = if (info.isBatch && info.transactionCount > 1) {
@@ -1012,20 +1074,27 @@ fun TransactionImpactSheet(
                         style = MaterialTheme.typography.titleLarge.copy(color = SunlitPalette.TextPrimary),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
                     )
+                    ClusterBadge(cluster = info.cluster)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
                         text = info.host,
                         style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
                     )
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
                     DomainStatusBadge(label = info.domainLabel)
-                    ClusterBadge(cluster = info.cluster)
                 }
             }
 
@@ -1105,60 +1174,18 @@ fun TransactionImpactSheet(
                     )
                 }
 
-                // View details expandable row
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = SunlitPalette.SurfaceSubtle,
-                    border = BorderStroke(1.dp, SunlitPalette.Border),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = handleViewDetails),
+                // Expandable technical details row
+                ExpandableTechnicalDetailsSection(
+                    expanded = detailsExpanded,
+                    onToggle = handleViewDetails,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Code,
-                                    contentDescription = null,
-                                    tint = SunlitPalette.Action,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = "View details",
-                                    style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.Action),
-                                )
-                            }
-                            Icon(
-                                imageVector = if (detailsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = SunlitPalette.TextSecondary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-
-                        AnimatedVisibility(visible = detailsExpanded) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                HorizontalDivider(color = SunlitPalette.Border)
-                                SheetKeyValueRow("Origin", info.origin)
-                                SheetKeyValueRow("Transactions", info.transactionCount.toString())
-                                info.technicalDetailsLines.forEach { line ->
-                                    Text(
-                                        text = "• $line",
-                                        style = SunlitMonoStyle.copy(color = SunlitPalette.TextPrimary),
-                                    )
-                                }
-                            }
-                        }
+                    SheetKeyValueRow("Origin", info.origin)
+                    SheetKeyValueRow("Transactions", info.transactionCount.toString())
+                    info.technicalDetailsLines.forEach { line ->
+                        Text(
+                            text = "• $line",
+                            style = SunlitMonoStyle.copy(color = SunlitPalette.TextPrimary),
+                        )
                     }
                 }
             }
@@ -1172,7 +1199,7 @@ fun TransactionImpactSheet(
                 ) {
                     Button(
                         onClick = onReject,
-                        modifier = Modifier.weight(1.3f),
+                        modifier = Modifier.weight(1.25f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(vertical = 13.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -1190,19 +1217,24 @@ fun TransactionImpactSheet(
                         Text(
                             text = "Reject",
                             style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
 
                     OutlinedButton(
                         onClick = handleViewDetails,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1.1f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(vertical = 13.dp),
                         border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
                     ) {
                         Text(
-                            text = "View details",
+                            text = "Technical details",
                             style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1316,7 +1348,7 @@ private fun HeroExposureCard(
             }
 
             Text(
-                text = "View details ›",
+                text = "Technical details ›",
                 style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.Action),
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -1654,6 +1686,64 @@ private fun SheetKeyValueRow(
     }
 }
 
+@Composable
+private fun ExpandableTechnicalDetailsSection(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = SunlitPalette.SurfaceSubtle,
+        border = BorderStroke(1.dp, SunlitPalette.Border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Code,
+                        contentDescription = null,
+                        tint = SunlitPalette.Action,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Technical details",
+                        style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.Action),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = SunlitPalette.TextSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizontalDivider(color = SunlitPalette.Border)
+                    content()
+                }
+            }
+        }
+    }
+}
+
 /**
  * Shared bottom decision bar for browser review sheets.
  * HARD LOCK: When [simulationOnly] is true, NEVER renders or enables an Approve / Sign / Connect button.
@@ -1687,6 +1777,8 @@ private fun SheetDecisionActionBar(
             Text(
                 text = "Reject",
                 style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                maxLines = 1,
+                softWrap = false,
             )
         }
         return
@@ -1708,6 +1800,8 @@ private fun SheetDecisionActionBar(
             Text(
                 text = "Reject",
                 style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                maxLines = 1,
+                softWrap = false,
             )
         }
 
@@ -1734,6 +1828,9 @@ private fun SheetDecisionActionBar(
                 Text(
                     text = "Waiting for wallet",
                     style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextSecondary),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             } else {
                 Icon(
@@ -1746,6 +1843,9 @@ private fun SheetDecisionActionBar(
                 Text(
                     text = approveLabel,
                     style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

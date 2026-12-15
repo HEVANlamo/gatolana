@@ -19,6 +19,32 @@ import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
+import kotlin.math.abs
+
+enum class SkrActionKind {
+    NONE,
+    TRANSFER,
+    DELEGATE_APPROVAL,
+    AUTHORITY_CHANGE,
+    TRANSFER_AND_APPROVAL,
+}
+
+data class SkrTransactionImpact(
+    val actionKind: SkrActionKind,
+    val isTransfer: Boolean,
+    val isApprovalOrAuthority: Boolean,
+    val transferDirection: AssetChangeDirection? = null,
+    val transferAmountUi: String? = null,
+    val transferUsdValue: Double? = null,
+    val approvalKind: String? = null,
+    val approvalScopeLabel: String? = null,
+    val approvalExposedAmountUi: String? = null,
+    val approvalExposedUsd: Double? = null,
+    val isUnlimitedApproval: Boolean = false,
+    val delegateOrAuthority: String? = null,
+    val summaryLabel: String,
+    val isPriceUnavailable: Boolean = false,
+)
 
 data class TokenBalanceContext(
     val mint: String,
@@ -65,6 +91,7 @@ data class TransactionEconomicImpactResult(
     val warnings: List<String> = emptyList(),
     val isPriceUnavailable: Boolean = false,
     val attribution: CoinGeckoAttribution = CoinGeckoAttribution(),
+    val skrImpact: SkrTransactionImpact? = null,
 )
 
 /**
@@ -74,10 +101,13 @@ data class TransactionEconomicImpactResult(
  *    `SetAuthority`, or `CloseAccount`
  * 3. `confirmedOutcomeSummary` — strictly reserved for post-confirmation outcomes
  *
- * Also evaluates `sendUsd / poolLiquidityUsd` impact and runs [FakeTokenDetector] on every referenced mint.
+ * Also evaluates `sendUsd / poolLiquidityUsd` impact, separates official SKR transfers from SKR
+ * delegate/authority approvals, and runs [FakeTokenDetector.inspect] on every referenced mint.
  */
 object TransactionEconomicImpactAnalyzer {
 
+    const val OFFICIAL_SKR_MINT = FakeTokenDetector.OFFICIAL_SKR_MINT
+    const val OFFICIAL_SKR_DECIMALS = FakeTokenDetector.OFFICIAL_SKR_DECIMALS
     const val LOW_POOL_LIQUIDITY_THRESHOLD_USD = 10_000.0
     const val LOW_LIQUIDITY_IMPACT_RATIO_PCT = 5.0
     const val HIGH_PRICE_IMPACT_RATIO_PCT = 10.0
@@ -102,6 +132,7 @@ object TransactionEconomicImpactAnalyzer {
 
         for (change in assetChanges) {
             val market = marketByMint[change.mint]
+            val canonical = FakeTokenDetector.canonicalForMint(change.mint)
             val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
             val qty = change.requestedAmountUi.toDoubleOrNull()
             val computedUsd = when {
@@ -111,16 +142,16 @@ object TransactionEconomicImpactAnalyzer {
             }
             val symbol = change.symbol?.takeIf { it.isNotBlank() }
                 ?: market?.symbol?.takeIf { it.isNotBlank() }
+                ?: canonical?.symbol
                 ?: abbreviate(change.mint)
 
-            val fakeCheck = FakeTokenDetector.check(
+            FakeTokenDetector.inspect(
                 mint = change.mint,
-                symbol = symbol,
+                symbol = change.symbol?.takeIf { it.isNotBlank() } ?: market?.symbol,
                 name = market?.name,
                 cluster = cluster,
                 marketQuality = market,
-            )
-            fakeCheck.toMismatchInfo()?.let { mismatch ->
+            )?.let { mismatch ->
                 mismatches.add(mismatch)
                 warnings.add(
                     "Token identity mismatch for ${mismatch.claimedSymbol}: expected ${abbreviate(mismatch.expectedMint)}, received ${abbreviate(mismatch.receivedMint)}.",
@@ -178,6 +209,60 @@ object TransactionEconomicImpactAnalyzer {
             }
             val opcode = ix.data.firstOrNull()?.toInt()?.and(0xFF) ?: continue
             when (opcode) {
+                3, 12 -> { // Transfer / TransferChecked (fallback when caller supplies raw instructions without assetChanges)
+                    if (assetChanges.isEmpty()) {
+                        val sourceAccount = ix.accounts.getOrNull(0)?.pubkey
+                        val mintFromIx = if (opcode == 12) ix.accounts.getOrNull(1)?.pubkey else null
+                        val rawAmount = if (ix.data.size >= 9) LocalSolanaPrimitives.readU64Le(ix.data, 1) else null
+                        val acctCtx = sourceAccount?.let { tokenAccountsByAddress[it] }
+                        val balCtx = sourceAccount?.let { walletBalancesByAccount[it] }
+                            ?: (mintFromIx ?: acctCtx?.mint)?.let { walletBalancesByMint[it] }
+                        val resolvedMint = mintFromIx ?: acctCtx?.mint ?: balCtx?.mint
+                        if (rawAmount != null && resolvedMint != null) {
+                            val market = marketByMint[resolvedMint]
+                            val canonical = FakeTokenDetector.canonicalForMint(resolvedMint)
+                            val decimals = balCtx?.decimals
+                                ?: acctCtx?.decimals
+                                ?: if (opcode == 12 && ix.data.size >= 10) (ix.data[9].toInt() and 0xFF) else null
+                                ?: canonical?.decimals
+                                ?: 6
+                            val symbol = balCtx?.symbol?.takeIf { it.isNotBlank() }
+                                ?: acctCtx?.symbol?.takeIf { it.isNotBlank() }
+                                ?: market?.symbol?.takeIf { it.isNotBlank() }
+                                ?: canonical?.symbol
+                                ?: abbreviate(resolvedMint)
+                            val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
+                            val computedUsd = if (priceUsd != null) computeUsd(rawAmount, decimals, priceUsd) else null
+                            if (computedUsd == null && rawAmount > 0UL) {
+                                missingPriceOnActiveLeg = true
+                            }
+                            sendItems.add(
+                                EconomicImpactLine(
+                                    symbol = symbol,
+                                    amountUi = IndependentVerificationGate.formatUnits(rawAmount, decimals),
+                                    usdValue = computedUsd,
+                                    mint = resolvedMint,
+                                    isOutgoing = true,
+                                ),
+                            )
+                            if (mismatches.none { it.receivedMint == resolvedMint }) {
+                                FakeTokenDetector.inspect(
+                                    mint = resolvedMint,
+                                    symbol = balCtx?.symbol ?: acctCtx?.symbol ?: market?.symbol,
+                                    name = balCtx?.name ?: market?.name,
+                                    cluster = cluster,
+                                    marketQuality = market,
+                                )?.let { mismatch ->
+                                    mismatches.add(mismatch)
+                                    warnings.add(
+                                        "Token identity mismatch for ${mismatch.claimedSymbol}: expected ${abbreviate(mismatch.expectedMint)}, received ${abbreviate(mismatch.receivedMint)}.",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 4, 13 -> { // Approve / ApproveChecked
                     val tokenAccount = ix.accounts.getOrNull(0)?.pubkey
                     val mintFromIx = if (opcode == 13) ix.accounts.getOrNull(1)?.pubkey else null
@@ -244,9 +329,10 @@ object TransactionEconomicImpactAnalyzer {
                     val balCtx = targetAccount?.let { walletBalancesByAccount[it] }
                         ?: acctCtx?.mint?.let { walletBalancesByMint[it] }
                     val resolvedMint = acctCtx?.mint ?: balCtx?.mint
+                    val canonical = resolvedMint?.let { FakeTokenDetector.canonicalForMint(it) }
                     val market = resolvedMint?.let { marketByMint[it] }
-                    val decimals = balCtx?.decimals ?: acctCtx?.decimals ?: 6
-                    val symbol = balCtx?.symbol ?: acctCtx?.symbol ?: market?.symbol
+                    val decimals = balCtx?.decimals ?: acctCtx?.decimals ?: canonical?.decimals ?: 6
+                    val symbol = balCtx?.symbol ?: acctCtx?.symbol ?: market?.symbol ?: canonical?.symbol
                     val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
                     val exposedRaw = balCtx?.balanceRaw
                     val exposedUsd = if (exposedRaw != null && priceUsd != null) {
@@ -281,14 +367,16 @@ object TransactionEconomicImpactAnalyzer {
                 val key = "DELEGATE:${perm.mint.orEmpty()}:${perm.authorityAddress.orEmpty()}"
                 if (key in coveredPermissionKeys) continue
                 val balCtx = perm.mint?.let { walletBalancesByMint[it] }
+                val canonical = perm.mint?.let { FakeTokenDetector.canonicalForMint(it) }
                 val market = perm.mint?.let { marketByMint[it] }
                 val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
                 val isUnlimited = perm.title.contains("Unlimited", ignoreCase = true) ||
                     perm.detail.contains("unlimited", ignoreCase = true) ||
                     perm.kind == "SPL_APPROVE_UNLIMITED"
+                val decimals = balCtx?.decimals ?: canonical?.decimals ?: 6
                 val exposedRaw = balCtx?.balanceRaw
                 val exposedUsd = if (exposedRaw != null && priceUsd != null) {
-                    computeUsd(exposedRaw, balCtx.decimals, priceUsd)
+                    computeUsd(exposedRaw, decimals, priceUsd)
                 } else {
                     null
                 }
@@ -299,11 +387,11 @@ object TransactionEconomicImpactAnalyzer {
                         mint = perm.mint,
                         tokenAccount = balCtx?.tokenAccount,
                         delegateOrAuthority = perm.authorityAddress,
-                        symbol = balCtx?.symbol ?: market?.symbol,
+                        symbol = balCtx?.symbol ?: market?.symbol ?: canonical?.symbol,
                         scopeLabel = if (isUnlimited) "Unlimited" else "Delegate allowance",
                         isUnlimited = isUnlimited,
                         exposedRaw = exposedRaw,
-                        exposedUi = exposedRaw?.let { IndependentVerificationGate.formatUnits(it, balCtx.decimals) },
+                        exposedUi = exposedRaw?.let { IndependentVerificationGate.formatUnits(it, decimals) },
                         balanceExposedUsd = exposedUsd,
                         priceUnavailable = priceUsd == null,
                     ),
@@ -312,11 +400,13 @@ object TransactionEconomicImpactAnalyzer {
                 val key = "SET_AUTHORITY:${perm.mint.orEmpty()}"
                 if (key in coveredPermissionKeys) continue
                 val balCtx = perm.mint?.let { walletBalancesByMint[it] }
+                val canonical = perm.mint?.let { FakeTokenDetector.canonicalForMint(it) }
                 val market = perm.mint?.let { marketByMint[it] }
                 val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
+                val decimals = balCtx?.decimals ?: canonical?.decimals ?: 6
                 val exposedRaw = balCtx?.balanceRaw
                 val exposedUsd = if (exposedRaw != null && priceUsd != null) {
-                    computeUsd(exposedRaw, balCtx.decimals, priceUsd)
+                    computeUsd(exposedRaw, decimals, priceUsd)
                 } else {
                     null
                 }
@@ -327,11 +417,11 @@ object TransactionEconomicImpactAnalyzer {
                         mint = perm.mint,
                         tokenAccount = balCtx?.tokenAccount,
                         delegateOrAuthority = perm.authorityAddress,
-                        symbol = balCtx?.symbol ?: market?.symbol,
+                        symbol = balCtx?.symbol ?: market?.symbol ?: canonical?.symbol,
                         scopeLabel = "Full account authority",
                         isUnlimited = true,
                         exposedRaw = exposedRaw,
-                        exposedUi = exposedRaw?.let { IndependentVerificationGate.formatUnits(it, balCtx.decimals) },
+                        exposedUi = exposedRaw?.let { IndependentVerificationGate.formatUnits(it, decimals) },
                         balanceExposedUsd = exposedUsd,
                         priceUnavailable = priceUsd == null,
                     ),
@@ -339,16 +429,49 @@ object TransactionEconomicImpactAnalyzer {
             }
         }
 
-        // Check additional mints in market map or walletBalances for token identity spoofing
+        // Check additional mints in market map, wallet balances, or token accounts for token identity spoofing
         for ((mint, market) in marketByMint) {
             if (mismatches.any { it.receivedMint == mint }) continue
-            FakeTokenDetector.check(
+            FakeTokenDetector.inspect(
                 mint = mint,
                 symbol = market.symbol,
                 name = market.name,
                 cluster = cluster,
                 marketQuality = market,
-            ).toMismatchInfo()?.let { mismatch ->
+            )?.let { mismatch ->
+                mismatches.add(mismatch)
+                warnings.add(
+                    "Token identity mismatch for ${mismatch.claimedSymbol}: expected ${abbreviate(mismatch.expectedMint)}, received ${abbreviate(mismatch.receivedMint)}.",
+                )
+            }
+        }
+        val extraBalances = walletBalancesByMint.values + walletBalancesByAccount.values
+        for (bal in extraBalances) {
+            if (mismatches.any { it.receivedMint == bal.mint }) continue
+            val market = marketByMint[bal.mint]
+            FakeTokenDetector.inspect(
+                mint = bal.mint,
+                symbol = bal.symbol ?: market?.symbol,
+                name = bal.name ?: market?.name,
+                cluster = cluster,
+                marketQuality = market,
+            )?.let { mismatch ->
+                mismatches.add(mismatch)
+                warnings.add(
+                    "Token identity mismatch for ${mismatch.claimedSymbol}: expected ${abbreviate(mismatch.expectedMint)}, received ${abbreviate(mismatch.receivedMint)}.",
+                )
+            }
+        }
+        for (acct in tokenAccountsByAddress.values) {
+            if (mismatches.any { it.receivedMint == acct.mint }) continue
+            val market = marketByMint[acct.mint]
+            FakeTokenDetector.inspect(
+                mint = acct.mint,
+                symbol = acct.symbol ?: market?.symbol,
+                name = market?.name,
+                cluster = cluster,
+                marketQuality = market,
+            )?.let { mismatch ->
                 mismatches.add(mismatch)
                 warnings.add(
                     "Token identity mismatch for ${mismatch.claimedSymbol}: expected ${abbreviate(mismatch.expectedMint)}, received ${abbreviate(mismatch.receivedMint)}.",
@@ -412,6 +535,13 @@ object TransactionEconomicImpactAnalyzer {
             )
         }
 
+        val skrImpact = buildSkrImpact(
+            sendItems = sendItems,
+            receiveItems = receiveItems,
+            exposureDetails = exposureDetails,
+            warnings = warnings,
+        )
+
         val primaryExposure = exposureDetails.maxByOrNull { it.balanceExposedUsd ?: -1.0 }
         val firstAttribution = marketByMint.values.firstOrNull()?.attribution
             ?.let { CoinGeckoAttribution(it.text.ifBlank { GatolanaContract.COINGECKO_ATTRIBUTION_TEXT }, it.url.ifBlank { GatolanaContract.COINGECKO_ATTRIBUTION_URL }) }
@@ -436,7 +566,134 @@ object TransactionEconomicImpactAnalyzer {
             warnings = warnings.distinct(),
             isPriceUnavailable = missingPriceOnActiveLeg,
             attribution = firstAttribution,
+            skrImpact = skrImpact,
         )
+    }
+
+    private fun buildSkrImpact(
+        sendItems: List<EconomicImpactLine>,
+        receiveItems: List<EconomicImpactLine>,
+        exposureDetails: List<EconomicExposureDetail>,
+        warnings: MutableList<String>,
+    ): SkrTransactionImpact? {
+        val skrSend = sendItems.filter { it.mint == OFFICIAL_SKR_MINT }
+        val skrReceive = receiveItems.filter { it.mint == OFFICIAL_SKR_MINT }
+        val skrExposures = exposureDetails.filter { it.mint == OFFICIAL_SKR_MINT }
+        if (skrSend.isEmpty() && skrReceive.isEmpty() && skrExposures.isEmpty()) return null
+
+        val hasTransfer = skrSend.isNotEmpty() || skrReceive.isNotEmpty()
+        val hasApproval = skrExposures.isNotEmpty()
+
+        val transferLines = if (skrSend.isNotEmpty()) skrSend else skrReceive
+        val transferDirection = when {
+            skrSend.isNotEmpty() -> AssetChangeDirection.OUTGOING
+            skrReceive.isNotEmpty() -> AssetChangeDirection.INCOMING
+            else -> null
+        }
+        val transferAmountUi = when {
+            transferLines.isEmpty() -> null
+            transferLines.size == 1 -> transferLines.single().amountUi
+            else -> {
+                val parsed = transferLines.mapNotNull { it.amountUi.toBigDecimalOrNull() }
+                if (parsed.size == transferLines.size) {
+                    parsed.fold(BigDecimal.ZERO) { acc, v -> acc.add(v) }
+                        .stripTrailingZeros()
+                        .toPlainString()
+                } else {
+                    transferLines.first().amountUi
+                }
+            }
+        }
+        val transferUsdValue = when {
+            transferLines.isEmpty() -> null
+            transferLines.all { it.usdValue != null } -> transferLines.sumOf { it.usdValue ?: 0.0 }
+            else -> null
+        }
+
+        val primarySkrExposure = skrExposures.maxByOrNull { it.balanceExposedUsd ?: -1.0 }
+        val isAuthorityChangeOnly = hasApproval && skrExposures.all { it.kind == "SET_AUTHORITY" }
+        val approvalExposedUsd = when {
+            skrExposures.isEmpty() -> null
+            skrExposures.any { it.balanceExposedUsd == null } -> null
+            else -> skrExposures.sumOf { it.balanceExposedUsd ?: 0.0 }
+        }
+        val isUnlimitedApproval = skrExposures.any { it.isUnlimited }
+
+        val actionKind = when {
+            hasTransfer && hasApproval -> SkrActionKind.TRANSFER_AND_APPROVAL
+            hasTransfer -> SkrActionKind.TRANSFER
+            isAuthorityChangeOnly -> SkrActionKind.AUTHORITY_CHANGE
+            else -> SkrActionKind.DELEGATE_APPROVAL
+        }
+
+        val summaryParts = ArrayList<String>(2)
+        if (hasTransfer && transferAmountUi != null) {
+            val sign = if (transferDirection == AssetChangeDirection.INCOMING) "+" else "-"
+            val usdText = transferUsdValue?.let(::formatReferenceUsd)
+                ?: WalletExposureScanner.PRICE_UNAVAILABLE_LABEL
+            summaryParts.add("SKR transfer: $sign$transferAmountUi SKR ($usdText)")
+        }
+        if (hasApproval && primarySkrExposure != null) {
+            val usdText = approvalExposedUsd?.let(::formatReferenceUsd)
+                ?: WalletExposureScanner.PRICE_UNAVAILABLE_LABEL
+            val qtyText = primarySkrExposure.exposedUi
+            if (primarySkrExposure.kind == "SET_AUTHORITY") {
+                val label = if (qtyText != null) {
+                    "SKR authority change: $qtyText SKR exposed ($usdText)"
+                } else {
+                    "SKR authority change: full account authority ($usdText)"
+                }
+                summaryParts.add(label)
+                warnings.add(
+                    "SKR account authority change (not a transfer): transfers full control of ${qtyText?.let { "$it SKR" } ?: "your SKR account"} ($usdText).",
+                )
+            } else {
+                val scopeTag = if (isUnlimitedApproval) " (Unlimited)" else ""
+                val label = if (qtyText != null) {
+                    "SKR delegate approval$scopeTag: $qtyText SKR exposed ($usdText)"
+                } else {
+                    "SKR delegate approval$scopeTag: balance exposure ($usdText)"
+                }
+                summaryParts.add(label)
+                val exposurePhrase = if (qtyText != null) "up to $qtyText SKR ($usdText)" else "your SKR balance ($usdText)"
+                val warningMsg = if (isUnlimitedApproval) {
+                    "SKR spender approval (not a transfer): delegate can move $exposurePhrase without another signature."
+                } else {
+                    "SKR spender approval (not a transfer): delegate can move $exposurePhrase."
+                }
+                warnings.add(warningMsg)
+            }
+        }
+
+        val priceUnavailable = (hasTransfer && transferUsdValue == null) ||
+            (hasApproval && (approvalExposedUsd == null || skrExposures.any { it.priceUnavailable }))
+
+        return SkrTransactionImpact(
+            actionKind = actionKind,
+            isTransfer = hasTransfer,
+            isApprovalOrAuthority = hasApproval,
+            transferDirection = transferDirection,
+            transferAmountUi = transferAmountUi,
+            transferUsdValue = transferUsdValue,
+            approvalKind = primarySkrExposure?.kind,
+            approvalScopeLabel = primarySkrExposure?.scopeLabel,
+            approvalExposedAmountUi = primarySkrExposure?.exposedUi,
+            approvalExposedUsd = approvalExposedUsd,
+            isUnlimitedApproval = isUnlimitedApproval,
+            delegateOrAuthority = primarySkrExposure?.delegateOrAuthority,
+            summaryLabel = summaryParts.joinToString(" · "),
+            isPriceUnavailable = priceUnavailable,
+        )
+    }
+
+    private fun formatReferenceUsd(usd: Double): String {
+        val absVal = abs(usd)
+        return when {
+            absVal >= 1_000.0 -> String.format(Locale.US, "$%,.2f", usd)
+            absVal >= 0.01 -> String.format(Locale.US, "$%.2f", usd)
+            absVal >= 0.0001 -> String.format(Locale.US, "$%.4f", usd)
+            else -> String.format(Locale.US, "$%.6f", usd)
+        }
     }
 
     private fun computeUsd(rawAmount: ULong, decimals: Int, priceUsd: Double): Double? {
