@@ -1,6 +1,36 @@
-# Gatolana
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/gatolana-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="branding/gatolana-logo-light.svg" />
+    <img src="branding/gatolana-logo-light.svg" alt="Gatolana" width="280" />
+  </picture>
+</p>
 
-**Browser-first, wallet-agnostic Solana review layer for Android and Solana Seeker.**
+<p align="center">
+  <b>Inspect links, Token-2022 mint risks, signatures, and wallet exposure before you sign.<br />
+  A browser-first, wallet-agnostic Solana review layer for Android and Solana Seeker.</b>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-native-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Native Android" />
+  <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin and Jetpack Compose" />
+  <img src="https://img.shields.io/badge/Solana%20Mobile-MWA%202.0%20%2F%20Seeker%20Connect-9945FF?style=flat-square&logo=solana&logoColor=white" alt="Solana Mobile MWA 2.0" />
+  <img src="https://img.shields.io/badge/Market%20data-CoinGecko%20Pro-8DC63F?style=flat-square" alt="Market data by CoinGecko Pro" />
+  <img src="https://img.shields.io/badge/APK-v2.2.0%20%C2%B7%202.82%20MB-2457E6?style=flat-square" alt="Signed Release APK v2.2.0" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/HEVANlamo/gatolana/releases/latest/download/gatolana-release.apk"><b>Download the APK</b></a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="https://www.youtube.com/watch?v=sQRtMpXBKB4"><b>Demo video</b></a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="https://gatolana.hiehie3829.workers.dev"><b>Web portal</b></a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="#real-device-screenshots-v220">Screenshots</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="#judge-testing-guide-install-apk--test-on-device">Judge guide</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="#architecture--repository-layout">Architecture</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="#privacy--security-guarantees">Privacy</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;
+  <a href="#build-test--verify-locally">Setup</a>
+</p>
+
+---
 
 Gatolana sits between everyday mobile links and your external Solana wallet. Set Gatolana as Android's default browser (`ROLE_BROWSER`) to catch lookalike phishing links before pages render, inspect SPL and Token-2022 mint risks directly over token pages and QR codes, preview token-flow and spender-delegate impact on dApp transactions, and send only verified, unsigned payloads to Phantom, Solflare, Backpack, or Seed Vault via Mobile Wallet Adapter (MWA 2.0).
 
