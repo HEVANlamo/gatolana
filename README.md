@@ -62,28 +62,34 @@ Gatolana sits between everyday mobile links and your external Solana wallet. Set
 - **Android Default Browser (`ROLE_BROWSER`) & Custom Tabs Handler:** Declares generic `http`/`https` handling on `BrowserRouterActivity`, `CATEGORY_APP_BROWSER` on `MainActivity`, and `GatolanaCustomTabsService`. External suspicious, blocklisted, Solana Pay, Squads, or token links open cleanly in a translucent `GateActivity` bottom sheet without hiding the app stack; regular websites load straight into Gatolana Browser.
 - **12-Platform Pre-Navigation & SPA Token Inspection:** `UnifiedUrlRouter` classifies links identically across external intents, Share sheets (`ACTION_SEND`), text selection (`ACTION_PROCESS_TEXT`), address bar input, WebView navigation, and SPA client-side route transitions for **Pump.fun**, **Solscan**, **DexScreener**, **Jupiter (`jup.ag`)**, **Birdeye**, **GeckoTerminal**, **GMGN**, **Raydium**, **RugCheck**, **Solana Explorer**, **Axiom**, and **Photon**. Solscan `/account/<ADDRESS>` checks on-chain program ownership (`Tokenkeg...` / `TokenzQd...`) so non-mint wallet addresses are never mislabeled as tokens.
 - **Embedded Web3 Browser Firewall:** Injects Wallet Standard (`Gatolana`) and `window.solana` at `document_start` inside `ProtectedBrowserScreen`. Routes `signTransaction`, `signAllTransactions`, `signAndSendTransaction`, and `signMessage` through on-device instruction decoding, counterparty classification, and economic impact simulation before handing off to MWA 2.0.
+- **CameraX QR Code Scanner & Manual Verification (`Scan` tab):** Uses CameraX + ZXing to decode on the first frame (with manual paste fallback) and directly inspect **4 payload types**: Solana SPL/Token-2022 mints, 12-platform token URLs, **Solana Pay URIs** (`solana:...`), and **Squads v4 proposal URIs** — reading on-chain state before showing review details.
+- **Simulated Examples & Live Devnet dApp (`Settings -> Devnet test mode -> Devnet verification`):** Ships **7 interactive verification scenarios** so judges and users can test every risk sheet safely without risking funds:
+  - **6 Read-Only Simulated Examples (wallet signing disabled):**
+    1. *Phishing domain* (`jupiter-rewards.example` lookalike flagged before loading)
+    2. *Suspicious connection* (unverified lookalike `connect()` request)
+    3. *Blind signature* (opaque binary hex payload and SIWS domain mismatch)
+    4. *Unlimited approval* (SPL `Approve u64::MAX` on USDC exposing `$4,820.00` priced via CoinGecko)
+    5. *Fake token & address poisoning* (spoofed USDC mint `7xK9...mP28` vs `EPjF...Dt1v` and lookalike recipient)
+    6. *Token-2022 risky permissions* (active Permanent Delegate and Freeze Authority)
+  - **Scenario 7 (Live Devnet MWA Transaction):** Opens local `demo_dapp.html` inside Gatolana Browser for a real `0.0001 SOL` Devnet self-transfer signed via MWA.
+- **Squads v4 Multisig Co-Signer (`Wallet -> Squads Co-Signer`):** Independent on-chain Squads v4 proposal review (`Proposal #N`, multisig threshold and state, decoded vault instructions) with **Approve & Execute**, **Execute Proposal**, and **Reject** actions signed non-custodially via MWA 2.0, plus one-tap **Start Devnet session** (`/v1/demo/session`) to provision a live Devnet Squads vault and active proposals for end-to-end testing.
 - **Seeker Ecosystem Integration (SGT + SKR):**
   - Verifies official **Seeker Genesis Token** (`GT22s89nU4iWFkNXj1Bw6uYhJJWDRPpShHt4Bk8f99Te`) ownership with four explicit states (`Verified SGT`, `No SGT found`, `Network mismatch`, `Rpc unavailable`). Does **not** fabricate hardware attestation over RPC (`Hardware origin: Not verifiable via RPC`).
   - Tracks official **SKR** (`SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3`) balance, alerts on counterfeit SKR lookalike mints, and scans active SPL/Token-2022 spender delegates across wallet holdings with one-tap `Revoke` transaction building.
-- **Built-In Devnet Test Mode:** Clean production home (`Browser` | `Scan` | `History` | `Wallet`), while judges and developers can enable `Settings -> Devnet test mode` to run deterministic end-to-end Squads multisig proposal and Devnet voting scenarios via `/v1/demo/session`.
 
 ---
 
-## 60-Second Judge Testing Guide
+## Judge Testing Guide (Install APK & Test on Device)
 
-### Option A — Quick Interactive Verification on Web Portal
-Open **https://gatolana.hiehie3829.workers.dev** to watch the chaptered 3-minute walkthrough, verify live CoinGecko/RPC domain & token checks directly from your browser, and scan the APK QR code straight onto Android.
-
-### Option B — Full Device / Emulator Verification (`app.gatolana.mobile`)
-1. **Install Signed Release APK (`v2.2.0`):** Download `gatolana-release.apk` (`3.18 MB`, universal `arm64-v8a` + `x86_64`) from [GitHub Releases](https://github.com/HEVANlamo/gatolana/releases/tag/v2.2.0) and verify signer fingerprint `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`.
-2. **Set Gatolana as Default Browser:** Tap **Set as default browser** at the top of the `Browser` tab (or configure in Android Settings -> Default apps -> Browser app).
-3. **Test 3 Core Link Flows (from Notes, Email, or the Submission Web Portal's Judge Kit):**
+1. **Install Signed Release APK (`v2.2.0`):** Download `gatolana-release.apk` (`2.82 MB`, universal `arm64-v8a` + `x86_64`) from [GitHub Releases](https://github.com/HEVANlamo/gatolana/releases/tag/v2.2.0) (SHA-256 `2ed3e87df7a2a5a523240782922fd2c2a168662853610e66604f52131019e45b`, signer cert `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`).
+2. **Set Gatolana as Default Browser:** Open Gatolana -> tap **Set as default browser** at the top of the `Browser` tab (or set in Android Settings -> Default apps -> Browser app).
+3. **Test External Link Interception (from Notes, Email, or Browser):**
    - **Phishing Warning Sheet:** `https://seeker-claim-airdrop.example/claim` -> opens warning sheet over the calling app; tap **Go back** to return directly.
    - **Pre-Navigation Token-2022 Sheet:** `https://solscan.io/token/2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` (PayPal USD) -> inspects `Token-2022` permissions (`Mint authority`, `Freeze authority`, `Permanent delegate`) before **Continue to website**.
    - **Normal Website:** `https://www.bbc.com` -> opens directly inside Gatolana Browser with zero interstitial prompts.
-4. **Test Scan & Manual Token Check:** Open the **Scan** tab -> paste Bonk (`DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263`) or any Pump.fun/Solscan URL -> inspect revoked authorities and liquidity.
-5. **Connect MWA Wallet & Check Exposure:** Open **Wallet** -> tap **Connect wallet** (`Phantom`, `Solflare`, `Backpack`, or `FakeWallet`) -> switch between **Mainnet** and **Devnet**, inspect **Wallet exposure**, or tap **Review permissions**.
-6. **Optional Devnet Proposal Flow:** Go to **Settings -> Devnet test mode** -> open **Devnet Test Scenarios** to provision a Devnet Vault & Squads v4 proposal session via `/v1/demo/session` and sign/execute on Devnet.
+4. **Test Scan (QR Code & Manual Check):** Open the **Scan** tab -> scan a QR code or paste Bonk (`DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263`), a Solana Pay URI (`solana:...`), or a Squads proposal URI to inspect authorities, concentration, and market depth.
+5. **Test 6 Read-Only Simulated Examples + Live Devnet dApp:** Open **Settings -> Devnet test mode** -> **Devnet verification** to trigger Scenarios 1–6 (phishing, suspicious connect, blind signature, unlimited approval, fake token poisoning, Token-2022 permissions) and Scenario 7 (`demo_dapp.html` live `0.0001 SOL` Devnet transfer).
+6. **Test Wallet (MWA 2.0), SGT/SKR Exposure & Squads v4 Co-Signer:** Open **Wallet** -> tap **Connect wallet** (`Phantom`, `Solflare`, `Backpack`, or `FakeWallet`) to inspect **Seeker Genesis Token**, **SKR balance**, and **Wallet exposure** (`Review permissions`), then open **Squads Co-Signer -> Start Devnet session** to inspect and sign real on-chain Squads v4 proposals (**Approve & Execute** / **Reject**).
 
 ---
 
