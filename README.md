@@ -23,7 +23,7 @@ Gatolana sits between everyday mobile links and your external Solana wallet. Set
 ## The Problem & How Gatolana Solves It
 
 1. **Lookalike Links in Chat & Email Apps:** Attackers send spoofed Solana or Seeker claim domains inside Gmail, Telegram, X, and Discord. Gatolana registers as Android's default browser (`ROLE_BROWSER`) and `CustomTabsService` handler, intercepts external links over the calling app in `GateActivity`, flags multi-signal phishing domains, and lets users tap **Go back** straight to the source app. Normal everyday websites load directly inside Gatolana Browser with zero friction prompts.
-2. **Hidden Token-2022 & Liquidity Traps:** Explorer and DEX links rarely surface critical mint controls upfront. When a user taps a token or pool link (pre-navigation or inside client-side Next.js/SPA routing) or scans a QR code, Gatolana displays on-chain authority status (`Mint authority`, `Freeze authority`, `Transfer fee`, `Permanent delegate`) alongside CoinGecko market depth (`Liquidity`, `24h volume`, `Top 10 holders`) before page interaction.
+2. **Counterfeit Tokens, Hidden Token-2022 & Thin Liquidity Traps:** Explorer and DEX links rarely surface spoofed mints, shallow pools, or dangerous mint authorities upfront. When a user taps a token or pool link (pre-navigation or inside client-side Next.js/SPA routing) or scans a QR code, Gatolana checks the mint against an offline canonical registry (`Token identity mismatch`), decodes on-chain authorities (`Mint authority`, `Freeze authority`, `Transfer fee`, `Permanent delegate`), and surfaces CoinGecko market depth (`Liquidity`, `Pool age`, `24h volume`, `Top 10 holders`) before page interaction.
 3. **Blind Mobile Signing & Residual Delegates:** Users sign transactions without seeing net token outflows or unlimited SPL token approvals left on-chain. Gatolana's embedded Web3 Browser Firewall exposes a Wallet Standard + `window.solana` provider inside the WebView, decodes SPL/Token-2022/legacy/v0 payloads locally on-device, displays USD-denominated delegate exposure, and lets users revoke active approvals in one MWA transaction.
 
 ---
@@ -62,6 +62,8 @@ Gatolana sits between everyday mobile links and your external Solana wallet. Set
 - **Android Default Browser (`ROLE_BROWSER`) & Custom Tabs Handler:** Declares generic `http`/`https` handling on `BrowserRouterActivity`, `CATEGORY_APP_BROWSER` on `MainActivity`, and `GatolanaCustomTabsService`. External suspicious, blocklisted, Solana Pay, Squads, or token links open cleanly in a translucent `GateActivity` bottom sheet without hiding the app stack; regular websites load straight into Gatolana Browser.
 - **12-Platform Pre-Navigation & SPA Token Inspection:** `UnifiedUrlRouter` classifies links identically across external intents, Share sheets (`ACTION_SEND`), text selection (`ACTION_PROCESS_TEXT`), address bar input, WebView navigation, and SPA client-side route transitions for **Pump.fun**, **Solscan**, **DexScreener**, **Jupiter (`jup.ag`)**, **Birdeye**, **GeckoTerminal**, **GMGN**, **Raydium**, **RugCheck**, **Solana Explorer**, **Axiom**, and **Photon**. Solscan `/account/<ADDRESS>` checks on-chain program ownership (`Tokenkeg...` / `TokenzQd...`) so non-mint wallet addresses are never mislabeled as tokens.
 - **Embedded Web3 Browser Firewall:** Injects Wallet Standard (`Gatolana`) and `window.solana` at `document_start` inside `ProtectedBrowserScreen`. Routes `signTransaction`, `signAllTransactions`, `signAndSendTransaction`, and `signMessage` through on-device instruction decoding, counterparty classification, and economic impact simulation before handing off to MWA 2.0.
+- **Fake Token & Address Poisoning Detection (`FakeTokenDetector` + `AddressSafetyAnalyzer`):** Runs an offline canonical Solana mint registry (`USDC`, `USDT`, `SOL`, `JUP`, `BONK`, `WIF`, `PYUSD`, `SKR`, `JLP`, etc.) with zero-width character stripping and Cyrillic/Greek homoglyph normalization across Link Review, QR Scan, and Transaction Review. Flags counterfeit assets with explicit `Token identity mismatch` (`Expected mint` vs. `Received mint`) paired with CoinGecko pool liquidity and pool age, and warns on lookalike recipient addresses sharing prefix/suffix characters.
+- **CoinGecko Economic Impact, Thin Liquidity & Market Honesty (`TransactionEconomicImpactAnalyzer`):** Uses CoinGecko Pro & GeckoTerminal Solana market data directly inside pre-sign decisions—calculating `Estimated value change`, USD `Balance exposed` for SPL `Approve` / `SetAuthority` permissions (`min(allowance, walletBalance) * priceUsd`), `Pool liquidity`, `Pool age`, `24h volume`, and `Top 10 holders`, while flagging thin pool liquidity / high price impact (`sendUsd / poolLiquidityUsd`). Missing prices always display `Reference price unavailable` (never coerced to `$0.00`), and CoinGecko tracking is never presented as a safety endorsement.
 - **CameraX QR Code Scanner & Manual Verification (`Scan` tab):** Uses CameraX + ZXing to decode on the first frame (with manual paste fallback) and directly inspect **4 payload types**: Solana SPL/Token-2022 mints, 12-platform token URLs, **Solana Pay URIs** (`solana:...`), and **Squads v4 proposal URIs** — reading on-chain state before showing review details.
 - **Simulated Examples & Live Devnet dApp (`Settings -> Devnet test mode -> Devnet verification`):** Ships **7 interactive verification scenarios** so judges and users can test every risk sheet safely without risking funds:
   - **6 Read-Only Simulated Examples (wallet signing disabled):**
@@ -103,7 +105,7 @@ External App (Gmail / Telegram / X / Notes / QR / Share Sheet)
    │
    ├── 1. Local URL & Heuristic Check (UnifiedUrlRouter + LocalDomainAnalyzer)
    ├── 2. Hostname-Only Domain Check ─► GET /v1/guard/domain?host=<bare-host>
-   ├── 3. Token & Market Inspection  ─► GET /v1/market/token/:mint + Solana RPC
+   ├── 3. Token & Market Inspection  ─► GET /v1/review/token/:mint + Solana RPC
    ├── 4. Embedded WebView Firewall  ─► Wallet Standard / window.solana Bridge
    │                                    └─ Local TX Decoder + Simulation
    └── 5. Non-Custodial Signing      ─► MWA 2.0 / Seeker Connect (External Wallet)
@@ -111,7 +113,7 @@ External App (Gmail / Telegram / X / Notes / QR / Share Sheet)
 Cloudflare Worker Backend (Hono TypeScript @ gatolana-worker.hiehie3829.workers.dev)
    ├── /v1/guard/*      Hostname-only domain verification & address identity check
    ├── /v1/market/*     CoinGecko Pro & GeckoTerminal token/pool market proxy
-   ├── /v1/review/*     Squads v4 proposal parser & unsigned transaction builder
+   ├── /v1/review/*     Token review, Squads v4 proposal parser & unsigned transaction builder
    ├── /v1/seeker/*     SGT (`GT22s...99Te`), SKR balance & SPL delegate inspection
    ├── /v1/demo/*       Deterministic Devnet Vault & proposal demo session
    └── /.well-known/*   Android App Links (`assetlinks.json`), /health, /privacy, /terms
@@ -142,6 +144,7 @@ Cloudflare Worker Backend (Hono TypeScript @ gatolana-worker.hiehie3829.workers.
 ### Prerequisites
 - JDK 17 (Temurin recommended), Android SDK (`compileSdk 37`, `targetSdk 35`, `minSdk 26`)
 - Node.js 22+ & npm
+- Environment variable reference: see [`.env.example`](.env.example) (all API keys and signing secrets remain outside Git)
 
 ### 1. Cloudflare Worker (TypeScript, Typecheck & Unit Tests)
 ```bash
