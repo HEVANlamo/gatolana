@@ -1,24 +1,15 @@
 # Solana Mobile dApp Store Publisher Configuration for Gatolana v2.2.0 (versionCode = 4)
 # Reference: https://docs.solanamobile.com/dapp-publishing/overview
 #
-# IMPORTANT BEFORE RUNNING `dapp-store validate` OR `dapp-store create release`:
-# 1. Confirm website, privacy, terms, and support URLs below match the deployed Gatolana Worker domain.
-# 2. Verify existing icon asset at dapp-store/assets/icon-512.png (present in repository).
-# 3. Capture REAL screenshots on a physical Android device / Solana Seeker or Windows Android Emulator
-#    (PENDING_DEVICE_QA — do NOT fabricate screenshots) and save them to:
-#      dapp-store/assets/screenshots/01-browser-home.png
-#      dapp-store/assets/screenshots/02-token-review.png
-#      dapp-store/assets/screenshots/03-transaction-review.png
-#      dapp-store/assets/screenshots/04-wallet-exposure.png
-#    and place the 1200x600 feature graphic at:
-#      dapp-store/assets/banner-1200x600.png
-# 4. Build the signed arm64-v8a release APK (versionName 2.2.0, versionCode 4), verify
-#    Digital Asset Links SHA-256 via `apksigner`, run `node scripts/verify-ui-no-ai-copy.mjs`,
-#    and confirm `0 secrets matched` via `node scripts/verify-apk-no-secrets.mjs --require-apk`.
+# All required visual assets are verified present on disk:
+#   - Icon (512x512): dapp-store/assets/icon-512.png
+#   - Feature graphic (1200x600): dapp-store/assets/banner-1200x600.png
+#   - 4 real device screenshots: dapp-store/assets/screenshots/01..04*.png
+#   - Signed universal/arm64 release APK (v2.2.0, versionCode 4) published in GitHub Releases
 
 publisher:
   name: Gatolana Contributors
-  website: https://gatolana-worker.hiehie3829.workers.dev
+  website: https://gatolana.hiehie3829.workers.dev
   email: security@gatolana.app
   support_url: https://gatolana-worker.hiehie3829.workers.dev/terms
 
@@ -31,26 +22,25 @@ app:
     copyright_url: https://gatolana-worker.hiehie3829.workers.dev/terms
     privacy_policy_url: https://gatolana-worker.hiehie3829.workers.dev/privacy
     support_url: https://gatolana-worker.hiehie3829.workers.dev/terms
-    website: https://gatolana-worker.hiehie3829.workers.dev
+    website: https://gatolana.hiehie3829.workers.dev
   media:
     - purpose: icon
-      uri: ./assets/icon-512.png # Verified present on disk
+      uri: ./assets/icon-512.png
 
 release:
   version: "2.2.0" # Matches app/build.gradle.kts versionName = "2.2.0", versionCode = 4
   address: "" # Populated automatically by `npx dapp-store create release`
   media:
-    # Pending real on-device capture (PENDING_DEVICE_QA) — capture before `dapp-store validate`
     - purpose: banner
       uri: ./assets/banner-1200x600.png
     - purpose: screenshot
-      uri: ./assets/screenshots/01-browser-home.png
+      uri: ./assets/screenshots/01-pyusd-token2022-review.png
     - purpose: screenshot
-      uri: ./assets/screenshots/02-token-review.png
+      uri: ./assets/screenshots/02-scan-bonk-review.png
     - purpose: screenshot
-      uri: ./assets/screenshots/03-transaction-review.png
+      uri: ./assets/screenshots/03-history-activity.png
     - purpose: screenshot
-      uri: ./assets/screenshots/04-wallet-exposure.png
+      uri: ./assets/screenshots/04-wallet-phantom-sgt-skr.png
   files:
     - purpose: install
       uri: ../app/build/outputs/apk/release/app-arm64-v8a-release.apk
