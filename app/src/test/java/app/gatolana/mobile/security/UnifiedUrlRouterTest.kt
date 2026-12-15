@@ -6,6 +6,7 @@ import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -160,7 +161,9 @@ class UnifiedUrlRouterTest {
         assertEquals("jup.ag", jupRewards.domainAnalysis.resemblesKnownDomain)
         assertTrue(jupRewards.domainAnalysis.reasons.any { it.contains("This domain resembles jup.ag") })
         assertFalse(jupRewards.isKnownDappHost)
-        assertNull(jupRewards.decisionKey)
+        // SUSPICIOUS emits a host-scoped decisionKey so GateActivity "Proceed anyway" succeeds once
+        // without duplicate warning sheets, while BLOCKLISTED keeps decisionKey == null.
+        assertEquals("suspicious:jupiter-rewards.example", jupRewards.decisionKey)
 
         // Suspicious typosquat with a token path MUST still hit SECURITY_WARNING (SUSPICIOUS > TOKEN_LINK)
         val solscam = UnifiedUrlRouter.route("https://solscam.io/token/$BONK_MINT")
@@ -278,10 +281,12 @@ class UnifiedUrlRouterTest {
         assertEquals("solscan.io:account:$WALLET_ADDR:MAINNET_BETA", solscanMainnet.decisionKey)
         assertFalse(UnifiedUrlRouter.isSameDecision(solscanA.decisionKey, solscanMainnet.decisionKey))
 
-        // /token/ vs /account/ MUST produce distinct keys
+        // /token/ vs /account/ keep distinct canonical strings, while isSameDecision treats them as
+        // equivalent on the same host + address + cluster so explorer redirects do not double-prompt.
         val solscanAsToken = UnifiedUrlRouter.route("https://solscan.io/token/$WALLET_ADDR?cluster=devnet")
         assertEquals("solscan.io:token:$WALLET_ADDR:DEVNET", solscanAsToken.decisionKey)
-        assertFalse(UnifiedUrlRouter.isSameDecision(solscanA.decisionKey, solscanAsToken.decisionKey))
+        assertNotEquals(solscanA.decisionKey, solscanAsToken.decisionKey)
+        assertTrue(UnifiedUrlRouter.isSameDecision(solscanA.decisionKey, solscanAsToken.decisionKey))
 
         // Null / blank keys never match
         assertFalse(UnifiedUrlRouter.isSameDecision(null, null))

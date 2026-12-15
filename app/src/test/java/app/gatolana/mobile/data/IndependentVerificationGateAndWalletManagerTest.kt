@@ -473,7 +473,13 @@ class IndependentVerificationGateAndWalletManagerTest {
             assertTrue(vm.uiState.value.demoSession?.ready == true)
 
             // 3. Offline token inspection fallback still verifies Token-2022 mint on-chain and never fakes $0.00
+            //    (await the single transient 503 retry in ProxyApiClient before local RPC fallback completes)
             vm.handleGateInput("Check $TRAP_MINT right now")
+            var waitedMs = 0L
+            while (vm.uiState.value.activeTokenReview == null && waitedMs < 2_000L) {
+                kotlinx.coroutines.delay(25L)
+                waitedMs += 25L
+            }
             val tokReview = vm.uiState.value.activeTokenReview
             assertNotNull(tokReview)
             assertEquals("token-2022", tokReview!!.tokenProgram)
