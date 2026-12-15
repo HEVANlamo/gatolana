@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/Solana%20Mobile-MWA%202.0%20%2F%20Seeker%20Connect-9945FF?style=flat-square&logo=solana&logoColor=white" alt="Solana Mobile MWA 2.0" />
   <img src="https://img.shields.io/badge/Market%20data-CoinGecko%20Pro-8DC63F?style=flat-square" alt="Market data by CoinGecko Pro" />
   <img src="https://img.shields.io/badge/APK-v2.2.0%20%C2%B7%202.82%20MB-2457E6?style=flat-square" alt="Signed Release APK v2.2.0" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0F172A?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
@@ -240,8 +241,9 @@ curl -i "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=htt
 
 ---
 
-## Attribution
+## Attribution & License
 
 - Token market data, prices, 24h volume, and DEX pool liquidity are provided by [CoinGecko](https://www.coingecko.com).
+- Released under the [MIT License](LICENSE).
 
 **Disclaimer:** Gatolana surfaces on-chain token authorities, domain heuristics, market metrics, and decoded transaction impact to assist user verification. Always verify recipients and amounts inside your wallet before signing.
