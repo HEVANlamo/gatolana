@@ -43,3 +43,10 @@
 -keep class androidx.camera.** { *; }
 -keepclassmembers class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
 -keep class com.google.zxing.** { *; }
+
+# Embedded Web3 Browser Bridge (@JavascriptInterface)
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class app.gatolana.mobile.browser.BrowserFirewallBridge { *; }

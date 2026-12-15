@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Gatolana Demo dApp (Devnet)</title>
+  <style>
+    :root {
+      --bg: #f6f4ef;
+      --surface: #ffffff;
+      --ink: #141923;
+      --muted: #4b5563;
+      --border: #d8d3c8;
+      --accent: #0f1ead;
+      --accent-ink: #ffffff;
+      --demo-bg: #eef2ff;
+      --demo-ink: #1e3a8a;
+      --ok: #047857;
+      --err: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.45;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--demo-bg);
+      color: var(--demo-ink);
+      border: 1px solid #c7d2fe;
+    }
+    h1 {
+      font-size: 19px;
+      margin: 0;
+    }
+    .meta {
+      font-size: 13px;
+      color: var(--muted);
+      word-break: break-all;
+      margin: 4px 0;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--surface);
+      color: var(--ink);
+      text-align: left;
+    }
+    button.primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .row-split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    pre#log {
+      margin: 0;
+      padding: 12px;
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 10px;
+      min-height: 140px;
+      max-height: 280px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .ok { color: var(--ok); font-weight: 600; }
+    .err { color: var(--err); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header-row">
+      <h1>Gatolana Devnet dApp</h1>
+      <span class="badge">Demo · Devnet</span>
+    </div>
+    <p class="meta">Origin: <span id="originValue" class="mono">checking...</span></p>
+    <p class="meta">Provider: <span id="providerStatus" class="mono">checking...</span></p>
+    <p class="meta">Wallet: <span id="walletAddress" class="mono">Not connected</span></p>
+  </div>
+
+  <div class="card">
+    <div class="actions">
+      <button id="btnConnect" class="primary" type="button">1. Connect Wallet</button>
+      <button id="btnSignMessage" type="button">2. Sign Harmless Message</button>
+      <button id="btnSelfTransfer" type="button">3. Send 0.0001 SOL Self-Transfer (Devnet)</button>
+      <div class="row-split">
+        <button id="btnDisconnect" type="button">Disconnect</button>
+        <button id="btnClearLog" type="button">Clear Log</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="header-row">
+      <strong>Status Log</strong>
+      <span id="lastState" class="mono">Idle</span>
+    </div>
+    <pre id="log">Ready.</pre>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var DEVNET_RPC_URL = 'https://api.devnet.solana.com';
+      var SELF_TRANSFER_LAMPORTS = 100000; // 0.0001 SOL
+      var BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+      var BASE58_MAP = Object.create(null);
+      for (var i = 0; i < BASE58_ALPHABET.length; i++) {
+        BASE58_MAP[BASE58_ALPHABET.charAt(i)] = i;
+      }
+
+      var originEl = document.getElementById('originValue');
+      var providerEl = document.getElementById('providerStatus');
+      var walletEl = document.getElementById('walletAddress');
+      var lastStateEl = document.getElementById('lastState');
+      var logEl = document.getElementById('log');
+
+      var btnConnect = document.getElementById('btnConnect');
+      var btnSignMessage = document.getElementById('btnSignMessage');
+      var btnSelfTransfer = document.getElementById('btnSelfTransfer');
+      var btnDisconnect = document.getElementById('btnDisconnect');
+      var btnClearLog = document.getElementById('btnClearLog');
+
+      function appendLog(line, isError) {
+        var ts = new Date().toISOString().slice(11, 19);
+        var prefix = isError ? '[ERR] ' : '[OK] ';
+        logEl.textContent += '\n' + ts + ' ' + prefix + line;
+        logEl.scrollTop = logEl.scrollHeight;
+        lastStateEl.textContent = isError ? 'Error' : 'Done';
+        lastStateEl.className = 'mono ' + (isError ? 'err' : 'ok');
+      }
+
+      function getProvider() {
+        return window.gatolana || window.solana || null;
+      }
+
+      function decodeBase58(str) {
+        var input = String(str || '').trim();
+        if (!input) return new Uint8Array(0);
+        var bytes = [0];
+        for (var i = 0; i < input.length; i++) {
+          var v = BASE58_MAP[input.charAt(i)];
+          if (v === undefined) throw new Error('Invalid Base58 character');
+          var carry = v;
+          for (var j = 0; j < bytes.length; j++) {
+            carry += bytes[j] * 58;
+            bytes[j] = carry & 0xff;
+            carry >>= 8;
+          }
+          while (carry > 0) {
+            bytes.push(carry & 0xff);
+            carry >>= 8;
+          }
+        }
+        for (var k = 0; k < input.length && input.charAt(k) === '1'; k++) {
+          bytes.push(0);
+        }
+        return new Uint8Array(bytes.reverse());
+      }
+
+      function encodeBase58(src) {
+        if (!src || src.length === 0) return '';
+        var digits = [0];
+        for (var i = 0; i < src.length; i++) {
+          var carry = src[i];
+          for (var j = 0; j < digits.length; j++) {
+            carry += digits[j] << 8;
+            digits[j] = carry % 58;
+            carry = (carry / 58) | 0;
+          }
+          while (carry > 0) {
+            digits.push(carry % 58);
+            carry = (carry / 58) | 0;
+          }
+        }
+        var out = '';
+        for (var k = 0; k < src.length && src[k] === 0; k++) out += '1';
+        for (var q = digits.length - 1; q >= 0; q--) out += BASE58_ALPHABET.charAt(digits[q]);
+        return out;
+      }
+
+      function buildSelfTransferLegacyTx(ownerBase58, recentBlockhashBase58, lamports) {
+        var ownerBytes = decodeBase58(ownerBase58);
+        var blockhashBytes = decodeBase58(recentBlockhashBase58);
+        if (ownerBytes.length !== 32) throw new Error('Expected 32-byte owner public key');
+        if (blockhashBytes.length !== 32) throw new Error('Expected 32-byte recent blockhash');
+
+        var systemProgram = new Uint8Array(32); // 11111111111111111111111111111111
+        var ixData = new Uint8Array(12);
+        var view = new DataView(ixData.buffer);
+        view.setUint32(0, 2, true); // SystemInstruction::Transfer
+        view.setUint32(4, lamports >>> 0, true);
+        view.setUint32(8, Math.floor(lamports / 4294967296) >>> 0, true);
+
+        var out = [];
+        function pushByte(b) { out.push(b & 0xff); }
+        function pushBytes(arr) {
+          for (var i = 0; i < arr.length; i++) out.push(arr[i] & 0xff);
+        }
+
+        // Signature section: 1 empty 64-byte signature slot
+        pushByte(1);
+        for (var s = 0; s < 64; s++) pushByte(0);
+
+        // Legacy message header: 1 signer, 0 readonly signed, 1 readonly unsigned
+        pushByte(1);
+        pushByte(0);
+        pushByte(1);
+
+        // Account keys (2): [owner, SystemProgram]
+        pushByte(2);
+        pushBytes(ownerBytes);
+        pushBytes(systemProgram);
+
+        // Recent blockhash (32 bytes)
+        pushBytes(blockhashBytes);
+
+        // Instructions (1): SystemProgram.transfer(owner -> owner)
+        pushByte(1);
+        pushByte(1); // programIdIndex = 1
+        pushByte(2); // account index count
+        pushByte(0); // from = owner (index 0)
+        pushByte(0); // to = owner (index 0)
+        pushByte(ixData.length);
+        pushBytes(ixData);
+
+        return new Uint8Array(out);
+      }
+
+      async function fetchLatestDevnetBlockhash() {
+        var response = await fetch(DEVNET_RPC_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getLatestBlockhash',
+            params: [{ commitment: 'confirmed' }]
+          })
+        });
+        if (!response.ok) {
+          throw new Error('Devnet RPC HTTP ' + response.status);
+        }
+        var payload = await response.json();
+        var hash = payload && payload.result && payload.result.value && payload.result.value.blockhash;
+        if (!hash) {
+          throw new Error('Missing blockhash in Devnet RPC response');
+        }
+        return hash;
+      }
+
+      function refreshHeader() {
+        originEl.textContent = window.location.origin;
+        var provider = getProvider();
+        providerEl.textContent = provider
+          ? 'Detected (' + (provider.isGatolana ? 'window.gatolana / window.solana' : 'window.solana') + ')'
+          : 'Not found';
+        walletEl.textContent = provider && provider.publicKey
+          ? provider.publicKey.toBase58()
+          : 'Not connected';
+      }
+
+      btnConnect.addEventListener('click', async function () {
+        var provider = getProvider();
+        if (!provider) {
+          appendLog('No Solana provider found.', true);
+          return;
+        }
+        try {
+          lastStateEl.textContent = 'Awaiting wallet...';
+          var res = await provider.connect();
+          refreshHeader();
+          appendLog('Connected: ' + (res && res.publicKey ? res.publicKey.toBase58() : 'unknown'));
+        } catch (err) {
+          appendLog('Connect failed: ' + (err && err.message ? err.message : String(err)), true);
+        }
+      });
+
+      btnSignMessage.addEventListener('click', async function () {
+        var provider = getProvider();
+        if (!provider) {
+          appendLog('No Solana provider found.', true);
+          return;
+        }
+        try {
+          lastStateEl.textContent = 'Reviewing message...';
+          var text = 'Gatolana Demo Sign-In Check\nOrigin: ' + window.location.origin + '\nNetwork: devnet';
+          var encoded = new TextEncoder().encode(text);
+          var res = await provider.signMessage(encoded, 'utf8');
+          var sig58 = res && res.signature ? encodeBase58(res.signature) : 'none';
+          appendLog('Signed message! Signature (Base58): ' + sig58);
+        } catch (err) {
+          appendLog('signMessage failed: ' + (err && err.message ? err.message : String(err)), true);
+        }
+      });
+
+      btnSelfTransfer.addEventListener('click', async function () {
+        var provider = getProvider();
+        if (!provider) {
+          appendLog('No Solana provider found.', true);
+          return;
+        }
+        if (!provider.publicKey) {
+          appendLog('Connect wallet first before sending a Devnet self-transfer.', true);
+          return;
+        }
+        try {
+          lastStateEl.textContent = 'Fetching Devnet blockhash...';
+          var owner = provider.publicKey.toBase58();
+          var blockhash = await fetchLatestDevnetBlockhash();
+          var txBytes = buildSelfTransferLegacyTx(owner, blockhash, SELF_TRANSFER_LAMPORTS);
+          lastStateEl.textContent = 'Reviewing transaction...';
+          var res = await provider.signAndSendTransaction(txBytes);
+          appendLog('Confirmed Devnet signature: ' + (res && res.signature ? res.signature : 'unknown'));
+        } catch (err) {
+          appendLog('signAndSendTransaction failed: ' + (err && err.message ? err.message : String(err)), true);
+        }
+      });
+
+      btnDisconnect.addEventListener('click', async function () {
+        var provider = getProvider();
+        if (!provider) return;
+        try {
+          await provider.disconnect();
+          refreshHeader();
+          appendLog('Disconnected wallet.');
+        } catch (err) {
+          appendLog('Disconnect failed: ' + (err && err.message ? err.message : String(err)), true);
+        }
+      });
+
+      btnClearLog.addEventListener('click', function () {
+        logEl.textContent = 'Ready.';
+        lastStateEl.textContent = 'Idle';
+        lastStateEl.className = 'mono';
+      });
+
+      window.addEventListener('load', refreshHeader);
+      setTimeout(refreshHeader, 200);
+    })();
+  </script>
+</body>
+</html>

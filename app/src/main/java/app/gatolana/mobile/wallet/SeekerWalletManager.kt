@@ -20,6 +20,8 @@ import com.solanamobile.seekerconnect.SeekerConnect
 import com.solanamobile.seekerconnect.SeekerConnectConfig
 import com.solanamobile.seekerconnect.SeekerConnectException
 import com.solanamobile.seekerconnect.SeekerSignAndSendOptions
+import com.solanamobile.seekerconnect.SeekerSignInPayload
+import com.solanamobile.seekerconnect.SeekerSignInResult
 import com.solanamobile.seekerconnect.StoredAuthorization
 import com.solanamobile.seekerconnect.WalletAvailability
 import com.solanamobile.seekerconnect.android.MwaSeekerLink
@@ -85,6 +87,103 @@ data class SigningOutcome(
     val discrepancies: List<VerificationDiscrepancy> = emptyList(),
 )
 
+data class MessageSignOutcome(
+    val succeeded: Boolean,
+    val cancelled: Boolean = false,
+    val signatureBytes: ByteArray? = null,
+    val signatureBase58: String? = null,
+    val signerAddress: String? = null,
+    val message: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MessageSignOutcome) return false
+        return succeeded == other.succeeded &&
+            cancelled == other.cancelled &&
+            signatureBytes.contentEqualsNullable(other.signatureBytes) &&
+            signatureBase58 == other.signatureBase58 &&
+            signerAddress == other.signerAddress &&
+            message == other.message
+    }
+
+    override fun hashCode(): Int {
+        var result = succeeded.hashCode()
+        result = 31 * result + cancelled.hashCode()
+        result = 31 * result + (signatureBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (signatureBase58?.hashCode() ?: 0)
+        result = 31 * result + (signerAddress?.hashCode() ?: 0)
+        result = 31 * result + message.hashCode()
+        return result
+    }
+}
+
+data class SignInOutcome(
+    val succeeded: Boolean,
+    val cancelled: Boolean = false,
+    val address: String? = null,
+    val publicKeyBytes: ByteArray? = null,
+    val signedMessageBytes: ByteArray? = null,
+    val signatureBytes: ByteArray? = null,
+    val signatureBase58: String? = null,
+    val message: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SignInOutcome) return false
+        return succeeded == other.succeeded &&
+            cancelled == other.cancelled &&
+            address == other.address &&
+            publicKeyBytes.contentEqualsNullable(other.publicKeyBytes) &&
+            signedMessageBytes.contentEqualsNullable(other.signedMessageBytes) &&
+            signatureBytes.contentEqualsNullable(other.signatureBytes) &&
+            signatureBase58 == other.signatureBase58 &&
+            message == other.message
+    }
+
+    override fun hashCode(): Int {
+        var result = succeeded.hashCode()
+        result = 31 * result + cancelled.hashCode()
+        result = 31 * result + (address?.hashCode() ?: 0)
+        result = 31 * result + (publicKeyBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (signedMessageBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (signatureBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (signatureBase58?.hashCode() ?: 0)
+        result = 31 * result + message.hashCode()
+        return result
+    }
+}
+
+data class SignedTransactionsOutcome(
+    val succeeded: Boolean,
+    val cancelled: Boolean = false,
+    val signedTransactions: List<ByteArray> = emptyList(),
+    val message: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SignedTransactionsOutcome) return false
+        return succeeded == other.succeeded &&
+            cancelled == other.cancelled &&
+            signedTransactions.size == other.signedTransactions.size &&
+            signedTransactions.zip(other.signedTransactions).all { (a, b) -> a.contentEquals(b) } &&
+            message == other.message
+    }
+
+    override fun hashCode(): Int {
+        var result = succeeded.hashCode()
+        result = 31 * result + cancelled.hashCode()
+        result = 31 * result + signedTransactions.fold(0) { acc, bytes -> 31 * acc + bytes.contentHashCode() }
+        result = 31 * result + message.hashCode()
+        return result
+    }
+}
+
+private fun ByteArray?.contentEqualsNullable(other: ByteArray?): Boolean = when {
+    this == null && other == null -> true
+    this != null && other != null -> this.contentEquals(other)
+    else -> false
+}
+
 /**
  * Abstraction over MWA 2.0 / Seeker Connect wallet operations so multi-wallet connection,
  * wallet switching, combine-vs-2-step Squads rules, direct SOL/SPL/Token-2022 transfers,
@@ -107,6 +206,29 @@ interface WalletAdapterBridge {
         cluster: SolanaCluster,
         unsignedTxBytes: ByteArray,
     ): ByteArray
+
+    suspend fun signTransactions(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+        unsignedTxs: List<ByteArray>,
+    ): List<ByteArray> = unsignedTxs.map { tx -> signTransaction(host, cluster, tx) }
+
+    suspend fun signMessage(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+        address: String,
+        messageBytes: ByteArray,
+    ): ByteArray {
+        throw UnsupportedOperationException("signMessage is not implemented on this WalletAdapterBridge")
+    }
+
+    suspend fun signIn(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+        payload: SeekerSignInPayload,
+    ): SeekerSignInResult {
+        throw UnsupportedOperationException("signIn is not implemented on this WalletAdapterBridge")
+    }
 
     /**
      * Clears persisted authorization tokens and cached wallet URI bindings for [cluster].
@@ -268,6 +390,46 @@ class SeekerConnectWalletBridge(
             host = activity,
             payloads = listOf(unsignedTxBytes),
         ).single()
+    }
+
+    override suspend fun signTransactions(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+        unsignedTxs: List<ByteArray>,
+    ): List<ByteArray> {
+        val activity = requireNotNull(host) { "ComponentActivity host is required for MWA signing" }
+        require(unsignedTxs.isNotEmpty()) { "At least one transaction payload is required." }
+        return clientFor(cluster).signTransactions(
+            host = activity,
+            payloads = unsignedTxs,
+        )
+    }
+
+    override suspend fun signMessage(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+        address: String,
+        messageBytes: ByteArray,
+    ): ByteArray {
+        val activity = requireNotNull(host) { "ComponentActivity host is required for MWA message signing" }
+        val signedPayload = clientFor(cluster).signMessages(
+            host = activity,
+            addresses = listOf(address),
+            payloads = listOf(messageBytes),
+        ).single()
+        return SeekerWalletManager.extractDetachedSignature(messageBytes, signedPayload)
+    }
+
+    override suspend fun signIn(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+        payload: SeekerSignInPayload,
+    ): SeekerSignInResult {
+        val activity = requireNotNull(host) { "ComponentActivity host is required for MWA sign-in" }
+        return clientFor(cluster).signIn(
+            host = activity,
+            payload = payload,
+        )
     }
 
     companion object {
@@ -1010,6 +1172,204 @@ class SeekerWalletManager(
         )
     }
 
+    /**
+     * Signs an arbitrary off-chain message via MWA 2.0 `sign_messages` and normalizes
+     * the returned signed payload into a 64-byte detached Ed25519 signature.
+     */
+    suspend fun signMessage(
+        host: ComponentActivity?,
+        messageBytes: ByteArray,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+    ): MessageSignOutcome {
+        val signerAddress = _walletState.value.connectedAddress
+        if (signerAddress.isNullOrBlank()) {
+            return MessageSignOutcome(
+                succeeded = false,
+                message = "Connect an MWA wallet before signing a message.",
+            )
+        }
+        if (messageBytes.isEmpty()) {
+            return MessageSignOutcome(
+                succeeded = false,
+                message = "Message payload cannot be empty.",
+            )
+        }
+        return try {
+            val rawSignature = bridge.signMessage(
+                host = host,
+                cluster = cluster,
+                address = signerAddress,
+                messageBytes = messageBytes,
+            )
+            val detached = extractDetachedSignature(messageBytes, rawSignature)
+            val signatureBase58 = Base58.encodeToString(detached)
+            MessageSignOutcome(
+                succeeded = true,
+                signatureBytes = detached,
+                signatureBase58 = signatureBase58,
+                signerAddress = signerAddress,
+                message = "Message signed by $signerAddress.",
+            )
+        } catch (e: SeekerConnectException) {
+            val cancelled = isUserCancellation(e.code)
+            MessageSignOutcome(
+                succeeded = false,
+                cancelled = cancelled,
+                message = if (cancelled) "Message signing was cancelled in the wallet." else formatSeekerError(e),
+            )
+        } catch (e: Exception) {
+            MessageSignOutcome(
+                succeeded = false,
+                message = e.message ?: "Message signing failed.",
+            )
+        }
+    }
+
+    /**
+     * Performs Sign-In With Solana (SIWS) via MWA 2.0 `signIn` and updates the active wallet
+     * session state when successful.
+     */
+    suspend fun signIn(
+        host: ComponentActivity?,
+        payload: SeekerSignInPayload,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+    ): SignInOutcome {
+        return try {
+            val result = bridge.signIn(
+                host = host,
+                cluster = cluster,
+                payload = payload,
+            )
+            runCatching { restoreSession(cluster) }
+            if (_walletState.value.connectedAddress.isNullOrBlank() && result.address.isNotBlank()) {
+                val detected = queryDetectedWallets()
+                _walletState.update {
+                    it.copy(
+                        activeCluster = cluster,
+                        connectedAddress = result.address,
+                        detectedWallets = detected,
+                        isConnecting = false,
+                        lastError = null,
+                    )
+                }
+            }
+            val detached = extractDetachedSignature(result.signedMessage, result.signature)
+            SignInOutcome(
+                succeeded = true,
+                address = result.address,
+                publicKeyBytes = result.publicKey,
+                signedMessageBytes = result.signedMessage,
+                signatureBytes = detached,
+                signatureBase58 = Base58.encodeToString(detached),
+                message = "Signed in with Solana account ${result.address}.",
+            )
+        } catch (e: SeekerConnectException) {
+            val cancelled = isUserCancellation(e.code)
+            SignInOutcome(
+                succeeded = false,
+                cancelled = cancelled,
+                message = if (cancelled) "Sign-in was cancelled in the wallet." else formatSeekerError(e),
+            )
+        } catch (e: Exception) {
+            SignInOutcome(
+                succeeded = false,
+                message = e.message ?: "Sign-in with Solana failed.",
+            )
+        }
+    }
+
+    /**
+     * Signs a single reviewed browser transaction via MWA 2.0 without broadcasting.
+     */
+    suspend fun signBrowserTransaction(
+        host: ComponentActivity?,
+        unsignedTxBytes: ByteArray,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+    ): SignedTransactionsOutcome = signBrowserTransactions(
+        host = host,
+        unsignedTxs = listOf(unsignedTxBytes),
+        cluster = cluster,
+    )
+
+    /**
+     * Signs a batch of reviewed browser transactions via MWA 2.0 without broadcasting.
+     */
+    suspend fun signBrowserTransactions(
+        host: ComponentActivity?,
+        unsignedTxs: List<ByteArray>,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+    ): SignedTransactionsOutcome {
+        val signerAddress = _walletState.value.connectedAddress
+        if (signerAddress.isNullOrBlank()) {
+            return SignedTransactionsOutcome(
+                succeeded = false,
+                message = "Connect an MWA wallet before signing transactions.",
+            )
+        }
+        if (unsignedTxs.isEmpty() || unsignedTxs.any { it.isEmpty() }) {
+            return SignedTransactionsOutcome(
+                succeeded = false,
+                message = "Transaction payload cannot be empty.",
+            )
+        }
+        return try {
+            val signed = if (unsignedTxs.size == 1) {
+                listOf(bridge.signTransaction(host, cluster, unsignedTxs.first()))
+            } else {
+                bridge.signTransactions(host, cluster, unsignedTxs)
+            }
+            SignedTransactionsOutcome(
+                succeeded = true,
+                signedTransactions = signed,
+                message = "Signed ${signed.size} transaction(s).",
+            )
+        } catch (e: SeekerConnectException) {
+            val cancelled = isUserCancellation(e.code)
+            SignedTransactionsOutcome(
+                succeeded = false,
+                cancelled = cancelled,
+                message = if (cancelled) "Signing was cancelled in the wallet." else formatSeekerError(e),
+            )
+        } catch (e: Exception) {
+            SignedTransactionsOutcome(
+                succeeded = false,
+                message = e.message ?: "Transaction signing failed.",
+            )
+        }
+    }
+
+    /**
+     * Signs, broadcasts, and confirms a reviewed browser transaction via MWA 2.0.
+     */
+    suspend fun signAndSendBrowserTransaction(
+        host: ComponentActivity?,
+        unsignedTxBytes: ByteArray,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+    ): SigningOutcome {
+        val signerAddress = _walletState.value.connectedAddress
+        if (signerAddress.isNullOrBlank()) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Connect an MWA wallet before sending a transaction.",
+            )
+        }
+        if (unsignedTxBytes.isEmpty()) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Transaction payload cannot be empty.",
+            )
+        }
+        return signBroadcastAndConfirm(
+            host = host,
+            cluster = cluster,
+            unsignedTxBytes = unsignedTxBytes,
+            combinedApproveAndExecute = false,
+            requiresSecondStepExecute = false,
+        )
+    }
+
     private fun checkTransactionVersionSupport(isVersionedV0: Boolean): SigningOutcome? {
         val caps = _walletState.value.capabilities
         if (!caps.supportsTransactionVersion(isVersionedV0)) {
@@ -1238,6 +1598,28 @@ class SeekerWalletManager(
 
         fun buildDappIdentity(identityUri: String = BuildConfig.DAPP_IDENTITY_URI): DappIdentity =
             SeekerConnectWalletBridge.buildDappIdentity(identityUri)
+
+        /**
+         * MWA `signMessages` returns `messageBytes || signature(64B)` per MWA 2.0 spec,
+         * while some adapters/tests return the 64-byte detached Ed25519 signature directly.
+         */
+        internal fun extractDetachedSignature(
+            messageBytes: ByteArray,
+            signedPayload: ByteArray,
+        ): ByteArray {
+            if (signedPayload.size == 64) {
+                return signedPayload
+            }
+            if (signedPayload.size == messageBytes.size + 64 &&
+                signedPayload.copyOfRange(0, messageBytes.size).contentEquals(messageBytes)
+            ) {
+                return signedPayload.copyOfRange(messageBytes.size, signedPayload.size)
+            }
+            if (signedPayload.size > 64) {
+                return signedPayload.copyOfRange(signedPayload.size - 64, signedPayload.size)
+            }
+            return signedPayload
+        }
 
         internal fun parseUiAmountToRawUnits(amountUi: String, decimals: Int): ULong {
             val clean = amountUi.trim()
