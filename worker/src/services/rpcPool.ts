@@ -19,12 +19,12 @@
 import { Buffer } from 'node:buffer';
 import { PublicKey, type AccountInfo, type Commitment } from '@solana/web3.js';
 
-export const DEFAULT_DEVNET_PRIMARY_RPC_URL = 'https://api.devnet.solana.com';
+export const DEFAULT_DEVNET_PRIMARY_RPC_URL = 'https://solana-devnet.gateway.tatum.io';
 
 export const DEFAULT_DEVNET_FALLBACK_RPC_URLS: readonly string[] = [
-  'https://devnet.rpcpool.com',
-  'https://rpc.ankr.com/solana_devnet',
+  'https://api.zan.top/solana-devnet',
   'https://api.devnet.solana.com',
+  'https://devnet.rpcpool.com',
 ];
 
 export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [350, 900];

@@ -736,18 +736,19 @@ describe('OnFinality Removal & wrangler.toml Devnet RPC Pool Configuration', () 
 
     expect(wranglerToml.toLowerCase()).not.toContain(forbiddenHost);
     expect(wranglerToml).toContain(
-      'SOLANA_DEVNET_RPC_URL = "https://api.devnet.solana.com"'
+      'SOLANA_DEVNET_RPC_URL = "https://solana-devnet.gateway.tatum.io"'
     );
     expect(wranglerToml).toContain(
-      'SOLANA_DEVNET_RPC_FALLBACK_URLS = "https://devnet.rpcpool.com,https://rpc.ankr.com/solana_devnet,https://api.devnet.solana.com"'
+      'SOLANA_DEVNET_RPC_FALLBACK_URLS = "https://api.zan.top/solana-devnet,https://api.devnet.solana.com,https://devnet.rpcpool.com"'
     );
 
     const resolvedDefaults = resolveDevnetRpcUrls({});
     expect(resolvedDefaults[0]).toBe(DEFAULT_DEVNET_PRIMARY_RPC_URL);
     expect(resolvedDefaults).toEqual([
+      'https://solana-devnet.gateway.tatum.io',
+      'https://api.zan.top/solana-devnet',
       'https://api.devnet.solana.com',
       'https://devnet.rpcpool.com',
-      'https://rpc.ankr.com/solana_devnet',
     ]);
     for (const url of [...DEFAULT_DEVNET_FALLBACK_RPC_URLS, ...resolvedDefaults]) {
       expect(url.toLowerCase()).not.toContain(forbiddenHost);
@@ -758,13 +759,14 @@ describe('OnFinality Removal & wrangler.toml Devnet RPC Pool Configuration', () 
     const urls = resolveDevnetRpcUrls({
       SOLANA_DEVNET_RPC_URL: 'https://custom-primary.example.com/?api-key=abc123',
       SOLANA_DEVNET_RPC_FALLBACK_URLS:
-        'https://devnet.rpcpool.com, https://rpc.ankr.com/solana_devnet, https://devnet.rpcpool.com/',
+        'https://api.zan.top/solana-devnet, https://api.devnet.solana.com, https://api.zan.top/solana-devnet/',
     });
     expect(urls).toEqual([
       'https://custom-primary.example.com/?api-key=abc123',
-      'https://devnet.rpcpool.com',
-      'https://rpc.ankr.com/solana_devnet',
+      'https://api.zan.top/solana-devnet',
       'https://api.devnet.solana.com',
+      'https://solana-devnet.gateway.tatum.io',
+      'https://devnet.rpcpool.com',
     ]);
   });
 });

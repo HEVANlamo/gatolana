@@ -326,21 +326,31 @@ node scripts/generate-test-vectors.mjs
 
 ---
 
-## Live Deployment & V1 Baseline Release Artifacts
+## Live Deployment & V2 (2.0.0) Release Artifacts
 
-> **Note:** V2 (2.0.0) builds, Worker deployment, live Gate U0 (`3/3` Demo Vault provisioning), and updated V2 APK checksums are verified in V2 Wave 2 after all parallel V2 changes land. The baseline figures below reflect the previously verified V1 (`44fc89b`) release.
+- **Cloudflare Worker URL:** [https://gatolana-worker.hiehie3829.workers.dev](https://gatolana-worker.hiehie3829.workers.dev) (**Deployed Version ID:** `826cdc84-0ffe-4880-bbdb-04aa3f823951`)
+  - `GET /health` — `HTTP 200` (`clusterDefault: "devnet"`, `marketDataTier: "pro"`, `demoProposerConfigured: true`)
+  - `GET /.well-known/assetlinks.json` — `HTTP 200` (`app.gatolana.mobile`, SHA-256 `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`)
+  - `GET /favicon.png` — `HTTP 200` (`image/png`, `809` bytes)
+  - `GET /v1/market/resolve-pool?dex=dexscreener&pool=58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2` — `HTTP 200` (resolved `SOL / USDC` → `So11111111111111111111111111111111111111112`, `resolvedBy: "coingecko-pro"`)
+  - `GET /v1/review/token/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` — `HTTP 200` (USDC Mainnet market quality + Mint/Freeze authority)
+  - `GET /v1/review/token/So11111111111111111111111111111111111111112?cluster=devnet` — `HTTP 200` (Devnet RPC live via `solana-devnet.gateway.tatum.io`)
+- **VPS-Verified Automated V2 Checks:**
+  - Worker TypeScript & Vitest (`cd worker && npm run typecheck && npm test`): **4 test files, 56 tests passed** (`0` OnFinality runtime references)
+  - Android JUnit (`./gradlew testDebugUnitTest`): **12 test suites, 69 tests passed, 0 failed, 0 skipped**
+  - UI copy audit (`node scripts/verify-ui-no-ai-copy.mjs`): **`PASS: 0 forbidden AI copy words found.`**
+  - Secret & APK binary audit (`node scripts/verify-apk-no-secrets.mjs /srv/workspace/reports/gatolana/*.apk`): **`PASS: 0 secrets matched (scanned 124 repo files, 4 APK(s), 1690 APK entries).`**
+  - `apksigner verify --verbose --print-certs`: All 3 V2 Release APKs **`Verifies`** (APK Signature Scheme v2, RSA-4096, SHA-256 cert digest `4ed3a19f25de2075fe517ae3720f4d15cdc0366b8df4d7ef16bf444368f46666`, matching live `/.well-known/assetlinks.json`)
+- **Live Gate U0 Status (Demo Vault `POST /v1/demo/session`):**
+  - **Devnet RPC connectivity & simulation verified:** `POST /v1/demo/session` reached `solana-devnet.gateway.tatum.io` cleanly with `0` HTTP `429`/`403` errors (`HTTP 202`, `X-Gatolana-Rpc-Host: solana-devnet.gateway.tatum.io`, `failoverCount: 0`, `retryCount: 0`, `lastCompletedStage: "SESSION_CREATED"`).
+  - **Pending human Devnet SOL top-up:** Full 3/3 on-chain Demo Vault provisioning is blocked solely because `DEMO_PROPOSER_PUBLIC_KEY` (`GQf6ZiSMgEdrzeHjwTeVDn3LaEPww7sxv2KBnXci3RrX`) currently holds `0` Devnet SOL and public Devnet RPC `requestAirdrop` is closed (`code: 410`). Fund `GQf6ZiSMgEdrzeHjwTeVDn3LaEPww7sxv2KBnXci3RrX` with ~1–2 Devnet SOL via [https://faucet.solana.com](https://faucet.solana.com) and re-run 3 consecutive `POST /v1/demo/session` calls (no code changes or Worker redeploy required).
+- **V2 (2.0.0) Signed Release APKs (R8 minified + resource-shrunk, APK Signature Scheme v2 RSA-4096):**
 
-- **Cloudflare Worker URL:** [https://gatolana-worker.hiehie3829.workers.dev](https://gatolana-worker.hiehie3829.workers.dev)
-  - `/health` — HTTP 200 (`clusterDefault: "devnet"`, `marketDataTier: "pro"`, `demoProposerConfigured: true`)
-  - `/.well-known/assetlinks.json` — HTTP 200 (`app.gatolana.mobile`, SHA-256 `4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`)
-  - `/privacy` and `/terms` — HTTP 200
-- **V1 Baseline Signed Release APKs (R8 minified + resource-shrunk, APK Signature Scheme v2 RSA-4096):**
-
-| Artifact | Target ABI | Size (bytes) | Size (MB) | SHA-256 |
+| Artifact | Target ABI | Size (bytes) | Size (MiB) | SHA-256 |
 |---|---|---:|---:|---|
-| `gatolana-arm64-release.apk` | `arm64-v8a` | `2,638,967` | `2.52 MiB` | `a91931831e3c7875f405412b116b3922abbf43fd447e76fb95299388f31dea43` |
-| `gatolana-x86_64-release.apk` | `x86_64` | `2,655,438` | `2.53 MiB` | `2d4d967717190392d12a8e2a08edd01fc489b2ed4b5f2a4cae587b90dbfae39d` |
-| `gatolana-universal-release.apk` | `arm64-v8a` + `x86_64` | `2,869,201` | `2.74 MiB` | `ed096266b29c05c750a7e32ade2138dfb4d1234431817ca4baecc74fa69a0483` |
+| `gatolana-arm64-release.apk` | `arm64-v8a` | `2,834,639` | `2.70 MiB` | `4ebda2c277a11763a560fd0995a178ff0b09b297e189dced5d45976605d11eab` |
+| `gatolana-x86_64-release.apk` | `x86_64` | `2,851,110` | `2.72 MiB` | `110de77614563620a3c97877c0e538e923bc0f2c61a16d93f4d4838af3b9c2d0` |
+| `gatolana-universal-release.apk` | `arm64-v8a` + `x86_64` | `3,064,873` | `2.92 MiB` | `e200b3ba3cd1533e77b0e023a7e3aff53b8eddc671be8f6cf95de52acfb4122e` |
 
 ---
 
