@@ -221,6 +221,7 @@ class AppViewModel(
     private var lastRequestedVoteAction: Pair<VoteAction, Boolean>? = null
 
     init {
+        browserFirewallController.setSpaRouteCandidateListener(::onBrowserSpaRouteCandidate)
         walletManager.walletState
             .onEach { wallet ->
                 browserFirewallController.syncWalletSession()

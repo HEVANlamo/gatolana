@@ -440,8 +440,8 @@ class IndependentVerificationGateAndWalletManagerTest {
                 scopeOverride = testScope,
             )
 
-            // 1. 4-screen navigation & back stack
-            assertEquals(AppDestination.HOME_SCAN, vm.uiState.value.currentDestination)
+            // 1. Consumer v2.2 Browser-first default destination & back stack
+            assertEquals(AppDestination.BROWSER, vm.uiState.value.currentDestination)
             vm.navigateTo(AppDestination.TRANSACTION_REVIEW)
             assertEquals(AppDestination.TRANSACTION_REVIEW, vm.uiState.value.currentDestination)
             vm.navigateTo(AppDestination.TECHNICAL_DETAILS)
@@ -449,8 +449,20 @@ class IndependentVerificationGateAndWalletManagerTest {
             assertTrue(vm.navigateBack())
             assertEquals(AppDestination.TRANSACTION_REVIEW, vm.uiState.value.currentDestination)
             assertTrue(vm.navigateBack())
-            assertEquals(AppDestination.HOME_SCAN, vm.uiState.value.currentDestination)
+            assertEquals(AppDestination.BROWSER, vm.uiState.value.currentDestination)
             assertFalse(vm.navigateBack())
+
+            // 1b. SPA token route candidate opens TokenResultSheet & Continue to website approves exact-once
+            val spaPumpUrl = "https://pump.fun/coin/$TRAP_MINT"
+            vm.browserFirewallController.onSpaRouteCandidate(spaPumpUrl)
+            assertTrue(vm.uiState.value.tokenSheet.isVisible)
+            assertEquals(TRAP_MINT, vm.uiState.value.tokenSheet.mint)
+            vm.continueTokenToBrowserWebsite(spaPumpUrl)
+            assertFalse(vm.uiState.value.tokenSheet.isVisible)
+            assertTrue(vm.shouldAllowBrowserNavigation(spaPumpUrl))
+            vm.onBrowserPageUrlChanged("https://pump.fun/")
+            assertFalse(vm.shouldAllowBrowserNavigation(spaPumpUrl))
+            vm.dismissTokenSheet()
 
             // 2. Demo session recoverable provisioning polling (PROPOSALS_CREATED -> READY_FOR_JUDGE)
             walletManager.connect(null, SolanaCluster.DEVNET)

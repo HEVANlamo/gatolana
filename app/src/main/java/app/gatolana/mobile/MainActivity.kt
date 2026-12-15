@@ -81,15 +81,12 @@ import app.gatolana.mobile.ui.screens.ActiveSubmissionStatus
 import app.gatolana.mobile.ui.screens.ConfirmationHistoryScreen
 import app.gatolana.mobile.ui.screens.ConfirmationHistoryUiState
 import app.gatolana.mobile.ui.screens.DemoScenariosScreen
-import app.gatolana.mobile.ui.screens.ExternalBrowserOption as SettingsExternalBrowserOption
 import app.gatolana.mobile.ui.screens.LocalValidationCheckItem
-import app.gatolana.mobile.ui.screens.RegularWebsiteBehavior as SettingsRegularWebsiteBehavior
 import app.gatolana.mobile.ui.screens.ReviewHistoryItem
 import app.gatolana.mobile.ui.screens.ScanScreen
 import app.gatolana.mobile.ui.screens.ScanUiState
 import app.gatolana.mobile.ui.screens.SettingsScreen
 import app.gatolana.mobile.ui.screens.SettingsUiState
-import app.gatolana.mobile.ui.screens.SgtVerificationUiStatus
 import app.gatolana.mobile.ui.screens.TechnicalDetailsScreen
 import app.gatolana.mobile.ui.screens.TechnicalDetailsUiState
 import app.gatolana.mobile.ui.screens.TransactionReviewScreen
@@ -548,7 +545,7 @@ fun GatolanaNavigationHost(
                         selectedCluster = state.wallet.activeCluster,
                         installedWallets = state.walletSummary.installedWallets,
                         seekerVerification = state.seekerVerification,
-                        sgtStatus = state.sgtStatus?.toUiStatus(),
+                        sgtStatus = state.sgtStatus,
                         isLoadingSgt = state.isLoadingSgt,
                         sgtErrorMessage = state.sgtErrorMessage,
                         skrBalanceUi = state.skrBalanceUi ?: state.seekerVerification?.skrBalanceUi,
@@ -591,13 +588,8 @@ fun GatolanaNavigationHost(
                 AppDestination.SETTINGS -> {
                     val settingsState = SettingsUiState(
                         isDefaultBrowser = state.isDefaultBrowser,
-                        regularWebsiteBehavior = state.regularWebsiteBehavior.toSettingsBehavior(),
-                        externalBrowsers = state.externalBrowsers.map { option ->
-                            SettingsExternalBrowserOption(
-                                packageName = option.packageName,
-                                appLabel = option.appLabel,
-                            )
-                        },
+                        regularWebsiteBehavior = state.regularWebsiteBehavior,
+                        externalBrowsers = state.externalBrowsers,
                         preferredExternalBrowserPackage = state.preferredExternalBrowserPackage,
                         saveBrowsingHistory = state.saveBrowsingHistory,
                         browsingHistoryCount = state.recentBrowsingUrls.size,
@@ -610,9 +602,7 @@ fun GatolanaNavigationHost(
                         state = settingsState,
                         onBack = onNavigateBack,
                         onRequestDefaultBrowser = onRequestDefaultBrowser,
-                        onSelectRegularWebsiteBehavior = { behavior ->
-                            onSelectRegularWebsiteBehavior(behavior.toDataBehavior())
-                        },
+                        onSelectRegularWebsiteBehavior = onSelectRegularWebsiteBehavior,
                         onSelectPreferredExternalBrowser = { pkg ->
                             onSelectPreferredExternalBrowser(pkg)
                         },
@@ -879,23 +869,6 @@ private fun InstantTokenSheetState.toNonMintAccountInfo(): NonMintAccountInfo? {
         isExecutable = accountExecutable,
         dataLengthBytes = accountDataLengthBytes,
     )
-}
-
-private fun SgtVerificationStatus.toUiStatus(): SgtVerificationUiStatus = when (this) {
-    SgtVerificationStatus.VERIFIED -> SgtVerificationUiStatus.VERIFIED
-    SgtVerificationStatus.NO_SGT_FOUND -> SgtVerificationUiStatus.NO_SGT_FOUND
-    SgtVerificationStatus.UNABLE_TO_VERIFY -> SgtVerificationUiStatus.UNABLE_TO_VERIFY
-    SgtVerificationStatus.MAINNET_DATA_UNAVAILABLE -> SgtVerificationUiStatus.MAINNET_DATA_UNAVAILABLE
-}
-
-private fun RegularWebsiteBehavior.toSettingsBehavior(): SettingsRegularWebsiteBehavior = when (this) {
-    RegularWebsiteBehavior.EXTERNAL_BROWSER -> SettingsRegularWebsiteBehavior.EXTERNAL_BROWSER
-    RegularWebsiteBehavior.INSIDE_GATOLANA -> SettingsRegularWebsiteBehavior.INSIDE_GATOLANA
-}
-
-private fun SettingsRegularWebsiteBehavior.toDataBehavior(): RegularWebsiteBehavior = when (this) {
-    SettingsRegularWebsiteBehavior.EXTERNAL_BROWSER -> RegularWebsiteBehavior.EXTERNAL_BROWSER
-    SettingsRegularWebsiteBehavior.INSIDE_GATOLANA -> RegularWebsiteBehavior.INSIDE_GATOLANA
 }
 
 private fun buildTechnicalValidationChecks(state: AppUiState): List<LocalValidationCheckItem> {

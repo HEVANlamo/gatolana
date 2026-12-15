@@ -4,17 +4,19 @@
 
 - [x] **WS-5 / WS-6 Worker Guard Alignment (`worker/src/services/domainGuard.ts`, `worker/test/guard.test.ts`):** Aligned `/v1/guard/domain` with Android `LocalDomainAnalyzer` (multi-signal Seeker/SKR claim/airdrop detection without single-word false positives, `www.` normalization across known/suspicious/blocklisted/unknown hosts, `drainer-demo.example` blocklist parity, and `400 PRIVACY_HOST_ONLY` preservation). Verified `cd worker && npm run typecheck && npm test` (`5` files, `79` tests passed).
 - [x] **WS-6 dApp Store Config & Persistent Docs:** Updated `dapp-store/config.yaml` (`version: "2.2.0"`, `versionCode = 4`, zero banned AI copy, clean `Settings -> Devnet test mode` testing instructions), `README.md`, `PROJECT_CONTEXT.md`, `CURRENT_TASKS.md`, `KNOWN_BUGS.md`, `DECISIONS.md`, and `CHANGELOG.md`.
-- [ ] **Stage 1 Android Workstreams (WS-1..WS-5 parallel agents):** Completing `ROLE_BROWSER` + `BrowserRouterActivity` + `GatolanaCustomTabsService`, `UnifiedUrlRouter` + Pre-Nav/SPA token popup, Consumer Browser Home + 4-tab refactor + `SettingsScreen`, Copy/Layout audit + Immediate QR sheet, and SKR/SGT Wallet integration.
+- [x] **Stage 1 Android Workstreams (WS-1..WS-5 parallel agents):** Completed `ROLE_BROWSER` + `BrowserRouterActivity` + `GatolanaCustomTabsService`, `UnifiedUrlRouter` + Pre-Nav/SPA token popup, Consumer Browser Home + 4-tab refactor + `SettingsScreen`, Copy/Layout audit + Immediate QR sheet, and SKR/SGT Wallet integration.
 
 ---
 
 ## Stage 2 — Unified VPS Build, Audit & Deploy Gate
 
-- [ ] Run `node scripts/verify-ui-no-ai-copy.mjs` -> confirm `PASS: 0 forbidden AI copy words found.`
-- [ ] Run `cd worker && npm run typecheck && npm test` and deploy updated Worker (`npx wrangler deploy`) if `worker/` changed.
-- [ ] Run single unified Gradle build (`./gradlew --no-daemon --no-configuration-cache testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace`).
-- [ ] Inspect merged release manifest (`app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml`) for `ROLE_BROWSER` filters, `CATEGORY_APP_BROWSER`, `CustomTabsService`, explicit `exported` flags, and `Theme.Gatolana.Starting` solely on `MainActivity`.
-- [ ] Archive Debug + Signed Release APKs to `/srv/workspace/reports/gatolana/`, verify release signature via `apksigner verify --verbose --print-certs` (`4ed3a19f25de2075fe517ae3720f4d15cdc0366b8df4d7ef16bf444368f46666`), update `SHA256SUMS.txt`, and confirm `0 secrets matched` via `scripts/verify-apk-no-secrets.mjs --require-apk`.
+- [x] Cross-agent integration & SPA route wiring (`MainActivity.kt`, `AppViewModel.kt`, `IndependentVerificationGateAndWalletManagerTest.kt`).
+- [x] Run `node scripts/verify-ui-no-ai-copy.mjs` -> confirmed `PASS: 0 forbidden AI copy words found.`
+- [x] Run `cd worker && npm run typecheck && npm test` (`5` files, `79` tests passed) and deployed updated Worker (`be9edfe5-1245-435f-8229-493fa2dcc8aa`) with live HTTP verification on `/health` and `/v1/guard/domain?host=seeker-claim-airdrop.example`.
+- [x] Run fast VPS Gradle gate (`./gradlew testDebugUnitTest processReleaseManifest --stacktrace`) -> **PASS** (`21` suites, `143` Android unit tests, `0` failures).
+- [x] Inspect merged release manifests (`app/build/intermediates/merged_manifests/release/processReleaseManifest/{arm64-v8a,x86_64,universal}/AndroidManifest.xml`) for `ROLE_BROWSER` filters, `CATEGORY_APP_BROWSER`, `CustomTabsService`, explicit `exported` flags, and `Theme.Gatolana.Starting` solely on `MainActivity`.
+- [x] Run repo-only secret audit (`node scripts/verify-apk-no-secrets.mjs --repo-only`) -> confirmed `PASS: 0 secrets matched (scanned 197 repo files)`.
+- [ ] **GitHub Actions CI (`.github/workflows/ci.yml`):** Automatically builds `lintDebug`, `assembleDebug`, and signed ABI-split + universal `assembleRelease` APKs, verifies `apksigner`, and runs `--require-apk` secret audit on push to `origin/main`.
 
 ---
 

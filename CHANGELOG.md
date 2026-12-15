@@ -4,7 +4,7 @@ All notable changes to **Gatolana** (`app.gatolana.mobile` & `gatolana-worker`) 
 
 ---
 
-## [2.2.0] — Consumer Production Release (`versionCode = 4`, In Progress on VPS)
+## [2.2.0] — Consumer Production Release (`versionCode = 4`, Stage 2 VPS Gate Passed; Device QA Pending)
 
 ### Added
 - **Android Default Browser (`ROLE_BROWSER`) & Custom Tabs (`WS-1`):**
@@ -28,6 +28,13 @@ All notable changes to **Gatolana** (`app.gatolana.mobile` & `gatolana-worker`) 
 ### Changed
 - Removed hackathon demo clutter (`Try demo ->`, top-right `Demos` pill, `Demo dApp` Home shortcut) from the production Browser Home screen.
 - Audited user-facing copy against all 11 banned AI marketing terms (`scripts/verify-ui-no-ai-copy.mjs`).
+
+### Verified (Stage 2 VPS Gate)
+- **Android Unit Tests:** `21` suites, `143` tests passed (`0` failures, `0` errors, `0` skipped) via `./gradlew testDebugUnitTest processReleaseManifest`.
+- **Merged Release Manifest:** Verified `versionCode = 4`, `versionName = 2.2.0`, `ROLE_BROWSER` filters on `BrowserRouterActivity`, `CATEGORY_APP_BROWSER` + `Theme.Gatolana.Starting` solely on `MainActivity`, `GatolanaCustomTabsService`, and explicit `exported` flags across `arm64-v8a`, `x86_64`, and `universal`.
+- **Worker Typecheck, Tests & Live Deploy:** `5` files, `79` Vitest tests passed; deployed live (`be9edfe5-1245-435f-8229-493fa2dcc8aa`) and verified live `/health` + `/v1/guard/domain?host=seeker-claim-airdrop.example`.
+- **Copy & Repo Secret Audits:** `PASS: 0 forbidden AI copy words found.` and `PASS: 0 secrets matched` across `197` repo files.
+- **CI Offload & Device QA:** `lintDebug`, `assembleDebug`, and signed `assembleRelease` APK builds run in GitHub Actions (`.github/workflows/ci.yml`); interactive Windows `emulator-5554` GUI QA (`TEST 01..18`) remains `PENDING_DEVICE_QA`.
 
 ### Preserved
 - "The Gate" brand identity & vector icons (`f08a3be`), `GatolanaLaunchOverlay` / `LaunchIntroPolicy`, button contrast fixes (`049acf2`), edge-to-edge `WindowInsets.safeDrawing` & `64.dp` bottom bar (`3c1ab8f`), and Helius RPC failover (`a49f821`).
