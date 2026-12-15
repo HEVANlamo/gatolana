@@ -2,6 +2,7 @@ package app.gatolana.mobile.browser
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.ViewGroup
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
@@ -310,8 +311,9 @@ fun ProtectedBrowserScreen(
 
     val handleNavigateBackOrHome: () -> Unit = {
         val view = webViewRef
-        if (hasNavigableBackHistory(view)) {
-            pageError = null
+        // If still loading, errored, or no real prior page exists, exit immediately to Browser Home
+        // instead of bouncing back into a stuck redirect or spinning indefinitely.
+        if (!isWebLoading && pageError == null && hasNavigableBackHistory(view)) {
             isSlowLoading = false
             view?.goBack()
         } else {
@@ -320,6 +322,7 @@ fun ProtectedBrowserScreen(
             isSlowLoading = false
             isWebLoading = false
             pageProgress = 0
+            lastLoadedUrl = null
             localApprovedTokenDecisionKey = null
             revertingSpaDecisionKey = null
             onGoHome()
@@ -545,7 +548,8 @@ fun ProtectedBrowserScreen(
             revertingSpaDecisionKey = null
         }
         val view = webViewRef ?: return@LaunchedEffect
-        if (activeUrl != lastLoadedUrl) {
+        val currentWebUrl = runCatching { view.url }.getOrNull()
+        if (!sameBrowserUrl(activeUrl, lastLoadedUrl) && !sameBrowserUrl(activeUrl, currentWebUrl)) {
             pageError = null
             isWebLoading = true
             isSlowLoading = false
@@ -555,14 +559,14 @@ fun ProtectedBrowserScreen(
         }
     }
 
-    // Surface a non-blocking slow-load notice if a page stays in loading state past 8 seconds
+    // Surface a non-blocking slow-load notice if a page stays in loading state past 6 seconds
     LaunchedEffect(isWebLoading, activeUrl) {
         if (!isWebLoading || activeUrl == null) {
             isSlowLoading = false
             return@LaunchedEffect
         }
         isSlowLoading = false
-        delay(8_000L)
+        delay(6_000L)
         if (isWebLoading && pageError == null) {
             isSlowLoading = true
         }
@@ -842,15 +846,38 @@ fun ProtectedBrowserScreen(
                                 modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
-                                    imageVector = if (canGoBack) {
+                                    imageVector = if (canGoBack && !isWebLoading && pageError == null) {
                                         Icons.AutoMirrored.Rounded.ArrowBack
                                     } else {
                                         Icons.Rounded.Home
                                     },
-                                    contentDescription = if (canGoBack) "Back" else "Browser home",
+                                    contentDescription = if (canGoBack && !isWebLoading && pageError == null) "Back" else "Browser home",
                                     tint = SunlitPalette.TextPrimary,
                                     modifier = Modifier.size(20.dp),
                                 )
+                            }
+                            if (canGoBack && !isWebLoading && pageError == null) {
+                                IconButton(
+                                    onClick = {
+                                        webViewRef?.stopLoading()
+                                        pageError = null
+                                        isSlowLoading = false
+                                        isWebLoading = false
+                                        pageProgress = 0
+                                        lastLoadedUrl = null
+                                        localApprovedTokenDecisionKey = null
+                                        revertingSpaDecisionKey = null
+                                        onGoHome()
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Home,
+                                        contentDescription = "Browser home",
+                                        tint = SunlitPalette.TextSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
 
@@ -1005,10 +1032,19 @@ fun ProtectedBrowserScreen(
             }
 
             // Optional status / error notice
-            val bannerText = state.errorMessage
+            val rawBannerText = state.errorMessage
                 ?: controllerState?.lastErrorMessage
                 ?: state.statusMessage
                 ?: controllerState?.lastEventMessage
+            var dismissedBannerText by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(rawBannerText) {
+                if (rawBannerText.isNullOrBlank()) {
+                    dismissedBannerText = null
+                } else if (dismissedBannerText != null && dismissedBannerText != rawBannerText) {
+                    dismissedBannerText = null
+                }
+            }
+            val bannerText = rawBannerText?.takeUnless { it == dismissedBannerText }
             val bannerIsError = !state.errorMessage.isNullOrBlank() || !controllerState?.lastErrorMessage.isNullOrBlank()
             if (!bannerText.isNullOrBlank()) {
                 Surface(
@@ -1023,7 +1059,7 @@ fun ProtectedBrowserScreen(
                     shape = RoundedCornerShape(10.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1035,14 +1071,18 @@ fun ProtectedBrowserScreen(
                             modifier = Modifier.weight(1f),
                         )
                         IconButton(
-                            onClick = onDismissBanner,
-                            modifier = Modifier.size(22.dp),
+                            onClick = {
+                                dismissedBannerText = bannerText
+                                controller?.clearMessages()
+                                onDismissBanner()
+                            },
+                            modifier = Modifier.size(34.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Dismiss",
                                 tint = if (bannerIsError) SunlitPalette.Critical else SunlitPalette.Action,
-                                modifier = Modifier.size(15.dp),
+                                modifier = Modifier.size(17.dp),
                             )
                         }
                     }
@@ -1099,7 +1139,12 @@ fun ProtectedBrowserScreen(
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
-                                val webView = WebView(ctx)
+                                val webView = WebView(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                }
                                 val assetLoader = BrowserFirewallBridge.createAssetLoader(ctx)
                                 val bridge = BrowserFirewallBridge(
                                     webView = webView,
@@ -2013,6 +2058,13 @@ private fun formatWebPageError(errorCode: Int, description: String): String {
         errorCode != 0 -> "Unable to load this website (error $errorCode)."
         else -> "Unable to load this website."
     }
+}
+
+private fun sameBrowserUrl(a: String?, b: String?): Boolean {
+    if (a.isNullOrBlank() || b.isNullOrBlank()) return false
+    val normA = a.trim().trimEnd('/')
+    val normB = b.trim().trimEnd('/')
+    return normA.equals(normB, ignoreCase = true)
 }
 
 private fun hasNavigableBackHistory(view: WebView?): Boolean {

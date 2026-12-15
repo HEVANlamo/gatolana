@@ -377,6 +377,12 @@ class AppViewModel(
             dismissScanUnsupportedError()
             return true
         }
+        if (_uiState.value.currentDestination == AppDestination.BROWSER &&
+            !_uiState.value.browserState.currentUrl.isNullOrBlank()
+        ) {
+            goBrowserHome()
+            return true
+        }
         val previous = backStack.removeLastOrNull() ?: return false
         _uiState.update { it.copy(currentDestination = previous) }
         return true
@@ -395,14 +401,30 @@ class AppViewModel(
 
     fun dismissTokenSheet() {
         cancelActiveTokenInspection()
+        val dismissedUrl = pendingTokenContinueUrl ?: _uiState.value.tokenSheet.originalUrl
         pendingTokenContinueUrl = null
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val currentBrowserUrl = current.browserState.currentUrl
+            val shouldResetStaleBlankUrl = !currentBrowserUrl.isNullOrBlank() &&
+                !dismissedUrl.isNullOrBlank() &&
+                currentBrowserUrl.trim().trimEnd('/').equals(dismissedUrl.trim().trimEnd('/'), ignoreCase = true) &&
+                approvedTokenDecisionKey == null
+            current.copy(
                 isLoadingTokenReview = false,
-                tokenSheet = it.tokenSheet.copy(
+                tokenSheet = current.tokenSheet.copy(
                     isVisible = false,
                     isLoading = false,
                 ),
+                browserState = if (shouldResetStaleBlankUrl) {
+                    current.browserState.copy(
+                        currentUrl = null,
+                        currentHost = "",
+                        domainLabel = DomainRiskLabel.UNKNOWN,
+                        isLoadingPage = false,
+                    )
+                } else {
+                    current.browserState
+                },
             )
         }
     }
@@ -454,7 +476,16 @@ class AppViewModel(
     }
 
     fun clearBanner() {
-        _uiState.update { it.copy(inputBannerMessage = null) }
+        browserFirewallController.clearMessages()
+        _uiState.update {
+            it.copy(
+                inputBannerMessage = null,
+                browserState = it.browserState.copy(
+                    statusMessage = null,
+                    errorMessage = null,
+                ),
+            )
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2950,6 +2981,7 @@ class AppViewModel(
 
     fun goBrowserHome() {
         cancelActiveTokenInspection()
+        browserFirewallController.clearMessages()
         pendingProceedSuspiciousUrl = null
         approvedTokenDecisionKey = null
         pendingTokenContinueUrl = null
@@ -3003,6 +3035,7 @@ class AppViewModel(
     }
 
     fun clearBrowserBanner() {
+        browserFirewallController.clearMessages()
         _uiState.update { current ->
             current.copy(
                 browserState = current.browserState.copy(

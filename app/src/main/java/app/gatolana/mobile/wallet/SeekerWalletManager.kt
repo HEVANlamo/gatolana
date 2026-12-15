@@ -29,6 +29,7 @@ import com.solanamobile.seekerconnect.android.SharedPreferencesAuthorizationCach
 import com.solanamobile.seekerconnect.compose.SeekerConnectDialogState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.ByteArrayOutputStream
@@ -335,9 +336,35 @@ class SeekerConnectWalletBridge(
     override suspend fun restore(cluster: SolanaCluster): StoredAuthorization? =
         clientFor(cluster).restore()
 
+    private suspend fun <T> executeWithStaleMwaRetry(
+        cluster: SolanaCluster,
+        clearCacheBeforeRetry: Boolean,
+        block: suspend () -> T,
+    ): T {
+        val startedAt = System.currentTimeMillis()
+        return try {
+            block()
+        } catch (e: SeekerConnectException) {
+            val elapsedMs = System.currentTimeMillis() - startedAt
+            val isFastStaleBounce = elapsedMs < 1_800L && (
+                e.code == SeekerConnectException.Code.AUTHORIZATION_DECLINED ||
+                    e.code == SeekerConnectException.Code.SESSION_CLOSED ||
+                    e.code == SeekerConnectException.Code.ASSOCIATION_FAILED
+                )
+            if (!isFastStaleBounce) throw e
+            if (clearCacheBeforeRetry) {
+                runCatching { authCacheFor(cluster).clear() }
+            }
+            delay(300L)
+            block()
+        }
+    }
+
     override suspend fun connect(host: ComponentActivity?, cluster: SolanaCluster): StoredAuthorization {
         val activity = requireNotNull(host) { "ComponentActivity host is required for MWA connection" }
-        return clientFor(cluster).connect(activity)
+        return executeWithStaleMwaRetry(cluster = cluster, clearCacheBeforeRetry = true) {
+            clientFor(cluster).connect(activity)
+        }
     }
 
     override suspend fun disconnect(cluster: SolanaCluster) {
@@ -370,14 +397,16 @@ class SeekerConnectWalletBridge(
         unsignedTxBytes: ByteArray,
     ): ByteArray {
         val activity = requireNotNull(host) { "ComponentActivity host is required for MWA signing" }
-        return clientFor(cluster).signAndSendTransactions(
-            host = activity,
-            payloads = listOf(unsignedTxBytes),
-            options = SeekerSignAndSendOptions(
-                commitment = "confirmed",
-                skipPreflight = false,
-            ),
-        ).single()
+        return executeWithStaleMwaRetry(cluster = cluster, clearCacheBeforeRetry = false) {
+            clientFor(cluster).signAndSendTransactions(
+                host = activity,
+                payloads = listOf(unsignedTxBytes),
+                options = SeekerSignAndSendOptions(
+                    commitment = "confirmed",
+                    skipPreflight = false,
+                ),
+            ).single()
+        }
     }
 
     override suspend fun signTransaction(
@@ -386,10 +415,12 @@ class SeekerConnectWalletBridge(
         unsignedTxBytes: ByteArray,
     ): ByteArray {
         val activity = requireNotNull(host) { "ComponentActivity host is required for MWA signing" }
-        return clientFor(cluster).signTransactions(
-            host = activity,
-            payloads = listOf(unsignedTxBytes),
-        ).single()
+        return executeWithStaleMwaRetry(cluster = cluster, clearCacheBeforeRetry = false) {
+            clientFor(cluster).signTransactions(
+                host = activity,
+                payloads = listOf(unsignedTxBytes),
+            ).single()
+        }
     }
 
     override suspend fun signTransactions(
@@ -399,10 +430,12 @@ class SeekerConnectWalletBridge(
     ): List<ByteArray> {
         val activity = requireNotNull(host) { "ComponentActivity host is required for MWA signing" }
         require(unsignedTxs.isNotEmpty()) { "At least one transaction payload is required." }
-        return clientFor(cluster).signTransactions(
-            host = activity,
-            payloads = unsignedTxs,
-        )
+        return executeWithStaleMwaRetry(cluster = cluster, clearCacheBeforeRetry = false) {
+            clientFor(cluster).signTransactions(
+                host = activity,
+                payloads = unsignedTxs,
+            )
+        }
     }
 
     override suspend fun signMessage(
@@ -412,11 +445,13 @@ class SeekerConnectWalletBridge(
         messageBytes: ByteArray,
     ): ByteArray {
         val activity = requireNotNull(host) { "ComponentActivity host is required for MWA message signing" }
-        val signedPayload = clientFor(cluster).signMessages(
-            host = activity,
-            addresses = listOf(address),
-            payloads = listOf(messageBytes),
-        ).single()
+        val signedPayload = executeWithStaleMwaRetry(cluster = cluster, clearCacheBeforeRetry = false) {
+            clientFor(cluster).signMessages(
+                host = activity,
+                addresses = listOf(address),
+                payloads = listOf(messageBytes),
+            ).single()
+        }
         return SeekerWalletManager.extractDetachedSignature(messageBytes, signedPayload)
     }
 
@@ -426,10 +461,12 @@ class SeekerConnectWalletBridge(
         payload: SeekerSignInPayload,
     ): SeekerSignInResult {
         val activity = requireNotNull(host) { "ComponentActivity host is required for MWA sign-in" }
-        return clientFor(cluster).signIn(
-            host = activity,
-            payload = payload,
-        )
+        return executeWithStaleMwaRetry(cluster = cluster, clearCacheBeforeRetry = true) {
+            clientFor(cluster).signIn(
+                host = activity,
+                payload = payload,
+            )
+        }
     }
 
     companion object {

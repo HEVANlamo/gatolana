@@ -827,6 +827,15 @@ class BrowserFirewallController(
         }
     }
 
+    fun clearMessages() {
+        _uiState.update {
+            it.copy(
+                lastEventMessage = null,
+                lastErrorMessage = null,
+            )
+        }
+    }
+
     fun rejectPendingRequest(reason: String = "User rejected the request.") {
         val pending = _uiState.value.pendingRequest ?: return
         attachedBridge?.sendError(
