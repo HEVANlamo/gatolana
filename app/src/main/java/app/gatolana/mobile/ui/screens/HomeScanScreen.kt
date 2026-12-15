@@ -101,6 +101,7 @@ import app.gatolana.mobile.data.TokenReviewResponse
 import app.gatolana.mobile.ui.components.ClusterBadge
 import app.gatolana.mobile.ui.components.CoinGeckoAttributionFooter
 import app.gatolana.mobile.ui.components.CopyableAddressRow
+import app.gatolana.mobile.ui.components.GatolanaSymbolCanvas
 import app.gatolana.mobile.ui.components.QrScannerView
 import app.gatolana.mobile.ui.components.SunlitCard
 import app.gatolana.mobile.ui.components.SunlitPillBadge
@@ -357,20 +358,10 @@ fun HomeScanScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(SunlitPalette.Action),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                    GatolanaSymbolCanvas(
+                        modifier = Modifier.size(24.dp),
+                        contentDescription = "Gatolana",
+                    )
                     Text(
                         text = "Gatolana",
                         style = MaterialTheme.typography.headlineMedium,

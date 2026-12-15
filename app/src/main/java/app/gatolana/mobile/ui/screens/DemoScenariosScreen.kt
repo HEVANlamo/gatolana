@@ -46,24 +46,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.gatolana.mobile.browser.AddressPoisoningInfo
 import app.gatolana.mobile.browser.BrowserFirewallBridge
-import app.gatolana.mobile.browser.ConnectReviewInfo
 import app.gatolana.mobile.browser.ConnectReviewSheet
-import app.gatolana.mobile.browser.DomainRiskLabel
-import app.gatolana.mobile.browser.EconomicImpactLine
-import app.gatolana.mobile.browser.MessageReviewInfo
 import app.gatolana.mobile.browser.MessageReviewSheet
-import app.gatolana.mobile.browser.SuspiciousWebsiteInfo
 import app.gatolana.mobile.browser.SuspiciousWebsiteSheet
-import app.gatolana.mobile.browser.TokenIdentityMismatchInfo
-import app.gatolana.mobile.browser.TransactionImpactInfo
 import app.gatolana.mobile.browser.TransactionImpactSheet
 import app.gatolana.mobile.data.CoinGeckoAttribution
-import app.gatolana.mobile.data.PermissionItem
-import app.gatolana.mobile.data.PermissionScope
-import app.gatolana.mobile.data.RiskSeverity
 import app.gatolana.mobile.data.SolanaCluster
+import app.gatolana.mobile.security.DemoRiskFixtures
 import app.gatolana.mobile.ui.components.ClusterBadge
 import app.gatolana.mobile.ui.components.CoinGeckoAttributionFooter
 import app.gatolana.mobile.ui.components.SunlitCard
@@ -166,7 +156,7 @@ fun DemoScenariosScreen(
     when (activePreviewId) {
         DemoScenarioId.PHISHING_DOMAIN -> {
             SuspiciousWebsiteSheet(
-                info = buildPhishingDomainFixture(),
+                info = DemoRiskFixtures.phishingDomain(),
                 onGoBack = { activePreviewId = null },
                 onProceedAnyway = null,
                 onDismiss = { activePreviewId = null },
@@ -175,7 +165,7 @@ fun DemoScenariosScreen(
 
         DemoScenarioId.SUSPICIOUS_CONNECTION -> {
             ConnectReviewSheet(
-                info = buildSuspiciousConnectionFixture(),
+                info = DemoRiskFixtures.suspiciousConnection(),
                 onReject = { activePreviewId = null },
                 onApprove = { activePreviewId = null },
             )
@@ -183,7 +173,7 @@ fun DemoScenariosScreen(
 
         DemoScenarioId.BLIND_SIGNATURE -> {
             MessageReviewSheet(
-                info = buildBlindSignatureFixture(),
+                info = DemoRiskFixtures.blindSignature(),
                 onReject = { activePreviewId = null },
                 onApprove = { activePreviewId = null },
             )
@@ -191,7 +181,7 @@ fun DemoScenariosScreen(
 
         DemoScenarioId.UNLIMITED_APPROVAL -> {
             TransactionImpactSheet(
-                info = buildUnlimitedApprovalHeroFixture(),
+                info = DemoRiskFixtures.unlimitedApprovalHero(),
                 onReject = { activePreviewId = null },
                 onApprove = { activePreviewId = null },
                 onOpenUrl = onOpenUrl,
@@ -200,7 +190,7 @@ fun DemoScenariosScreen(
 
         DemoScenarioId.FAKE_TOKEN_POISONING -> {
             TransactionImpactSheet(
-                info = buildFakeTokenPoisoningFixture(),
+                info = DemoRiskFixtures.fakeTokenAndPoisoning(),
                 onReject = { activePreviewId = null },
                 onApprove = { activePreviewId = null },
                 onOpenUrl = onOpenUrl,
@@ -209,7 +199,7 @@ fun DemoScenariosScreen(
 
         DemoScenarioId.TOKEN_2022_RISKY_PERMISSIONS -> {
             TransactionImpactSheet(
-                info = buildToken2022RiskFixture(),
+                info = DemoRiskFixtures.token2022RiskyPermissions(),
                 onReject = { activePreviewId = null },
                 onApprove = { activePreviewId = null },
                 onOpenUrl = onOpenUrl,
@@ -462,206 +452,3 @@ private fun DemoScenarioCard(
         }
     }
 }
-
-// -----------------------------------------------------------------------------
-// Built-in P0.4 Read-Only Fixtures (Strictly simulationOnly = true)
-// -----------------------------------------------------------------------------
-
-private const val CANONICAL_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-private const val FAKE_USDC_MINT = "7xK9pQ2vR8nW4cB6tY1mL5hD3jF9sE2aU8xV4nK7mP28"
-private const val DEMO_DELEGATE_ADDR = "Drn9xK4mV2pL8qR6sT1wY5zA3bC7dE9fG2hJ4kM8nP11"
-
-private fun buildPhishingDomainFixture(): SuspiciousWebsiteInfo = SuspiciousWebsiteInfo(
-    host = "jupiter-rewards.example",
-    url = "https://jupiter-rewards.example/claim",
-    domainLabel = DomainRiskLabel.BLOCKLISTED,
-    headline = "Blocklisted website",
-    reasons = listOf(
-        "Domain matches local phishing blocklist fixture.",
-        "Impersonates known Solana domain jup.ag using rewards lure.",
-        "Navigation blocked before page scripts can run.",
-    ),
-    matchedKnownDomain = "jup.ag",
-    simulationOnly = true,
-    simulationReason = "Read-only risk demo: navigation and wallet signing are locked.",
-)
-
-private fun buildSuspiciousConnectionFixture(): ConnectReviewInfo = ConnectReviewInfo(
-    origin = "https://claim-jup-drop.example",
-    host = "claim-jup-drop.example",
-    domainLabel = DomainRiskLabel.SUSPICIOUS,
-    cluster = SolanaCluster.DEVNET,
-    reasons = listOf(
-        "Unverified domain resembling jup.ag.",
-        "Contains reward-claim domain pattern; verify the official website before connecting.",
-    ),
-    simulationOnly = true,
-    simulationReason = "Read-only risk demo: Connect is disabled and cannot reach MWA.",
-)
-
-private fun buildBlindSignatureFixture(): MessageReviewInfo = MessageReviewInfo(
-    origin = "https://verify-airdrop.example",
-    host = "verify-airdrop.example",
-    domainLabel = DomainRiskLabel.SUSPICIOUS,
-    isSignIn = true,
-    claimedDomain = "jup.ag",
-    domainMismatch = true,
-    isBlindBinaryPayload = true,
-    displayEncoding = "hex",
-    messagePreview = "Binary payload (64 bytes): 0xdeadbeef0102030405060708090a0b0c112233445566778899aabbccddeeff00",
-    statement = "Sign in to claim token allocation",
-    uri = "https://jup.ag",
-    nonce = "demo-nonce-0491",
-    warnings = listOf(
-        "Active website (verify-airdrop.example) does not match SIWS domain (jup.ag).",
-        "Binary payload cannot be verified as readable UTF-8 text.",
-    ),
-    cluster = SolanaCluster.DEVNET,
-    simulationOnly = true,
-    simulationReason = "Read-only risk demo: signing is disabled and cannot reach MWA.",
-)
-
-private fun buildUnlimitedApprovalHeroFixture(): TransactionImpactInfo = TransactionImpactInfo(
-    origin = "https://jupiter-rewards.example",
-    host = "jupiter-rewards.example",
-    domainLabel = DomainRiskLabel.BLOCKLISTED,
-    cluster = SolanaCluster.MAINNET_BETA,
-    title = "Unlimited token approval",
-    sendItems = emptyList(),
-    receiveItems = emptyList(),
-    estimatedValueChangeUsd = null,
-    estimatedValueChangeLabel = "$0.00 immediate · $4,820.00 exposed",
-    balanceExposedUsd = 4_820.00,
-    exposureScopeLabel = "Unlimited",
-    exposureTokenSymbol = "USDC",
-    delegateAddress = DEMO_DELEGATE_ADDR,
-    poolLiquidityUsd = 148_500_000.0,
-    priceImpactPct = null,
-    permissionChanges = listOf(
-        PermissionItem(
-            scope = PermissionScope.PROPOSAL_CHANGE,
-            kind = "SPL_APPROVE_UNLIMITED",
-            severity = RiskSeverity.CRITICAL,
-            title = "SPL Token Approve (Unlimited)",
-            detail = "Grants delegate u64::MAX spending authority over your 4,820.00 USDC token account.",
-            mint = CANONICAL_USDC_MINT,
-            authorityAddress = DEMO_DELEGATE_ADDR,
-        ),
-    ),
-    warnings = listOf(
-        "Delegate can transfer your full USDC balance later without another signature.",
-    ),
-    technicalDetailsLines = listOf(
-        "Program: TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-        "Instruction: Approve (opcode 4, amount = 18446744073709551615)",
-        "Mint: $CANONICAL_USDC_MINT (USDC)",
-        "Wallet USDC balance: 4,820.00 USDC @ $1.00 (CoinGecko)",
-    ),
-    attribution = CoinGeckoAttribution(),
-    simulationOnly = true,
-    simulationReason = "Read-only Hero Demo: decoded fixture with wallet signing disabled.",
-)
-
-private fun buildFakeTokenPoisoningFixture(): TransactionImpactInfo = TransactionImpactInfo(
-    origin = "https://swap-promo.example",
-    host = "swap-promo.example",
-    domainLabel = DomainRiskLabel.SUSPICIOUS,
-    cluster = SolanaCluster.MAINNET_BETA,
-    title = "Swap review",
-    sendItems = listOf(
-        EconomicImpactLine(
-            symbol = "SOL",
-            amountUi = "2.5",
-            usdValue = 425.00,
-            mint = "So11111111111111111111111111111111111111112",
-            isOutgoing = true,
-        ),
-    ),
-    receiveItems = listOf(
-        EconomicImpactLine(
-            symbol = "USDC",
-            amountUi = "425.00",
-            usdValue = null,
-            mint = FAKE_USDC_MINT,
-            isOutgoing = false,
-        ),
-    ),
-    estimatedValueChangeUsd = null,
-    poolLiquidityUsd = 1_420.0,
-    priceImpactPct = 24.8,
-    lowLiquidityWarning = true,
-    highPriceImpactWarning = true,
-    tokenMismatch = TokenIdentityMismatchInfo(
-        claimedSymbol = "USDC",
-        claimedName = "USD Coin",
-        expectedMint = CANONICAL_USDC_MINT,
-        receivedMint = FAKE_USDC_MINT,
-        poolLiquidityUsd = 1_420.0,
-        poolAgeDays = 0.25,
-        reasons = listOf(
-            "Mint does not match canonical USDC ($CANONICAL_USDC_MINT).",
-            "Low pool liquidity ($1.4K) and newly created pool (6h).",
-        ),
-    ),
-    addressPoisoning = AddressPoisoningInfo(
-        suspiciousAddress = "9aBc777777777777777777777777777777777777wXyZ",
-        matchedKnownAddress = "9aBc111111111111111111111111111111111111wXyZ",
-        matchedPrefixChars = 4,
-        matchedSuffixChars = 4,
-        detail = "Recipient shares the first 4 and last 4 characters with a prior address, but middle characters differ.",
-    ),
-    technicalDetailsLines = listOf(
-        "Claimed symbol: USDC",
-        "Expected mint: $CANONICAL_USDC_MINT",
-        "Received mint: $FAKE_USDC_MINT",
-    ),
-    attribution = CoinGeckoAttribution(),
-    simulationOnly = true,
-    simulationReason = "Read-only risk demo: signing is disabled.",
-)
-
-private fun buildToken2022RiskFixture(): TransactionImpactInfo = TransactionImpactInfo(
-    origin = "https://token-check.example",
-    host = "token-check.example",
-    domainLabel = DomainRiskLabel.UNKNOWN,
-    cluster = SolanaCluster.DEVNET,
-    title = "Token-2022 transfer review",
-    sendItems = listOf(
-        EconomicImpactLine(
-            symbol = "PYUSD",
-            amountUi = "250.00",
-            usdValue = 250.00,
-            mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
-            isOutgoing = true,
-        ),
-    ),
-    receiveItems = emptyList(),
-    estimatedValueChangeUsd = -250.00,
-    poolLiquidityUsd = 18_400_000.0,
-    priceImpactPct = null,
-    existingTokenPermissions = listOf(
-        PermissionItem(
-            scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
-            kind = "PERMANENT_DELEGATE",
-            severity = RiskSeverity.HIGH,
-            title = "Permanent Delegate (existing mint rule)",
-            detail = "Mint authority retains permanent delegate control on this Token-2022 mint. This exists on the token itself and is not newly granted by this transfer.",
-            mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
-        ),
-        PermissionItem(
-            scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
-            kind = "FREEZE_AUTHORITY_ACTIVE",
-            severity = RiskSeverity.MEDIUM,
-            title = "Freeze Authority active",
-            detail = "Mint issuer can freeze token accounts holding this asset.",
-            mint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
-        ),
-    ),
-    technicalDetailsLines = listOf(
-        "Token Program: TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-        "Permissions detected on mint account (not modified by this instruction).",
-    ),
-    attribution = CoinGeckoAttribution(),
-    simulationOnly = true,
-    simulationReason = "Read-only Token-2022 demo: signing is disabled.",
-)

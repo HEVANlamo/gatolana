@@ -76,7 +76,7 @@ Gatolana intentionally excludes: EVM / MetaMask / Rabby support, Android `Access
   - `src/services/marketDataProvider.ts` & `cache.ts` — CoinGecko / GeckoTerminal `MarketDataProvider` with edge caching and `/v1/market/resolve-pool`.
   - `src/routes/demo.ts`, `review.ts`, `wellKnown.ts` — Devnet Demo Vault, proposal/token review, SGT/SKR check, `/health`, `/.well-known/assetlinks.json`, `/privacy`, `/terms`.
   - `public/` — CDN-free **Desktop QR Web App** (`index.html`, `app.js`, `qr.js`, `styles.css`, `icon.svg`, `favicon.png`).
-- [`branding/`](branding/) — "The Gate" vector master assets (`gatolana-symbol.svg`, `gatolana-wordmark.svg`, light/dark logos, PNG icons).
+- [`branding/`](branding/) — "The Gate" vector master assets (`gatolana-symbol.svg`, `gatolana-wordmark.svg`, `gatolana-logo-light.svg`, `gatolana-logo-dark.svg`, `gatolana-icon-512.png`, `gatolana-icon-1024.png`, and `concepts/` size/mask sheets).
 - [`test-vectors/`](test-vectors/) — Deterministic binary fixtures (`*.bin` + `*.expected.json` + `manifest.json`) verified byte-for-byte by Kotlin JUnit tests.
 - [`.maestro/`](.maestro/) — 11 Maestro end-to-end UI regression flows (`01-launch.yaml` through `11-wallet-exposure.yaml`).
 - [`qa/`](qa/) — Emulator QA evidence (`TEST_REPORT.md`, `WALLET_COMPATIBILITY.md`, `DEVNET_EVIDENCE.md`, `BUG_FIXES.md`, screenshots, screen recordings, logcat).
@@ -123,10 +123,10 @@ Gatolana discovers installed `solana-wallet://` handlers generically via Android
 | **Mainnet Token Review (CoinGecko Pro: SOL, USDC, JUP, BONK, PYUSD, Unlisted)** | **Verified on Emulator (`emulator-5554`)** | Verified live prices, Token-2022 `PermanentDelegate` on PYUSD, and `Reference price unavailable` on unlisted mints (`qa/DEVNET_EVIDENCE.md`). |
 | **External Link Gate (`ACTION_VIEW` 6 domains, `ACTION_SEND`, `ACTION_PROCESS_TEXT`, `solana:`)** | **Verified on Emulator (`emulator-5554`)** | Verified via ADB intent dispatch (`qa/screenshots/before/09..17`). |
 | **Squads v4 Devnet Demo Vault (Helius RPC, Proposal A Reject + Proposal B Approve & Execute)** | **Verified on Emulator (`emulator-5554`)** | 0 RPC failovers after Helius hotfix (`a49f821`); confirmed on Solana Devnet Explorer (`qa/DEVNET_EVIDENCE.md`). |
-| **Worker `/v1/guard/*` Hostname-Only Guard & Token Identity API** | **Verified via Vitest (`guard.test.ts`)** | `PRIVACY_HOST_ONLY` enforcement, 4-label domain taxonomy, canonical mint mismatch, and CoinGecko enrichment verified in automated unit tests; live Worker deploy runs in Stage 3. |
+| **Worker `/v1/guard/*` Hostname-Only Guard & New Favicon** | **Verified via Vitest + Live Deploy (`e2ca7262-6ec6-49b4-9db0-01eae381a3ec`)** | `77` Worker Vitest tests passed; live `GET /health` (`200`), `/.well-known/assetlinks.json` (`200`), `/favicon.png` (`200`, `8,612` bytes), `/v1/guard/domain?host=jupiter-rewards.example` (`200 SUSPICIOUS`), `/v1/guard/domain?host=jup.ag` (`200 KNOWN_DOMAIN`), and `/v1/guard/domain?host=https://jup.ag/swap` (`400 PRIVACY_HOST_ONLY`). |
 | **Embedded Browser — Local Devnet `demo_dapp.html` (`WebViewAssetLoader`)** | **Unit/bridge verified — pending Emulator interactive run** | Gate 1 bridge (`BrowserFirewallBridge`, `SolanaProviderJs`, `BrowserFirewallController`) and MWA `signMessage` wired in commit `5ecba3f`; live tap-through on `emulator-5554` pending v2.1 APK install. |
 | **Embedded Browser — External dApps (`jup.ag`, `pump.fun`, `raydium.io`)** | **Pending live external dApp test** | Live third-party dApp compatibility in WebView depends on each dApp's injected Wallet Standard / `window.solana` expectations and has not yet been live-tested on `emulator-5554` / Seeker. |
-| **6 Read-Only Risk Demos (`simulationOnly = true`) & Wallet Exposure Scanner** | **Unit-tested — pending Emulator interactive run** | Non-executable demo fixtures are hard-locked away from MWA; live emulator walkthrough + `.maestro/10-browser-demo.yaml` & `.maestro/11-wallet-exposure.yaml` pending v2.1 APK install. |
+| **6 Read-Only Risk Demos (`simulationOnly = true`) & Wallet Exposure Scanner** | **Unit-tested (`119` Android JUnit tests) — pending Emulator interactive run** | Non-executable demo fixtures are hard-locked away from MWA; live emulator walkthrough, launch video (`qa/recordings/gatolana-launch.mp4`), and `.maestro/10-browser-demo.yaml` & `.maestro/11-wallet-exposure.yaml` pending v2.1 APK install on `emulator-5554`. |
 | **Physical Camera QR Decode & Release APK Digital Asset Links (`autoVerify`)** | **Pending physical device test** | Emulator virtual camera lacks a physical QR target; signed Release APK SHA-256 matches live `/.well-known/assetlinks.json`. |
 
 ---
@@ -251,10 +251,35 @@ curl -fsSL "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=
 curl -i "https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=https://jup.ag/swap?ref=1"
 ```
 
-### 7. Maestro UI Regression Suite (`.maestro/`)
+### 7. Measured v2.1 Gate 3 Verification & Build Artifacts
+
+- **Worker Tests:** `5` Vitest files, `77` tests passed (`npm run typecheck && npm test`).
+- **Live Worker Deployment (`e2ca7262-6ec6-49b4-9db0-01eae381a3ec`):**
+  - `GET https://gatolana-worker.hiehie3829.workers.dev/health` → HTTP `200` (`marketDataTier: "pro"`, `demoProposerConfigured: true`)
+  - `GET https://gatolana-worker.hiehie3829.workers.dev/.well-known/assetlinks.json` → HTTP `200` (`4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66`)
+  - `GET https://gatolana-worker.hiehie3829.workers.dev/favicon.png` → HTTP `200` (`image/png`, `8,612` bytes, SHA-256 `f73048c85769317c2e8ca26fae878ee73ef6c9bceaeab286b0ff1a6fb21a3037`)
+  - `GET https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=jupiter-rewards.example` → HTTP `200` (`SUSPICIOUS`, `resemblesDomain: "jup.ag"`)
+  - `GET https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=jup.ag` → HTTP `200` (`KNOWN_DOMAIN`)
+  - `GET https://gatolana-worker.hiehie3829.workers.dev/v1/guard/domain?host=https://jup.ag/swap` → HTTP `400` (`PRIVACY_HOST_ONLY`)
+- **Android Unit Tests (`v2.1.0`, `versionCode = 3`):** `18` JUnit test suites, `119` tests passed, `0` failed, `0` skipped.
+- **Audits:** `PASS: 0 forbidden AI copy words found.` and `PASS: 0 secrets matched (scanned 181 repo files, 6 APK(s), 2796 APK entries).`
+- **Release & Debug APKs (`/srv/workspace/reports/gatolana/`, all 3 Release APKs verified via `apksigner` SHA-256 `4ed3a19f25de2075fe517ae3720f4d15cdc0366b8df4d7ef16bf444368f46666`):**
+  - `gatolana-arm64-release.apk`: `3,033,477` bytes · SHA-256 `9040ceae2e68c68808378cef00d2bb1fedd7f46b2817f48632d760ab4d3bfa4f`
+  - `gatolana-x86_64-release.apk`: `3,049,948` bytes · SHA-256 `5b4e5165458baac7db23194de83c81025c187cdcf27b202e5acba9294cf6c03b`
+  - `gatolana-universal-release.apk`: `3,263,711` bytes · SHA-256 `5c02c5329e1202d82dcf022a413fa9888de02de51c14a26b5cdde7571c80de4d`
+  - `gatolana-arm64-debug.apk`: `23,160,025` bytes · SHA-256 `00fb3f10453806e2fe21d7cb4147dbd32279969b214853c4b4555ee56b7d039b`
+  - `gatolana-x86_64-debug.apk`: `23,176,496` bytes · SHA-256 `331a2d75d3a8cf4ee83982b5f10ec433446bfd29b6abb3c73fa645c0d1eb1b86`
+  - `gatolana-universal-debug.apk`: `23,390,259` bytes · SHA-256 `aa17e1443ccc7c134bbbacf2e5bd0c4659f7cb6f44181a9c529c0d6027f767c4`
+
+### 8. Maestro UI Regression Suite (`.maestro/`) & Remaining Manual `emulator-5554` QA
 
 11 flows covering launch, wallet connect, token review, QR result, share intent, Squads demo session, proposal review, history, error recovery, embedded browser demo (`.maestro/10-browser-demo.yaml`), and wallet exposure (`.maestro/11-wallet-exposure.yaml`):
 
 ```bash
 maestro test .maestro/
 ```
+
+Remaining manual QA steps on Windows `emulator-5554` / physical Seeker after downloading the v2.1 APKs:
+1. Install `gatolana-x86_64-debug.apk` (or release universal/arm64) on `emulator-5554` and record the cold-launch "The Gate" Compose animation to `qa/recordings/gatolana-launch.mp4` (`0.1s..1.8s` frames) plus verify `LaunchIntroPolicy` skips animation on `ACTION_VIEW` / `ACTION_SEND` / `ACTION_PROCESS_TEXT` / wallet returns.
+2. Run live interactive tap-through on `demo_dapp.html` (`0.0001 SOL` Devnet self-transfer via FakeWallet/MWA), all 6 `simulationOnly = true` Demo Scenarios, and live Wallet Exposure scan + SPL `Revoke` flow.
+3. Live-test external Web3 dApps (`jup.ag`, `pump.fun`, `raydium.io`) inside the embedded browser and update the Compatibility Matrix with real observed behavior.

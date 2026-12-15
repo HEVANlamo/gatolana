@@ -32,7 +32,12 @@ import app.gatolana.mobile.security.AddressSafetyAnalyzer
 import app.gatolana.mobile.security.DomainTrustLabel
 import app.gatolana.mobile.security.LocalDomainAnalyzer
 import app.gatolana.mobile.security.MessageSafetyAnalyzer
+import app.gatolana.mobile.security.TokenBalanceContext
+import app.gatolana.mobile.security.TransactionEconomicImpactAnalyzer
 import app.gatolana.mobile.security.UrlClassification
+import app.gatolana.mobile.security.WalletExposureScanner
+import app.gatolana.mobile.solana.review.ResolvedAccountKey
+import app.gatolana.mobile.solana.review.ResolvedInstruction
 import app.gatolana.mobile.ui.components.ExposedTokenRowUi
 import app.gatolana.mobile.ui.components.WalletExposureUiState
 import app.gatolana.mobile.wallet.IndependentVerificationGate
@@ -154,6 +159,7 @@ class AppViewModel(
     val browserFirewallController: BrowserFirewallController = BrowserFirewallController(
         walletSigner = SeekerWalletManagerBrowserSigner(walletManager),
     )
+    private val walletExposureScanner by lazy { WalletExposureScanner(rpcClient, proxyApiClient) }
 
     private val backStack = ArrayDeque<AppDestination>()
     private val _uiState = MutableStateFlow(
@@ -2552,7 +2558,12 @@ class AppViewModel(
                 }
                 browserImpactJob?.cancel()
                 browserImpactJob = scope.launch(workDispatcher) {
-                    val mints = initial.sendItems.mapNotNull { it.mint }.distinct()
+                    val mints = (
+                        initial.sendItems.mapNotNull { it.mint } +
+                            initial.receiveItems.mapNotNull { it.mint } +
+                            initial.permissionChanges.mapNotNull { it.mint } +
+                            _uiState.value.walletExposure.tokenRows.map { it.mint }
+                        ).distinct()
                     if (mints.isEmpty()) return@launch
                     val mRes = proxyApiClient.getMarketTokens(mints)
                     if (mRes is ApiResult.Success) {
@@ -2585,12 +2596,11 @@ class AppViewModel(
         isProcessing: Boolean,
         marketByMint: Map<String, MarketQualityInfo>,
     ): TransactionImpactInfo {
-        val sendItems = ArrayList<EconomicImpactLine>()
+        val assetChanges = ArrayList<AssetChangeItem>()
         val permissionChanges = ArrayList<PermissionItem>()
+        val resolvedInstructions = ArrayList<ResolvedInstruction>()
         val warnings = ArrayList<String>()
         val techLines = ArrayList<String>()
-        var delegateAddress: String? = null
-        var exposureScopeLabel: String? = null
         var poisoningInfo: AddressPoisoningInfo? = null
 
         val knownAddresses = buildList {
@@ -2598,9 +2608,27 @@ class AppViewModel(
             _uiState.value.history.mapNotNull { it.multisigPda }.forEach(::add)
         }.distinct()
 
+        val exposureRows = _uiState.value.walletExposure.tokenRows
+        val balancesByAccount = HashMap<String, TokenBalanceContext>()
+        val balancesByMint = HashMap<String, TokenBalanceContext>()
+        for (row in exposureRows) {
+            val raw = runCatching { BigDecimal(row.balanceUi).movePointRight(6).toLong().coerceAtLeast(0L).toULong() }
+                .getOrDefault(0UL)
+            val ctx = TokenBalanceContext(
+                mint = row.mint,
+                tokenAccount = row.tokenAccount,
+                balanceRaw = raw,
+                decimals = 6,
+                symbol = row.symbol,
+            )
+            balancesByAccount[row.tokenAccount] = ctx
+            balancesByMint.putIfAbsent(row.mint, ctx)
+        }
+
         techLines.add("RPC method: ${request.method.wireName}")
         techLines.add("Transactions: ${request.unsignedTransactions.size} (${request.unsignedTransactions.sumOf { it.size }} bytes)")
 
+        var ixCounter = 0
         for (txBytes in request.unsignedTransactions) {
             val wire = runCatching { LocalSolanaPrimitives.decodeWireTransaction(txBytes) }.getOrNull()
             if (wire == null) {
@@ -2611,22 +2639,31 @@ class AppViewModel(
             for (ix in wire.instructions) {
                 val programId = keys.getOrNull(ix.programIdIndex) ?: ix.programId ?: "UnknownProgram"
                 val ixAccounts = ix.accountIndexes.mapNotNull { keys.getOrNull(it) }
+                resolvedInstructions.add(
+                    ResolvedInstruction(
+                        index = ixCounter++,
+                        programId = programId,
+                        accounts = ixAccounts.map { addr ->
+                            ResolvedAccountKey(pubkey = addr, isSigner = false, isWritable = true)
+                        },
+                        data = ix.data,
+                        programLabel = programId,
+                    ),
+                )
                 when (programId) {
                     LocalSolanaPrimitives.SYSTEM_PROGRAM_ID -> {
                         if (ix.data.size >= 12 && LocalSolanaPrimitives.readU32Le(ix.data, 0) == 2u) {
                             val lamports = LocalSolanaPrimitives.readU64Le(ix.data, 4)
                             val solUi = IndependentVerificationGate.formatUnits(lamports, 9)
-                            val price = marketByMint[LocalSolanaPrimitives.WRAPPED_SOL_MINT]?.referencePriceUsd
-                            val usd = price?.let { p ->
-                                solUi.toDoubleOrNull()?.times(p)
-                            }
-                            sendItems.add(
-                                EconomicImpactLine(
-                                    symbol = "SOL",
-                                    amountUi = solUi,
-                                    usdValue = usd,
+                            assetChanges.add(
+                                AssetChangeItem(
                                     mint = LocalSolanaPrimitives.WRAPPED_SOL_MINT,
-                                    isOutgoing = true,
+                                    symbol = "SOL",
+                                    decimals = 9,
+                                    direction = AssetChangeDirection.OUTGOING,
+                                    sourceAccount = ixAccounts.getOrNull(0),
+                                    destinationAccount = ixAccounts.getOrNull(1),
+                                    requestedAmountUi = solUi,
                                 ),
                             )
                             val dest = ixAccounts.getOrNull(1)
@@ -2652,16 +2689,15 @@ class AppViewModel(
                         val tag = ix.data.firstOrNull()?.toInt()?.and(0xFF)
                         when (tag) {
                             4, 13 -> {
-                                val delegate = ixAccounts.getOrNull(1)
-                                val mint = if (tag == 13) ixAccounts.getOrNull(2) else null
+                                val delegate = if (tag == 13) ixAccounts.getOrNull(2) else ixAccounts.getOrNull(1)
+                                val tokenAcct = ixAccounts.getOrNull(0)
+                                val mint = if (tag == 13) ixAccounts.getOrNull(1) else tokenAcct?.let { balancesByAccount[it]?.mint }
                                 val rawAmount = if (ix.data.size >= 9) LocalSolanaPrimitives.readU64Le(ix.data, 1) else 0UL
                                 val isUnlimited = rawAmount == ULong.MAX_VALUE
-                                delegateAddress = delegate
-                                exposureScopeLabel = if (isUnlimited) "Unlimited SPL delegate approval" else "SPL delegate approval"
                                 permissionChanges.add(
                                     PermissionItem(
                                         scope = PermissionScope.PROPOSAL_CHANGE,
-                                        kind = "DELEGATE_APPROVAL",
+                                        kind = if (isUnlimited) "SPL_APPROVE_UNLIMITED" else "DELEGATE_APPROVAL",
                                         severity = RiskSeverity.CRITICAL,
                                         title = if (isUnlimited) "Unlimited token delegate approval" else "Token delegate approval",
                                         detail = "Delegate: ${delegate ?: "unknown"}",
@@ -2671,13 +2707,16 @@ class AppViewModel(
                                 )
                             }
                             6 -> {
+                                val targetAcct = ixAccounts.getOrNull(0)
+                                val mint = targetAcct?.let { balancesByAccount[it]?.mint }
                                 permissionChanges.add(
                                     PermissionItem(
                                         scope = PermissionScope.PROPOSAL_CHANGE,
                                         kind = "SET_AUTHORITY",
                                         severity = RiskSeverity.CRITICAL,
                                         title = "Changes account or mint authority",
-                                        detail = "Target: ${ixAccounts.getOrNull(0) ?: "unknown"}",
+                                        detail = "Target: ${targetAcct ?: "unknown"}",
+                                        mint = mint,
                                     ),
                                 )
                             }
@@ -2698,7 +2737,15 @@ class AppViewModel(
             }
         }
 
-        val totalSendUsd = sendItems.mapNotNull { it.usdValue }.takeIf { it.isNotEmpty() }?.sum()
+        val impact = TransactionEconomicImpactAnalyzer.analyze(
+            cluster = cluster,
+            assetChanges = assetChanges,
+            permissionChanges = permissionChanges,
+            instructions = resolvedInstructions,
+            marketByMint = marketByMint,
+            walletBalancesByMint = balancesByMint,
+            walletBalancesByAccount = balancesByAccount,
+        )
 
         return TransactionImpactInfo(
             origin = request.trustedOrigin,
@@ -2708,15 +2755,23 @@ class AppViewModel(
             title = if (request.broadcastAndConfirm) "Sign & send transaction" else "Sign transaction",
             isBatch = request.isBatch,
             transactionCount = request.unsignedTransactions.size,
-            sendItems = sendItems,
-            estimatedValueChangeUsd = totalSendUsd?.let { -it },
-            exposureScopeLabel = exposureScopeLabel,
-            delegateAddress = delegateAddress,
+            sendItems = impact.sendItems,
+            receiveItems = impact.receiveItems,
+            estimatedValueChangeUsd = impact.estimatedValueChangeUsd,
+            balanceExposedUsd = impact.balanceExposedUsd,
+            exposureScopeLabel = impact.exposureScopeLabel,
+            exposureTokenSymbol = impact.exposureTokenSymbol,
+            delegateAddress = impact.delegateAddress,
+            poolLiquidityUsd = impact.primaryPoolLiquidityUsd,
+            priceImpactPct = impact.priceImpactPct,
+            lowLiquidityWarning = impact.lowLiquidityWarning,
+            highPriceImpactWarning = impact.highPriceImpactWarning,
+            tokenMismatch = impact.tokenMismatches.firstOrNull(),
             addressPoisoning = poisoningInfo,
             permissionChanges = permissionChanges,
-            warnings = warnings,
+            warnings = (warnings + impact.warnings).distinct(),
             technicalDetailsLines = techLines,
-            attribution = CoinGeckoAttribution(),
+            attribution = impact.attribution,
             dataTier = _uiState.value.workerHealth?.marketDataTier,
             isProcessing = isProcessing,
             simulationOnly = request.simulationOnly,
@@ -2727,15 +2782,6 @@ class AppViewModel(
     // -------------------------------------------------------------------------
     // Wallet Exposure Scanner & SPL Revoke Flow (Pillar 4)
     // -------------------------------------------------------------------------
-
-    private data class ParsedExposureTokenAccount(
-        val accountAddress: String,
-        val isToken2022: Boolean,
-        val mint: String,
-        val amount: ULong,
-        val delegate: String?,
-        val delegatedAmount: ULong,
-    )
 
     fun refreshWalletExposure() {
         val walletAddress = _uiState.value.wallet.connectedAddress?.takeIf { it.isNotBlank() }
@@ -2766,164 +2812,40 @@ class AppViewModel(
             }
 
             try {
-                val solLamports = runCatching { rpcClient.getBalanceLamports(cluster, walletAddress) }.getOrDefault(0L)
-                val tokenAccounts = rpcClient.getAllOwnerTokenAccounts(cluster, walletAddress)
-
-                val parsed = tokenAccounts.mapNotNull { acc ->
-                    val data = acc.data
-                    if (data.size < 165) return@mapNotNull null
-                    val mint = Base58.encodeToString(data.copyOfRange(0, 32))
-                    val amount = LocalSolanaPrimitives.readU64Le(data, 64)
-                    val delegateOpt = LocalSolanaPrimitives.readU32Le(data, 72)
-                    val hasDelegate = delegateOpt == 1u
-                    val delegate = if (hasDelegate) Base58.encodeToString(data.copyOfRange(76, 108)) else null
-                    val delegatedAmount = if (hasDelegate) LocalSolanaPrimitives.readU64Le(data, 121) else 0UL
-                    ParsedExposureTokenAccount(
-                        accountAddress = acc.address,
-                        isToken2022 = acc.owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID,
-                        mint = mint,
-                        amount = amount,
-                        delegate = delegate,
-                        delegatedAmount = delegatedAmount,
-                    )
-                }
-
-                val distinctMints = parsed.map { it.mint }.distinct()
-                val decodedMints = HashMap<String, LocalSolanaPrimitives.DecodedTokenMint>()
-                for (chunk in distinctMints.chunked(100)) {
-                    val infos = runCatching { rpcClient.getMultipleAccounts(cluster, chunk) }.getOrNull().orEmpty()
-                    chunk.forEachIndexed { idx, mintAddr ->
-                        val mintBytes = infos.getOrNull(idx)?.data ?: return@forEachIndexed
-                        runCatching { LocalSolanaPrimitives.decodeTokenMint(mintBytes) }.getOrNull()?.let {
-                            decodedMints[mintAddr] = it
-                        }
-                    }
-                }
-
-                val marketByMint = HashMap<String, MarketQualityInfo>()
-                val mintsToPrice = (listOf(LocalSolanaPrimitives.WRAPPED_SOL_MINT) + distinctMints).distinct()
-                for (chunk in mintsToPrice.chunked(ProxyApiClient.MAX_MARKET_BATCH_SIZE)) {
-                    val res = proxyApiClient.getMarketTokens(chunk)
-                    if (res is ApiResult.Success) {
-                        marketByMint.putAll(res.data.tokens)
-                    }
-                }
-
-                var portfolioSum = 0.0
-                var hasAnyPricedHolding = false
-                var hasUnpricedHolding = false
-                var exposedSum = 0.0
-                var hasAnyPricedExposure = false
-                var activeDelegateCount = 0
-                var permanentDelegateCount = 0
-
-                if (solLamports > 0L) {
-                    val solPrice = marketByMint[LocalSolanaPrimitives.WRAPPED_SOL_MINT]?.referencePriceUsd
-                    if (solPrice != null && solPrice > 0.0) {
-                        portfolioSum += (solLamports.toDouble() / 1_000_000_000.0) * solPrice
-                        hasAnyPricedHolding = true
-                    } else {
-                        hasUnpricedHolding = true
-                    }
-                }
-
-                val rows = parsed.map { acc ->
-                    val mintInfo = decodedMints[acc.mint]
-                    val decimals = mintInfo?.decimals ?: 6
-                    val market = marketByMint[acc.mint]
-                    val priceUsd = market?.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
-                    val symbol = market?.symbol?.takeIf { it.isNotBlank() } ?: acc.mint.take(6)
-
-                    val balanceUi = IndependentVerificationGate.formatUnits(acc.amount, decimals)
-                    val balanceNumeric = balanceUi.toDoubleOrNull() ?: 0.0
-                    val balanceUsd = if (priceUsd != null) balanceNumeric * priceUsd else null
-                    if (acc.amount > 0UL) {
-                        if (balanceUsd != null) {
-                            portfolioSum += balanceUsd
-                            hasAnyPricedHolding = true
-                        } else {
-                            hasUnpricedHolding = true
-                        }
-                    }
-
-                    val hasActiveSplDelegate = acc.delegate != null && acc.delegatedAmount > 0UL
-                    val permDelegate = mintInfo?.permanentDelegate
-                    val hasPermDelegate = !permDelegate.isNullOrBlank()
-                    val isUnlimited = hasActiveSplDelegate && acc.delegatedAmount == ULong.MAX_VALUE
-
-                    if (hasActiveSplDelegate) activeDelegateCount++
-                    if (hasPermDelegate) permanentDelegateCount++
-
-                    val splExposedRaw = if (hasActiveSplDelegate) {
-                        if (acc.delegatedAmount < acc.amount) acc.delegatedAmount else acc.amount
-                    } else {
-                        0UL
-                    }
-                    val effectiveExposedRaw = if (hasPermDelegate) {
-                        if (acc.amount > splExposedRaw) acc.amount else splExposedRaw
-                    } else {
-                        splExposedRaw
-                    }
-
-                    val exposedUi = IndependentVerificationGate.formatUnits(effectiveExposedRaw, decimals)
-                    val exposedUsd = if (priceUsd != null && effectiveExposedRaw > 0UL) {
-                        (exposedUi.toDoubleOrNull() ?: 0.0) * priceUsd
-                    } else {
-                        null
-                    }
-                    if (exposedUsd != null && exposedUsd > 0.0) {
-                        exposedSum += exposedUsd
-                        hasAnyPricedExposure = true
-                    }
-
-                    val delegatedAmountUi = when {
-                        !hasActiveSplDelegate -> null
-                        isUnlimited -> "Unlimited"
-                        else -> IndependentVerificationGate.formatUnits(acc.delegatedAmount, decimals)
-                    }
-
+                val summary = walletExposureScanner.scanWallet(cluster, walletAddress)
+                val rows = summary.holdings.map { holding ->
                     ExposedTokenRowUi(
-                        tokenAccount = acc.accountAddress,
-                        mint = acc.mint,
-                        symbol = symbol,
-                        balanceUi = balanceUi,
-                        balanceUsd = balanceUsd,
-                        exposedUsd = exposedUsd,
-                        isUnlimitedDelegate = isUnlimited,
-                        delegateAddress = if (hasActiveSplDelegate) acc.delegate else null,
-                        delegatedAmountUi = delegatedAmountUi,
-                        hasPermanentDelegate = hasPermDelegate,
-                        permanentDelegateAddress = permDelegate,
-                        isToken2022 = acc.isToken2022,
-                        canRevoke = hasActiveSplDelegate,
+                        tokenAccount = holding.tokenAccountAddress,
+                        mint = holding.mint,
+                        symbol = holding.symbol,
+                        balanceUi = holding.balanceUi,
+                        balanceUsd = holding.balanceUsd,
+                        exposedUsd = holding.balanceExposedUsd,
+                        isUnlimitedDelegate = holding.isUnlimitedDelegate,
+                        delegateAddress = holding.delegateAddress,
+                        delegatedAmountUi = holding.delegatedAmountUi,
+                        hasPermanentDelegate = holding.hasPermanentDelegate,
+                        permanentDelegateAddress = holding.permanentDelegateAddress,
+                        isToken2022 = holding.isToken2022,
+                        canRevoke = holding.canRevoke,
                     )
-                }.sortedWith(
-                    compareByDescending<ExposedTokenRowUi> { it.hasActiveDelegate }
-                        .thenByDescending { it.hasPermanentDelegate }
-                        .thenByDescending { it.exposedUsd ?: -1.0 }
-                        .thenByDescending { it.balanceUsd ?: -1.0 },
-                )
+                }
 
-                val hasRisk = activeDelegateCount > 0 || permanentDelegateCount > 0
                 _uiState.update { current ->
                     current.copy(
                         walletExposure = WalletExposureUiState(
                             isWalletConnected = true,
                             isLoading = false,
-                            cluster = cluster,
-                            portfolioUsd = if (hasAnyPricedHolding) portfolioSum else null,
-                            hasUnpricedAssets = hasUnpricedHolding,
-                            activeDelegateCount = activeDelegateCount,
-                            permanentDelegateCount = permanentDelegateCount,
-                            balanceExposedUsd = when {
-                                !hasRisk -> 0.0
-                                hasAnyPricedExposure -> exposedSum
-                                else -> null
-                            },
+                            cluster = summary.cluster,
+                            portfolioUsd = summary.portfolioUsd,
+                            hasUnpricedAssets = summary.holdings.any { it.isPriceUnavailable && it.balanceRaw > 0UL },
+                            activeDelegateCount = summary.activeDelegateCount,
+                            permanentDelegateCount = summary.permanentDelegateCount,
+                            balanceExposedUsd = summary.balanceExposedUsd,
                             tokenRows = rows,
                             errorMessage = null,
-                            attribution = CoinGeckoAttribution(),
-                            dataTier = current.workerHealth?.marketDataTier,
+                            attribution = summary.attribution,
+                            dataTier = summary.dataTier ?: current.workerHealth?.marketDataTier,
                         ),
                     )
                 }

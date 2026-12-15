@@ -61,10 +61,12 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.gatolana.mobile.browser.TokenIdentityMismatchCard
 import app.gatolana.mobile.data.GatolanaContract
 import app.gatolana.mobile.data.RiskSeverity
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.TokenReviewResponse
+import app.gatolana.mobile.security.FakeTokenDetector
 import app.gatolana.mobile.ui.theme.SunlitMonoStyle
 import app.gatolana.mobile.ui.theme.SunlitPalette
 import java.util.Locale
@@ -460,6 +462,20 @@ private fun TokenSheetDataBody(
             "DEFAULT_ACCOUNT_STATE_FROZEN",
             "NON_TRANSFERABLE",
         ) || it.severity == RiskSeverity.CRITICAL
+    }
+
+    val tokenMismatch = remember(review.mint, mq.symbol, mq.name, mq.largestPoolLiquidityUsd, mq.poolAgeDays, review.cluster) {
+        FakeTokenDetector.check(
+            mint = review.mint,
+            symbol = mq.symbol,
+            name = mq.name,
+            cluster = review.cluster,
+            marketQuality = mq,
+        ).toMismatchInfo()
+    }
+
+    if (tokenMismatch != null) {
+        TokenIdentityMismatchCard(info = tokenMismatch)
     }
 
     // 1. Price + 24h change row (NEVER show $0.00 when null!)
