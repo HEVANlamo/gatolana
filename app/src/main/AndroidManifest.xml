@@ -43,7 +43,7 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -53,8 +53,14 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Gatolana">
 
+        <!-- Disable WebView GMS Safe Browsing IPC throttle; Gatolana enforces local offline URL filtering -->
+        <meta-data
+            android:name="android.webkit.WebView.EnableSafeBrowsing"
+            android:value="false" />
+
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop"
@@ -69,16 +75,19 @@
 
         <!--
             Unified external HTTP(S) link router and Android ROLE_BROWSER entry point.
-            Uses standard launchMode without custom taskAffinity and translucent theme so
-            external handoffs or GateActivity warnings return directly to the calling app.
+            Uses empty taskAffinity, noHistory, autoRemoveFromRecents, and Theme.NoDisplay so
+            external link launches never poison MainActivity's Recents task or flash a preview window.
         -->
         <activity
             android:name=".BrowserRouterActivity"
+            android:autoRemoveFromRecents="true"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="standard"
-            android:theme="@style/Theme.Gatolana.GateSheet">
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Gatolana.Router">
 
             <!-- Generic HTTP/HTTPS browser eligibility for Android ROLE_BROWSER -->
             <intent-filter>
@@ -117,18 +126,23 @@
 
         <!--
             Translucent Mobile Gate bottom-sheet activity (zero background services).
-            Uses standard launchMode without custom taskAffinity so finish() returns
-            directly to the calling app (Gmail, Telegram, X, Discord, Chrome).
+            Uses empty taskAffinity, autoRemoveFromRecents, and singleTop launchMode so
+            external NEW_TASK links never pull MainActivity underneath the sheet and
+            finish()/finishAndRemoveTask() returns directly to the calling app.
+            noHistory is intentionally omitted so GateActivity survives MWA wallet round-trips.
             All external http/https VIEW intents enter via BrowserRouterActivity to avoid
             duplicate chooser entries, while gatolana://, solana:, SEND, and PROCESS_TEXT
             enter GateActivity directly.
         -->
         <activity
             android:name=".GateActivity"
+            android:autoRemoveFromRecents="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/app_name"
-            android:launchMode="standard"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
             android:theme="@style/Theme.Gatolana.GateSheet">
 
             <!-- Highlighting a Solana mint or link in X, Telegram, Chrome, etc. -->

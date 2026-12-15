@@ -102,20 +102,22 @@ class WalletRegistry(
 
     companion object {
         const val MWA_WALLET_SCHEME = "solana-wallet"
-        const val MWA_ASSOCIATION_URI = "solana-wallet://v1/associate/local"
+        const val MWA_ASSOCIATION_URI = "solana-wallet:/v1/associate/local"
         private const val FEATURE_SIGN_AND_SEND_TRANSACTION = "solana:signAndSendTransaction"
         private val GENERIC_SUBDOMAINS = setOf("www", "m", "ul", "app", "mobile", "connect", "link", "mwa")
 
         /**
-         * Queries Android PackageManager for all installed handlers of the `solana-wallet://` scheme.
+         * Queries Android PackageManager for all installed handlers of the `solana-wallet` scheme.
+         * Queries the canonical MWA 2.0 single-slash association URI first, then falls back to
+         * the bare scheme URI so both path-specific and scheme-only wallet intent filters are found.
          * Uses Android's activity/application labels uniformly with no wallet-vendor hardcoding.
          */
         fun queryInstalledMwaHandlers(context: Context): List<DetectedWalletInfo> {
             return runCatching {
                 val pm = context.packageManager
                 val uris = listOf(
-                    Uri.parse("$MWA_WALLET_SCHEME://"),
                     Uri.parse(MWA_ASSOCIATION_URI),
+                    Uri.parse("$MWA_WALLET_SCHEME://"),
                 )
                 val byPackage = LinkedHashMap<String, DetectedWalletInfo>()
                 for (uri in uris) {

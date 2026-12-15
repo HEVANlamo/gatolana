@@ -43,14 +43,18 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +65,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.SecureFlagPolicy
 import app.gatolana.mobile.data.CoinGeckoAttribution
 import app.gatolana.mobile.data.GatolanaContract
 import app.gatolana.mobile.data.PermissionItem
@@ -77,6 +82,7 @@ import app.gatolana.mobile.ui.components.formatPoolAgeDays
 import app.gatolana.mobile.ui.components.formatUsdPrice
 import app.gatolana.mobile.ui.theme.SunlitMonoStyle
 import app.gatolana.mobile.ui.theme.SunlitPalette
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 // -----------------------------------------------------------------------------
@@ -302,10 +308,48 @@ fun SuspiciousWebsiteSheet(
     val accentSoft = if (isBlocklisted) SunlitPalette.CriticalSoft else SunlitPalette.WarningSoft
     var detailsExpanded by remember(info.url, info.host) { mutableStateOf(false) }
 
+    val latestOnGoBack by rememberUpdatedState(onGoBack)
+    val latestOnProceedAnyway by rememberUpdatedState(onProceedAnyway)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    var actionDispatched by remember(info.url, info.host, info.domainLabel) { mutableStateOf(false) }
+    var hasEverShown by remember { mutableStateOf(false) }
+
+    val dispatchOnce: (() -> Unit) -> Unit = { action ->
+        if (!actionDispatched) {
+            actionDispatched = true
+            action()
+        }
+    }
+
+    LaunchedEffect(sheetState.isVisible) {
+        if (sheetState.isVisible) {
+            hasEverShown = true
+        }
+    }
+
+    LaunchedEffect(info.url, info.host, info.domainLabel) {
+        actionDispatched = false
+        if (hasEverShown && !sheetState.isVisible && sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
+
+    LaunchedEffect(actionDispatched) {
+        if (actionDispatched) {
+            delay(600L)
+            actionDispatched = false
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { dispatchOnce { latestOnDismiss() } },
         sheetState = sheetState,
         modifier = Modifier.statusBarsPadding(),
+        properties = ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.Inherit,
+            shouldDismissOnBackPress = true,
+            shouldDismissOnClickOutside = true,
+        ),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -357,6 +401,7 @@ fun SuspiciousWebsiteSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -444,7 +489,7 @@ fun SuspiciousWebsiteSheet(
 
             // Primary action: Go back (always high contrast white on Critical or Action)
             Button(
-                onClick = onGoBack,
+                onClick = { dispatchOnce { latestOnGoBack() } },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(vertical = 13.dp),
@@ -464,7 +509,7 @@ fun SuspiciousWebsiteSheet(
             // Never allow proceeding in simulationOnly mode; keep secondary action muted for non-blocklisted live browsing
             if (!info.simulationOnly && !isBlocklisted && onProceedAnyway != null) {
                 OutlinedButton(
-                    onClick = onProceedAnyway,
+                    onClick = { dispatchOnce { latestOnProceedAnyway?.invoke() } },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(vertical = 12.dp),
@@ -493,15 +538,70 @@ fun ConnectReviewSheet(
     onReject: () -> Unit,
     onApprove: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val latestIsProcessing by rememberUpdatedState(info.isProcessing)
+    val latestOnReject by rememberUpdatedState(onReject)
+    val latestOnApprove by rememberUpdatedState(onApprove)
+    var actionInFlight by remember(info.origin, info.host) { mutableStateOf(false) }
+    var wasProcessing by remember(info.origin, info.host) { mutableStateOf(false) }
+    var hasEverShown by remember { mutableStateOf(false) }
+
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> !(target == SheetValue.Hidden && (latestIsProcessing || actionInFlight)) },
+    )
     val isRiskyDomain = info.domainLabel == DomainRiskLabel.SUSPICIOUS ||
         info.domainLabel == DomainRiskLabel.BLOCKLISTED
     var detailsExpanded by remember(info.origin, info.host) { mutableStateOf(false) }
 
+    val dispatchDecisionOnce: (() -> Unit) -> Unit = { action ->
+        if (!latestIsProcessing && !actionInFlight) {
+            actionInFlight = true
+            action()
+        }
+    }
+
+    LaunchedEffect(sheetState.isVisible) {
+        if (sheetState.isVisible) {
+            hasEverShown = true
+        }
+    }
+
+    LaunchedEffect(info.isProcessing) {
+        if (info.isProcessing) {
+            wasProcessing = true
+        } else if (wasProcessing) {
+            wasProcessing = false
+            actionInFlight = false
+        }
+    }
+
+    LaunchedEffect(actionInFlight, info.isProcessing) {
+        if (actionInFlight && !info.isProcessing) {
+            delay(500L)
+            actionInFlight = false
+        }
+    }
+
+    LaunchedEffect(info.origin, info.host) {
+        actionInFlight = false
+        if (hasEverShown && !sheetState.isVisible && sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = onReject,
+        onDismissRequest = {
+            if (!latestIsProcessing) {
+                dispatchDecisionOnce { latestOnReject() }
+            }
+        },
         sheetState = sheetState,
         modifier = Modifier.statusBarsPadding(),
+        properties = ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.Inherit,
+            shouldDismissOnBackPress = !info.isProcessing,
+            shouldDismissOnClickOutside = !info.isProcessing,
+        ),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -553,6 +653,7 @@ fun ConnectReviewSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -646,8 +747,8 @@ fun ConnectReviewSheet(
                 simulationOnly = info.simulationOnly,
                 isProcessing = info.isProcessing,
                 approveLabel = "Connect wallet",
-                onReject = onReject,
-                onApprove = onApprove,
+                onReject = { dispatchDecisionOnce { latestOnReject() } },
+                onApprove = { dispatchDecisionOnce { latestOnApprove() } },
             )
         }
     }
@@ -664,15 +765,70 @@ fun MessageReviewSheet(
     onReject: () -> Unit,
     onApprove: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val latestIsProcessing by rememberUpdatedState(info.isProcessing)
+    val latestOnReject by rememberUpdatedState(onReject)
+    val latestOnApprove by rememberUpdatedState(onApprove)
+    var actionInFlight by remember(info.origin, info.messagePreview) { mutableStateOf(false) }
+    var wasProcessing by remember(info.origin, info.messagePreview) { mutableStateOf(false) }
+    var hasEverShown by remember { mutableStateOf(false) }
+
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> !(target == SheetValue.Hidden && (latestIsProcessing || actionInFlight)) },
+    )
     val hasHighRisk = info.domainMismatch || info.isBlindBinaryPayload ||
         info.domainLabel == DomainRiskLabel.BLOCKLISTED
     var detailsExpanded by remember(info.origin, info.messagePreview) { mutableStateOf(false) }
 
+    val dispatchDecisionOnce: (() -> Unit) -> Unit = { action ->
+        if (!latestIsProcessing && !actionInFlight) {
+            actionInFlight = true
+            action()
+        }
+    }
+
+    LaunchedEffect(sheetState.isVisible) {
+        if (sheetState.isVisible) {
+            hasEverShown = true
+        }
+    }
+
+    LaunchedEffect(info.isProcessing) {
+        if (info.isProcessing) {
+            wasProcessing = true
+        } else if (wasProcessing) {
+            wasProcessing = false
+            actionInFlight = false
+        }
+    }
+
+    LaunchedEffect(actionInFlight, info.isProcessing) {
+        if (actionInFlight && !info.isProcessing) {
+            delay(500L)
+            actionInFlight = false
+        }
+    }
+
+    LaunchedEffect(info.origin, info.messagePreview) {
+        actionInFlight = false
+        if (hasEverShown && !sheetState.isVisible && sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = onReject,
+        onDismissRequest = {
+            if (!latestIsProcessing) {
+                dispatchDecisionOnce { latestOnReject() }
+            }
+        },
         sheetState = sheetState,
         modifier = Modifier.statusBarsPadding(),
+        properties = ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.Inherit,
+            shouldDismissOnBackPress = !info.isProcessing,
+            shouldDismissOnClickOutside = !info.isProcessing,
+        ),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -713,6 +869,7 @@ fun MessageReviewSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -899,8 +1056,8 @@ fun MessageReviewSheet(
                 simulationOnly = info.simulationOnly,
                 isProcessing = info.isProcessing,
                 approveLabel = if (info.isSignIn) "Sign in" else "Sign message",
-                onReject = onReject,
-                onApprove = onApprove,
+                onReject = { dispatchDecisionOnce { latestOnReject() } },
+                onApprove = { dispatchDecisionOnce { latestOnApprove() } },
             )
         }
     }
@@ -1019,9 +1176,55 @@ fun TransactionImpactSheet(
     onViewDetails: (() -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val latestIsProcessing by rememberUpdatedState(info.isProcessing)
+    val latestOnReject by rememberUpdatedState(onReject)
+    val latestOnApprove by rememberUpdatedState(onApprove)
+    var actionInFlight by remember(info.origin, info.title, info.transactionCount) { mutableStateOf(false) }
+    var wasProcessing by remember(info.origin, info.title, info.transactionCount) { mutableStateOf(false) }
+    var hasEverShown by remember { mutableStateOf(false) }
+
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> !(target == SheetValue.Hidden && (latestIsProcessing || actionInFlight)) },
+    )
     val uriHandler = LocalUriHandler.current
     var detailsExpanded by remember(info.origin, info.title) { mutableStateOf(false) }
+
+    val dispatchDecisionOnce: (() -> Unit) -> Unit = { action ->
+        if (!latestIsProcessing && !actionInFlight) {
+            actionInFlight = true
+            action()
+        }
+    }
+
+    LaunchedEffect(sheetState.isVisible) {
+        if (sheetState.isVisible) {
+            hasEverShown = true
+        }
+    }
+
+    LaunchedEffect(info.isProcessing) {
+        if (info.isProcessing) {
+            wasProcessing = true
+        } else if (wasProcessing) {
+            wasProcessing = false
+            actionInFlight = false
+        }
+    }
+
+    LaunchedEffect(actionInFlight, info.isProcessing) {
+        if (actionInFlight && !info.isProcessing) {
+            delay(500L)
+            actionInFlight = false
+        }
+    }
+
+    LaunchedEffect(info.origin, info.title, info.transactionCount) {
+        actionInFlight = false
+        if (hasEverShown && !sheetState.isVisible && sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
 
     val handleViewDetails = {
         if (onViewDetails != null) {
@@ -1032,9 +1235,18 @@ fun TransactionImpactSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = onReject,
+        onDismissRequest = {
+            if (!latestIsProcessing) {
+                dispatchDecisionOnce { latestOnReject() }
+            }
+        },
         sheetState = sheetState,
         modifier = Modifier.statusBarsPadding(),
+        properties = ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.Inherit,
+            shouldDismissOnBackPress = !info.isProcessing,
+            shouldDismissOnClickOutside = !info.isProcessing,
+        ),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -1102,6 +1314,7 @@ fun TransactionImpactSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1198,7 +1411,7 @@ fun TransactionImpactSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Button(
-                        onClick = onReject,
+                        onClick = { dispatchDecisionOnce { latestOnReject() } },
                         modifier = Modifier.weight(1.25f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(vertical = 13.dp),
@@ -1243,8 +1456,8 @@ fun TransactionImpactSheet(
                     simulationOnly = false,
                     isProcessing = info.isProcessing,
                     approveLabel = "Approve",
-                    onReject = onReject,
-                    onApprove = onApprove,
+                    onReject = { dispatchDecisionOnce { latestOnReject() } },
+                    onApprove = { dispatchDecisionOnce { latestOnApprove() } },
                 )
             }
         }

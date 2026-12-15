@@ -38,6 +38,11 @@ object SolanaProviderJs {
         "letsbonk.fun",
     )
 
+    private fun escapeJsStringLiteral(value: String): String =
+        JsonPrimitive(value).toString()
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+
     fun buildInjectionScript(
         initialPublicKeyBase58: String? = null,
         initialChain: String = "solana:devnet",
@@ -45,21 +50,49 @@ object SolanaProviderJs {
         val quotedPubkey = if (initialPublicKeyBase58.isNullOrBlank()) {
             "null"
         } else {
-            JsonPrimitive(initialPublicKeyBase58).toString()
+            escapeJsStringLiteral(initialPublicKeyBase58)
         }
-        val quotedChain = JsonPrimitive(initialChain).toString()
+        val quotedChain = escapeJsStringLiteral(initialChain)
         val quotedObserverHosts = SPA_OBSERVER_HOSTS.joinToString(
             prefix = "[",
             postfix = "]",
             separator = ",",
-        ) { JsonPrimitive(it).toString() }
+        ) { escapeJsStringLiteral(it) }
 
         return """
             (function () {
               'use strict';
               try {
+              // Never inject into subframes/iframes (e.g., Cloudflare Turnstile or embedded widgets).
+              try {
+                if (window.top && window.top !== window) {
+                  return;
+                }
+              } catch (_) {
+                return;
+              }
+
+              // Strictly scope provider & observer to top-level HTTPS non-challenge documents.
+              var locProto = '';
+              var locPath = '';
+              try {
+                locProto = window.location && window.location.protocol ? String(window.location.protocol).toLowerCase() : '';
+                locPath = window.location && window.location.pathname ? String(window.location.pathname).toLowerCase() : '';
+              } catch (_) {}
+              if (locProto !== 'https:') {
+                return;
+              }
+              if (locPath.indexOf('/cdn-cgi/') === 0) {
+                return;
+              }
+
               var NATIVE_NAME = '$NATIVE_BRIDGE_NAME';
               var SPA_OBSERVER_HOSTS = $quotedObserverHosts;
+              var ROUTED_QUERY_KEYS = Object.create(null);
+              var routedKeyNames = ['mint', 'token', 'address', 'tx', 'signature', 'inputmint', 'outputmint', 'sell', 'buy', 'pair', 'pool'];
+              for (var rki = 0; rki < routedKeyNames.length; rki++) {
+                ROUTED_QUERY_KEYS[routedKeyNames[rki]] = true;
+              }
 
               function isObservedSolanaHost() {
                 try {
@@ -83,18 +116,9 @@ object SolanaProviderJs {
                   if (window['$ROUTE_OBSERVER_READY_FLAG']) {
                     return;
                   }
-                  try {
-                    Object.defineProperty(window, '$ROUTE_OBSERVER_READY_FLAG', {
-                      value: true,
-                      writable: false,
-                      configurable: false
-                    });
-                  } catch (_) {
-                    try { window['$ROUTE_OBSERVER_READY_FLAG'] = true; } catch (_) {}
-                  }
 
                   var routeSeq = 0;
-                  var lastSentUrl = '';
+                  var lastSentKey = '';
                   var lastSentAt = 0;
 
                   function resolveHttpUrl(rawUrl, baseUrl) {
@@ -110,6 +134,28 @@ object SolanaProviderJs {
                     }
                   }
 
+                  function normalizePathname(pathname) {
+                    if (!pathname || pathname === '/') return '/';
+                    var end = pathname.length;
+                    while (end > 1 && pathname.charAt(end - 1) === '/') {
+                      end--;
+                    }
+                    return pathname.slice(0, end);
+                  }
+
+                  function getPathKey(rawUrl, baseUrl) {
+                    if (typeof rawUrl !== 'string' || !rawUrl) return null;
+                    try {
+                      var parsed = new URL(rawUrl, baseUrl || window.location.href);
+                      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+                        return null;
+                      }
+                      return parsed.origin + normalizePathname(parsed.pathname);
+                    } catch (_) {
+                      return null;
+                    }
+                  }
+
                   function getRouteKey(rawUrl, baseUrl) {
                     if (typeof rawUrl !== 'string' || !rawUrl) return null;
                     try {
@@ -117,9 +163,31 @@ object SolanaProviderJs {
                       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
                         return null;
                       }
-                      return parsed.origin + parsed.pathname + parsed.search;
+                      return parsed.origin + normalizePathname(parsed.pathname) + parsed.search;
                     } catch (_) {
                       return null;
+                    }
+                  }
+
+                  function getRoutedQueryFingerprint(rawUrl, baseUrl) {
+                    if (typeof rawUrl !== 'string' || !rawUrl) return '';
+                    try {
+                      var parsed = new URL(rawUrl, baseUrl || window.location.href);
+                      if (!parsed.search) return '';
+                      var pairs = [];
+                      if (parsed.searchParams && typeof parsed.searchParams.forEach === 'function') {
+                        parsed.searchParams.forEach(function (val, key) {
+                          var lowerKey = String(key || '').toLowerCase();
+                          if (ROUTED_QUERY_KEYS[lowerKey] && val) {
+                            pairs.push(lowerKey + '=' + String(val));
+                          }
+                        });
+                      }
+                      if (pairs.length === 0) return '';
+                      pairs.sort();
+                      return pairs.join('&');
+                    } catch (_) {
+                      return '';
                     }
                   }
 
@@ -134,27 +202,33 @@ object SolanaProviderJs {
                       if (!bridge || typeof bridge.postMessage !== 'function') return;
                       var resolved = resolveHttpUrl(rawUrl, window.location.href);
                       if (!resolved) return;
+                      var effectiveTrigger = trigger || 'spa';
+                      var dedupKey = effectiveTrigger + '|' + resolved;
                       var now = Date.now();
-                      if (resolved === lastSentUrl && (now - lastSentAt) < 250) {
+                      if (dedupKey === lastSentKey && (now - lastSentAt) < 250) {
                         return;
                       }
-                      lastSentUrl = resolved;
+                      lastSentKey = dedupKey;
                       lastSentAt = now;
                       bridge.postMessage(JSON.stringify({
                         id: '__route_' + (++routeSeq),
                         method: '$ROUTE_CHECK_METHOD',
                         params: {
                           url: resolved,
-                          trigger: trigger || 'spa'
+                          trigger: effectiveTrigger
                         }
                       }));
                     } catch (_) {}
                   }
 
+                  // Bubble-phase click listener runs after React/Next.js delegated handlers so
+                  // evt.defaultPrevented is accurate and SPA <Link> clicks flow through pushState.
                   try {
                     document.addEventListener('click', function (evt) {
                       try {
                         if (!evt || evt.defaultPrevented) return;
+                        if (typeof evt.button === 'number' && evt.button !== 0) return;
+                        if (evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;
                         var target = evt.target;
                         var anchor = target && typeof target.closest === 'function'
                           ? target.closest('a[href]')
@@ -162,6 +236,7 @@ object SolanaProviderJs {
                             ? target.parentElement.closest('a[href]')
                             : null);
                         if (!anchor) return;
+                        if (typeof anchor.hasAttribute === 'function' && anchor.hasAttribute('download')) return;
                         var href = anchor.getAttribute('href');
                         if (!href || href.charAt(0) === '#') return;
                         var resolved = resolveHttpUrl(href, window.location.href);
@@ -173,7 +248,7 @@ object SolanaProviderJs {
                         }
                         notifyRouteCandidate(resolved, 'click');
                       } catch (_) {}
-                    }, true);
+                    }, false);
                   } catch (_) {}
 
                   function wrapHistoryMethod(methodName) {
@@ -202,7 +277,31 @@ object SolanaProviderJs {
                           if (candidate) {
                             var prevKey = getRouteKey(prevHref, prevHref);
                             var nextKey = getRouteKey(candidate, prevHref);
-                            if (nextKey && nextKey !== prevKey) {
+                            if (methodName === 'replaceState') {
+                              var readyState = '';
+                              try {
+                                readyState = document && document.readyState ? String(document.readyState) : '';
+                              } catch (_) {}
+                              if (readyState === 'loading') {
+                                if (nextKey) lastObservedRouteKey = nextKey;
+                                return ret;
+                              }
+                              var prevPathKey = getPathKey(prevHref, prevHref);
+                              var nextPathKey = getPathKey(candidate, prevHref);
+                              var pathChanged = !!(nextPathKey && nextPathKey !== prevPathKey);
+                              var routedQueryChanged = false;
+                              if (!pathChanged && readyState === 'complete') {
+                                var prevQueryFp = getRoutedQueryFingerprint(prevHref, prevHref);
+                                var nextQueryFp = getRoutedQueryFingerprint(candidate, prevHref);
+                                routedQueryChanged = !!(nextQueryFp && nextQueryFp !== prevQueryFp);
+                              }
+                              if (nextKey) {
+                                lastObservedRouteKey = nextKey;
+                              }
+                              if (pathChanged || routedQueryChanged) {
+                                notifyRouteCandidate(candidate, methodName);
+                              }
+                            } else if (nextKey && nextKey !== prevKey) {
                               lastObservedRouteKey = nextKey;
                               notifyRouteCandidate(candidate, methodName);
                             }
@@ -229,6 +328,16 @@ object SolanaProviderJs {
                       } catch (_) {}
                     });
                   } catch (_) {}
+
+                  try {
+                    Object.defineProperty(window, '$ROUTE_OBSERVER_READY_FLAG', {
+                      value: true,
+                      writable: false,
+                      configurable: false
+                    });
+                  } catch (_) {
+                    try { window['$ROUTE_OBSERVER_READY_FLAG'] = true; } catch (_) {}
+                  }
                 } catch (_) {}
               }
 
@@ -238,15 +347,6 @@ object SolanaProviderJs {
 
               if (window['$PROVIDER_READY_FLAG']) {
                 return;
-              }
-              try {
-                Object.defineProperty(window, '$PROVIDER_READY_FLAG', {
-                  value: true,
-                  writable: false,
-                  configurable: false
-                });
-              } catch (_) {
-                try { window['$PROVIDER_READY_FLAG'] = true; } catch (_) {}
               }
 
               var INITIAL_PUBKEY = $quotedPubkey;
@@ -262,6 +362,7 @@ object SolanaProviderJs {
 
               function encodeBase64(bytes) {
                 var arr = toUint8Array(bytes);
+                if (arr.length === 0) return '';
                 var binary = '';
                 var chunk = 0x8000;
                 for (var idx = 0; idx < arr.length; idx += chunk) {
@@ -272,7 +373,9 @@ object SolanaProviderJs {
               }
 
               function decodeBase64(b64) {
-                var binary = atob(String(b64 || ''));
+                var raw = String(b64 || '');
+                if (!raw) return new Uint8Array(0);
+                var binary = atob(raw);
                 var out = new Uint8Array(binary.length);
                 for (var idx = 0; idx < binary.length; idx++) {
                   out[idx] = binary.charCodeAt(idx);
@@ -280,37 +383,15 @@ object SolanaProviderJs {
                 return out;
               }
 
-              function encodeBase58(bytes) {
-                var src = toUint8Array(bytes);
-                if (src.length === 0) return '';
-                var digits = [0];
-                for (var i = 0; i < src.length; i++) {
-                  var carry = src[i];
-                  for (var j = 0; j < digits.length; j++) {
-                    carry += digits[j] << 8;
-                    digits[j] = carry % 58;
-                    carry = (carry / 58) | 0;
-                  }
-                  while (carry > 0) {
-                    digits.push(carry % 58);
-                    carry = (carry / 58) | 0;
-                  }
-                }
-                var out = '';
-                for (var k = 0; k < src.length && src[k] === 0; k++) {
-                  out += '1';
-                }
-                for (var q = digits.length - 1; q >= 0; q--) {
-                  out += BASE58_ALPHABET.charAt(digits[q]);
-                }
-                return out;
-              }
-
               function decodeBase58(str) {
                 var input = String(str || '');
                 if (input.length === 0) return new Uint8Array(0);
-                var bytes = [0];
-                for (var i = 0; i < input.length; i++) {
+                var zeros = 0;
+                while (zeros < input.length && input.charAt(zeros) === '1') {
+                  zeros++;
+                }
+                var bytes = [];
+                for (var i = zeros; i < input.length; i++) {
                   var value = BASE58_MAP[input.charAt(i)];
                   if (value === undefined) {
                     throw new Error('Invalid Base58 character');
@@ -326,10 +407,11 @@ object SolanaProviderJs {
                     carry >>= 8;
                   }
                 }
-                for (var k = 0; k < input.length && input.charAt(k) === '1'; k++) {
-                  bytes.push(0);
+                var out = new Uint8Array(zeros + bytes.length);
+                for (var k = 0; k < bytes.length; k++) {
+                  out[zeros + k] = bytes[bytes.length - 1 - k];
                 }
-                return new Uint8Array(bytes.reverse());
+                return out;
               }
 
               function toUint8Array(input) {
@@ -375,6 +457,16 @@ object SolanaProviderJs {
                 if (inputTx instanceof Uint8Array) {
                   return signedBytes;
                 }
+                try {
+                  if (inputTx && inputTx.constructor) {
+                    if (typeof inputTx.constructor.deserialize === 'function') {
+                      return inputTx.constructor.deserialize(signedBytes);
+                    }
+                    if (typeof inputTx.constructor.from === 'function') {
+                      return inputTx.constructor.from(signedBytes);
+                    }
+                  }
+                } catch (_) {}
                 return {
                   serialize: function () { return signedBytes; },
                   toBytes: function () { return signedBytes; },
@@ -386,6 +478,21 @@ object SolanaProviderJs {
                 var err = new Error(message || 'Wallet request failed');
                 err.code = typeof code === 'number' ? code : -32603;
                 return err;
+              }
+
+              function runSequential(items, worker) {
+                var results = [];
+                var chain = Promise.resolve();
+                for (var idx = 0; idx < items.length; idx++) {
+                  (function (item) {
+                    chain = chain.then(function () {
+                      return worker(item);
+                    }).then(function (res) {
+                      results.push(res);
+                    });
+                  })(items[idx]);
+                }
+                return chain.then(function () { return results; });
               }
 
               try {
@@ -438,19 +545,59 @@ object SolanaProviderJs {
                 });
               }
 
-              var currentPubkey = INITIAL_PUBKEY ? createPublicKeyWrapper(INITIAL_PUBKEY) : null;
-              var connected = !!INITIAL_PUBKEY;
+              var EMPTY_ACCOUNTS = Object.freeze([]);
+              var STANDARD_FEATURES = Object.freeze([
+                'solana:signMessage',
+                'solana:signTransaction',
+                'solana:signAndSendTransaction',
+                'solana:signIn'
+              ]);
+              var STANDARD_WALLET_CHAINS = Object.freeze(
+                [ACTIVE_CHAIN, 'solana:mainnet', 'solana:devnet'].filter(function (c, i, a) {
+                  return typeof c === 'string' && c.length > 0 && a.indexOf(c) === i;
+                })
+              );
+
+              function buildStandardAccounts(pubkey) {
+                if (!pubkey) return EMPTY_ACCOUNTS;
+                var account = Object.freeze({
+                  address: pubkey.toBase58(),
+                  publicKey: pubkey.toBytes(),
+                  chains: STANDARD_WALLET_CHAINS,
+                  features: STANDARD_FEATURES
+                });
+                return Object.freeze([account]);
+              }
+
+              var currentPubkey = null;
+              var connected = false;
+              if (INITIAL_PUBKEY) {
+                try {
+                  currentPubkey = createPublicKeyWrapper(INITIAL_PUBKEY);
+                  connected = true;
+                } catch (_) {
+                  currentPubkey = null;
+                  connected = false;
+                }
+              }
+              var cachedStandardAccounts = buildStandardAccounts(currentPubkey);
+
+              function currentAccounts() {
+                return cachedStandardAccounts;
+              }
 
               function setConnectedAddress(base58) {
                 if (base58) {
                   currentPubkey = createPublicKeyWrapper(base58);
                   connected = true;
+                  cachedStandardAccounts = buildStandardAccounts(currentPubkey);
                   emit('connect', currentPubkey);
                   emit('accountChanged', currentPubkey);
                   notifyStandardChange();
                 } else {
                   currentPubkey = null;
                   connected = false;
+                  cachedStandardAccounts = EMPTY_ACCOUNTS;
                   emit('disconnect', undefined);
                   notifyStandardChange();
                 }
@@ -493,6 +640,9 @@ object SolanaProviderJs {
                   return callNative('connect', {
                     onlyIfTrusted: !!opts.onlyIfTrusted
                   }).then(function (result) {
+                    if (!result || !result.publicKey) {
+                      throw makeError(-32603, 'Missing publicKey in connect response');
+                    }
                     setConnectedAddress(result.publicKey);
                     return { publicKey: currentPubkey };
                   });
@@ -503,9 +653,14 @@ object SolanaProviderJs {
                   });
                 },
                 signMessage: function (message, display) {
-                  var messageBytes = toUint8Array(message);
+                  var messageBase64;
+                  try {
+                    messageBase64 = encodeBase64(toUint8Array(message));
+                  } catch (e) {
+                    return Promise.reject(makeError(-32602, e && e.message ? e.message : 'Invalid message payload'));
+                  }
                   return callNative('signMessage', {
-                    messageBase64: encodeBase64(messageBytes),
+                    messageBase64: messageBase64,
                     display: display || 'utf8'
                   }).then(function (result) {
                     var sigBytes = decodeBase64(result.signatureBase64);
@@ -518,15 +673,24 @@ object SolanaProviderJs {
                 signIn: function (input) {
                   var payload = input && typeof input === 'object' ? input : {};
                   return callNative('signIn', payload).then(function (result) {
-                    if (result.address) {
-                      setConnectedAddress(result.address);
+                    if (!result || !result.address) {
+                      throw makeError(-32603, 'Missing address in signIn response');
+                    }
+                    setConnectedAddress(result.address);
+                    var pubkeyBytes = decodeBase64(result.publicKeyBase64);
+                    if (!pubkeyBytes || pubkeyBytes.length === 0) {
+                      try {
+                        pubkeyBytes = decodeBase58(result.address);
+                      } catch (_) {
+                        pubkeyBytes = new Uint8Array(0);
+                      }
                     }
                     return {
                       account: {
                         address: result.address,
-                        publicKey: decodeBase64(result.publicKeyBase64),
-                        chains: [ACTIVE_CHAIN],
-                        features: ['solana:signMessage', 'solana:signTransaction', 'solana:signAndSendTransaction']
+                        publicKey: pubkeyBytes,
+                        chains: STANDARD_WALLET_CHAINS,
+                        features: STANDARD_FEATURES
                       },
                       signedMessage: decodeBase64(result.signedMessageBase64),
                       signature: decodeBase64(result.signatureBase64),
@@ -535,9 +699,14 @@ object SolanaProviderJs {
                   });
                 },
                 signTransaction: function (transaction) {
-                  var txBytes = toUint8Array(transaction);
+                  var txBase64;
+                  try {
+                    txBase64 = encodeBase64(toUint8Array(transaction));
+                  } catch (e) {
+                    return Promise.reject(makeError(-32602, e && e.message ? e.message : 'Invalid transaction payload'));
+                  }
                   return callNative('signTransaction', {
-                    transactionBase64: encodeBase64(txBytes)
+                    transactionBase64: txBase64
                   }).then(function (result) {
                     var signedBytes = decodeBase64(result.signedTransactionBase64);
                     return wrapSignedTransaction(transaction, signedBytes);
@@ -547,9 +716,17 @@ object SolanaProviderJs {
                   if (!Array.isArray(transactions)) {
                     return Promise.reject(makeError(-32602, 'transactions must be an array'));
                   }
-                  var encoded = transactions.map(function (tx) {
-                    return encodeBase64(toUint8Array(tx));
-                  });
+                  if (transactions.length === 0) {
+                    return Promise.resolve([]);
+                  }
+                  var encoded;
+                  try {
+                    encoded = transactions.map(function (tx) {
+                      return encodeBase64(toUint8Array(tx));
+                    });
+                  } catch (e) {
+                    return Promise.reject(makeError(-32602, e && e.message ? e.message : 'Invalid transaction payload'));
+                  }
                   return callNative('signAllTransactions', {
                     transactionsBase64: encoded
                   }).then(function (result) {
@@ -562,9 +739,14 @@ object SolanaProviderJs {
                   });
                 },
                 signAndSendTransaction: function (transaction, options) {
-                  var txBytes = toUint8Array(transaction);
+                  var txBase64;
+                  try {
+                    txBase64 = encodeBase64(toUint8Array(transaction));
+                  } catch (e) {
+                    return Promise.reject(makeError(-32602, e && e.message ? e.message : 'Invalid transaction payload'));
+                  }
                   return callNative('signAndSendTransaction', {
-                    transactionBase64: encodeBase64(txBytes),
+                    transactionBase64: txBase64,
                     options: options && typeof options === 'object' ? options : {}
                   }).then(function (result) {
                     return {
@@ -585,21 +767,6 @@ object SolanaProviderJs {
 
               // Wallet Standard (1.0.0) registration
               var standardListeners = [];
-              function currentAccounts() {
-                if (!currentPubkey) return [];
-                var addr = currentPubkey.toBase58();
-                return [{
-                  address: addr,
-                  publicKey: currentPubkey.toBytes(),
-                  chains: [ACTIVE_CHAIN, 'solana:mainnet', 'solana:devnet'],
-                  features: [
-                    'solana:signMessage',
-                    'solana:signTransaction',
-                    'solana:signAndSendTransaction',
-                    'solana:signIn'
-                  ]
-                }];
-              }
               function notifyStandardChange() {
                 var accounts = currentAccounts();
                 standardListeners.slice().forEach(function (fn) {
@@ -607,99 +774,107 @@ object SolanaProviderJs {
                 });
               }
 
-              var standardWallet = {
+              var standardFeatures = Object.freeze({
+                'standard:connect': Object.freeze({
+                  version: '1.0.0',
+                  connect: function (input) {
+                    var silent = !!(input && input.silent);
+                    return provider.connect({ onlyIfTrusted: silent }).then(function () {
+                      return { accounts: currentAccounts() };
+                    });
+                  }
+                }),
+                'standard:disconnect': Object.freeze({
+                  version: '1.0.0',
+                  disconnect: function () {
+                    return provider.disconnect();
+                  }
+                }),
+                'standard:events': Object.freeze({
+                  version: '1.0.0',
+                  on: function (event, listener) {
+                    if (event === 'change' && typeof listener === 'function') {
+                      standardListeners.push(listener);
+                      return function () {
+                        standardListeners = standardListeners.filter(function (fn) { return fn !== listener; });
+                      };
+                    }
+                    return function () {};
+                  }
+                }),
+                'solana:signMessage': Object.freeze({
+                  version: '1.0.0',
+                  signMessage: function () {
+                    var args = Array.prototype.slice.call(arguments);
+                    return runSequential(args, function (req) {
+                      var msg = req && req.message ? req.message : req;
+                      var msgBytes;
+                      try {
+                        msgBytes = toUint8Array(msg);
+                      } catch (e) {
+                        return Promise.reject(makeError(-32602, e && e.message ? e.message : 'Invalid message payload'));
+                      }
+                      return provider.signMessage(msgBytes).then(function (res) {
+                        return {
+                          signedMessage: msgBytes,
+                          signature: res.signature
+                        };
+                      });
+                    });
+                  }
+                }),
+                'solana:signIn': Object.freeze({
+                  version: '1.0.0',
+                  signIn: function () {
+                    var args = Array.prototype.slice.call(arguments);
+                    return runSequential(args, function (req) {
+                      return provider.signIn(req || {});
+                    });
+                  }
+                }),
+                'solana:signTransaction': Object.freeze({
+                  version: '1.0.0',
+                  supportedTransactionVersions: Object.freeze(['legacy', 0]),
+                  signTransaction: function () {
+                    var args = Array.prototype.slice.call(arguments);
+                    if (args.length === 0) {
+                      return Promise.resolve([]);
+                    }
+                    var txs = args.map(function (req) {
+                      return req && req.transaction ? req.transaction : req;
+                    });
+                    return provider.signAllTransactions(txs).then(function (signedList) {
+                      return signedList.map(function (signedItem) {
+                        return { signedTransaction: toUint8Array(signedItem) };
+                      });
+                    });
+                  }
+                }),
+                'solana:signAndSendTransaction': Object.freeze({
+                  version: '1.0.0',
+                  supportedTransactionVersions: Object.freeze(['legacy', 0]),
+                  signAndSendTransaction: function () {
+                    var args = Array.prototype.slice.call(arguments);
+                    return runSequential(args, function (req) {
+                      var tx = req && req.transaction ? req.transaction : req;
+                      return provider.signAndSendTransaction(tx, req && req.options).then(function (res) {
+                        return { signature: decodeBase58(res.signature) };
+                      });
+                    });
+                  }
+                })
+              });
+
+              var standardWallet = Object.freeze({
                 version: '1.0.0',
                 name: 'Gatolana',
                 icon: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzBGMUVBRCIvPjwvc3ZnPg==',
-                chains: ['solana:devnet', 'solana:mainnet'],
+                chains: STANDARD_WALLET_CHAINS,
                 get accounts() {
                   return currentAccounts();
                 },
-                features: {
-                  'standard:connect': {
-                    version: '1.0.0',
-                    connect: function (input) {
-                      var silent = !!(input && input.silent);
-                      return provider.connect({ onlyIfTrusted: silent }).then(function () {
-                        return { accounts: currentAccounts() };
-                      });
-                    }
-                  },
-                  'standard:disconnect': {
-                    version: '1.0.0',
-                    disconnect: function () {
-                      return provider.disconnect();
-                    }
-                  },
-                  'standard:events': {
-                    version: '1.0.0',
-                    on: function (event, listener) {
-                      if (event === 'change' && typeof listener === 'function') {
-                        standardListeners.push(listener);
-                        return function () {
-                          standardListeners = standardListeners.filter(function (fn) { return fn !== listener; });
-                        };
-                      }
-                      return function () {};
-                    }
-                  },
-                  'solana:signMessage': {
-                    version: '1.0.0',
-                    signMessage: function () {
-                      var args = Array.prototype.slice.call(arguments);
-                      var tasks = args.map(function (req) {
-                        var msg = req && req.message ? req.message : req;
-                        return provider.signMessage(msg).then(function (res) {
-                          return {
-                            signedMessage: toUint8Array(msg),
-                            signature: res.signature
-                          };
-                        });
-                      });
-                      return Promise.all(tasks);
-                    }
-                  },
-                  'solana:signIn': {
-                    version: '1.0.0',
-                    signIn: function () {
-                      var args = Array.prototype.slice.call(arguments);
-                      var tasks = args.map(function (req) {
-                        return provider.signIn(req || {});
-                      });
-                      return Promise.all(tasks);
-                    }
-                  },
-                  'solana:signTransaction': {
-                    version: '1.0.0',
-                    supportedTransactionVersions: ['legacy', 0],
-                    signTransaction: function () {
-                      var args = Array.prototype.slice.call(arguments);
-                      var txs = args.map(function (req) {
-                        return req && req.transaction ? req.transaction : req;
-                      });
-                      return provider.signAllTransactions(txs).then(function (signedList) {
-                        return signedList.map(function (signedItem) {
-                          return { signedTransaction: toUint8Array(signedItem) };
-                        });
-                      });
-                    }
-                  },
-                  'solana:signAndSendTransaction': {
-                    version: '1.0.0',
-                    supportedTransactionVersions: ['legacy', 0],
-                    signAndSendTransaction: function () {
-                      var args = Array.prototype.slice.call(arguments);
-                      var tasks = args.map(function (req) {
-                        var tx = req && req.transaction ? req.transaction : req;
-                        return provider.signAndSendTransaction(tx, req && req.options).then(function (res) {
-                          return { signature: decodeBase58(res.signature) };
-                        });
-                      });
-                      return Promise.all(tasks);
-                    }
-                  }
-                }
-              };
+                features: standardFeatures
+              });
 
               function registerWalletStandard() {
                 try {
@@ -725,6 +900,17 @@ object SolanaProviderJs {
               } catch (_) {}
 
               registerWalletStandard();
+
+              // Lock ready flag only after provider and Wallet Standard setup succeed.
+              try {
+                Object.defineProperty(window, '$PROVIDER_READY_FLAG', {
+                  value: true,
+                  writable: false,
+                  configurable: false
+                });
+              } catch (_) {
+                try { window['$PROVIDER_READY_FLAG'] = true; } catch (_) {}
+              }
               } catch (_) {}
             })();
         """.trimIndent()

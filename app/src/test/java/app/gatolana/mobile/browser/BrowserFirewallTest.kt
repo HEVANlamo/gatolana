@@ -78,6 +78,63 @@ class BrowserFirewallTest {
     }
 
     @Test
+    fun sanitizeMobileUserAgentStripsVersion4AndAllWebViewTokensWithoutDoubleSpaces() {
+        val variants = listOf(
+            "Mozilla/5.0 (Linux; Android 15; Seeker; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.200 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14; wv; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36",
+        )
+
+        for (rawUa in variants) {
+            val sanitized = BrowserFirewallBridge.sanitizeMobileUserAgent(rawUa)
+            assertFalse("Expected 'wv' removed from: $sanitized", Regex("""\bwv\b""", RegexOption.IGNORE_CASE).containsMatchIn(sanitized))
+            assertFalse("Expected 'Version/4.0' removed from: $sanitized", sanitized.contains("Version/4.0", ignoreCase = true))
+            assertFalse("Expected no double spaces in: $sanitized", sanitized.contains("  "))
+            assertTrue("Expected Chrome token preserved in: $sanitized", sanitized.contains("Chrome/"))
+            assertTrue("Expected Mobile Safari preserved in: $sanitized", sanitized.contains("Mobile Safari/537.36"))
+        }
+
+        assertEquals("", BrowserFirewallBridge.sanitizeMobileUserAgent("   "))
+    }
+
+    @Test
+    fun errorBannerClearRemovesRpcErrorAndDoesNotResurrectOnNavigationOrWalletSync() = runBlocking {
+        val rpcErrorText = "No network connectivity to Solana RPC"
+        val walletSigner = RecordingBrowserWalletSigner(
+            connectedWallet = TEST_WALLET,
+            signAndSendFailureMessage = rpcErrorText,
+        )
+        val host = FakeWebViewHost(currentUrl = DEMO_URL)
+        val controller = BrowserFirewallController(walletSigner = walletSigner)
+        val bridge = BrowserFirewallBridge(host) { controller.handleBridgeRequest(it) }
+        controller.attachBridge(bridge)
+
+        // First trigger a normal event message (connect)
+        bridge.postMessage("""{"id":"err-c1","method":"connect","params":{}}""")
+        assertTrue(controller.approvePendingRequest(null) is BrowserApprovalResult.Approved)
+        assertNotNull(controller.uiState.value.lastEventMessage)
+
+        // Next trigger a failing signAndSendTransaction that sets lastErrorMessage
+        val tx1 = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))
+        bridge.postMessage("""{"id":"err-s1","method":"signAndSendTransaction","params":{"transactionBase64":"$tx1"}}""")
+        val failOutcome = controller.approvePendingRequest(null)
+        assertTrue(failOutcome is BrowserApprovalResult.Failed)
+        assertEquals(rpcErrorText, controller.uiState.value.lastErrorMessage)
+
+        // Clearing messages (X button / navigation reset) must clear both error & event messages
+        controller.clearMessages()
+        assertNull(controller.uiState.value.lastErrorMessage)
+        assertNull(controller.uiState.value.lastEventMessage)
+
+        // Subsequent WebView URL updates and wallet session syncs must NEVER resurrect the dismissed error
+        controller.onPageUrlChanged("https://pump.fun/")
+        controller.syncWalletSession()
+        assertNull(controller.uiState.value.lastErrorMessage)
+        assertNull(controller.uiState.value.lastEventMessage)
+    }
+
+    @Test
     fun bridgeExposesExactlyOneJavascriptInterfaceMethod() {
         val annotated = BrowserFirewallBridge::class.java.declaredMethods
             .filter { it.isAnnotationPresent(JavascriptInterface::class.java) }
@@ -392,6 +449,7 @@ class BrowserFirewallTest {
     private class RecordingBrowserWalletSigner(
         private var connectedWallet: String?,
         private var cluster: SolanaCluster = SolanaCluster.DEVNET,
+        private val signAndSendFailureMessage: String? = null,
     ) : BrowserWalletSigner {
         var connectCalls = 0
         var disconnectCalls = 0
@@ -469,6 +527,15 @@ class BrowserFirewallTest {
             cluster: SolanaCluster,
         ): SigningOutcome {
             signAndSendCalls++
+            val failure = signAndSendFailureMessage
+            if (failure != null) {
+                return SigningOutcome(
+                    submissionState = SubmissionState.FAILED,
+                    signature = null,
+                    confirmedSlot = null,
+                    message = failure,
+                )
+            }
             return SigningOutcome(
                 submissionState = SubmissionState.CONFIRMED,
                 signature = "5ConfirmedTestSignature",

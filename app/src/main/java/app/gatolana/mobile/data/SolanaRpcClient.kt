@@ -1,8 +1,10 @@
 package app.gatolana.mobile.data
 
 import app.gatolana.mobile.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -21,12 +23,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 
 data class SolanaAccountInfo(
     val address: String,
@@ -123,6 +128,7 @@ class HttpURLConnectionRpcTransport(
 ) : RpcHttpTransport {
     override suspend fun postJson(url: String, body: String): RpcHttpResponse =
         withContext(ioDispatcher) {
+            val host = extractSafeRpcHost(url)
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = connectTimeoutMs.coerceIn(1, SolanaRpcClient.DEFAULT_CONNECT_TIMEOUT_MS)
@@ -130,6 +136,12 @@ class HttpURLConnectionRpcTransport(
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "Gatolana-Android/${BuildConfig.VERSION_NAME}")
+            }
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    runCatching { connection.disconnect() }
+                }
             }
             try {
                 connection.outputStream.use { out ->
@@ -139,28 +151,73 @@ class HttpURLConnectionRpcTransport(
                 val stream = if (code in 200..299) connection.inputStream else connection.errorStream
                 val responseBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 RpcHttpResponse(statusCode = code, body = responseBody)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: UnknownHostException) {
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("Solana RPC request cancelled", e)
+                }
                 throw SolanaRpcException(
-                    message = "No network connectivity to Solana RPC",
+                    message = "Unable to resolve Solana RPC host ($host): ${e.message ?: "DNS lookup failed"}",
                     isNetworkError = true,
                     cause = e,
                 )
             } catch (e: SocketTimeoutException) {
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("Solana RPC request cancelled", e)
+                }
                 throw SolanaRpcException(
-                    message = "Solana RPC request timed out",
+                    message = "Solana RPC request timed out ($host)",
+                    isNetworkError = true,
+                    cause = e,
+                )
+            } catch (e: SSLException) {
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("Solana RPC request cancelled", e)
+                }
+                throw SolanaRpcException(
+                    message = "TLS handshake failed with Solana RPC ($host): ${e.message ?: "TLS error"}",
+                    isNetworkError = true,
+                    cause = e,
+                )
+            } catch (e: ConnectException) {
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("Solana RPC request cancelled", e)
+                }
+                throw SolanaRpcException(
+                    message = "Unable to connect to Solana RPC ($host): ${e.message ?: "connection refused"}",
                     isNetworkError = true,
                     cause = e,
                 )
             } catch (e: IOException) {
+                if (coroutineContext[Job]?.isCancelled == true) {
+                    throw CancellationException("Solana RPC request cancelled", e)
+                }
                 throw SolanaRpcException(
-                    message = "Solana RPC network error: ${e.message ?: "I/O failure"}",
+                    message = "Solana RPC network error ($host): ${e.message ?: "I/O failure"}",
                     isNetworkError = true,
                     cause = e,
                 )
             } finally {
-                connection.disconnect()
+                cancelHandle?.dispose()
+                runCatching { connection.disconnect() }
             }
         }
+}
+
+private fun extractSafeRpcHost(url: String): String =
+    runCatching { URL(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "rpc"
+
+private fun isTestOrLocalRpcUrl(url: String): Boolean {
+    val host = runCatching { URL(url).host?.lowercase() }.getOrNull() ?: return false
+    return host == "localhost" ||
+        host == "127.0.0.1" ||
+        host == "::1" ||
+        host.endsWith(".test") ||
+        host.endsWith(".mock") ||
+        host.endsWith(".local") ||
+        host.endsWith(".invalid") ||
+        host.endsWith(".example")
 }
 
 /**
@@ -173,8 +230,16 @@ class SolanaRpcClient(
     private val mainnetRpcUrl: String = BuildConfig.SOLANA_MAINNET_RPC_URL,
     private val transport: RpcHttpTransport = HttpURLConnectionRpcTransport(),
     private val json: Json = Json { ignoreUnknownKeys = true },
+    private val workerBaseUrl: String = BuildConfig.GATOLANA_WORKER_BASE_URL,
 ) {
     private val requestId = AtomicLong(1L)
+    private val endpointCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val workerRelayUnavailableUntilMs = ConcurrentHashMap<SolanaCluster, Long>()
+
+    private data class RpcEndpointCandidate(
+        val url: String,
+        val isWorkerRelay: Boolean = false,
+    )
 
     companion object {
         const val DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
@@ -183,20 +248,90 @@ class SolanaRpcClient(
         const val TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
         const val DEFAULT_CONNECT_TIMEOUT_MS = 5_000
         const val DEFAULT_READ_TIMEOUT_MS = 8_000
+
+        internal val DEFAULT_DEVNET_FALLBACKS = listOf(
+            "https://api.devnet.solana.com",
+            "https://devnet.rpcpool.com",
+        )
+        internal val DEFAULT_MAINNET_FALLBACKS = listOf(
+            "https://api.mainnet-beta.solana.com",
+            "https://api.mainnet.solana.com",
+            "https://solana-rpc.publicnode.com",
+        )
+
+        private const val PUBLICNODE_HOST = "solana-rpc.publicnode.com"
+        private const val ENDPOINT_COOLDOWN_MS = 30_000L
+        private const val WORKER_RELAY_UNAVAILABLE_COOLDOWN_MS = 300_000L
+        private val TRANSIENT_RETRY_DELAYS_MS = longArrayOf(250L, 600L)
+        private val RETRYABLE_JSON_RPC_ERROR_CODES = setOf(
+            429,
+            -32429,
+            -32005, // Node is behind
+            -32011, // Compute unit / rate limit
+            -32012, // Unregistered or restricted method
+            -32601, // Method disabled on provider
+            -32603, // Internal provider error
+        )
     }
 
     fun endpointFor(cluster: SolanaCluster): String = endpointsFor(cluster).first()
 
-    private fun endpointsFor(cluster: SolanaCluster): List<String> {
+    internal fun endpointsFor(cluster: SolanaCluster, method: String? = null): List<String> =
+        candidateEndpointsFor(cluster, method).map { it.url }
+
+    private fun candidateEndpointsFor(cluster: SolanaCluster, method: String?): List<RpcEndpointCandidate> {
         val raw = when (cluster) {
             SolanaCluster.DEVNET -> devnetRpcUrl
             SolanaCluster.MAINNET_BETA -> mainnetRpcUrl
         }
-        return raw.split(',')
-            .map { it.trim() }
+        val configured = raw.split(',')
+            .map { it.trim().trimEnd('/') }
             .filter { it.isNotEmpty() }
             .distinct()
-            .ifEmpty { listOf(raw) }
+
+        if (configured.isNotEmpty() && configured.all(::isTestOrLocalRpcUrl)) {
+            return configured.map { RpcEndpointCandidate(url = it, isWorkerRelay = false) }
+        }
+
+        val builtIns = when (cluster) {
+            SolanaCluster.DEVNET -> DEFAULT_DEVNET_FALLBACKS
+            SolanaCluster.MAINNET_BETA -> DEFAULT_MAINNET_FALLBACKS
+        }
+        val combinedDirect = (configured + builtIns).distinct()
+        val methodFiltered = if (method == "getTokenAccountsByOwner") {
+            combinedDirect
+                .filterNot { extractSafeRpcHost(it).equals(PUBLICNODE_HOST, ignoreCase = true) }
+                .ifEmpty { combinedDirect }
+        } else {
+            combinedDirect
+        }
+
+        val now = System.currentTimeMillis()
+        val (healthyDirect, cooledDirect) = methodFiltered.partition { url ->
+            (endpointCooldownUntilMs[url] ?: 0L) <= now
+        }
+        val orderedDirect = (healthyDirect + cooledDirect).map {
+            RpcEndpointCandidate(url = it, isWorkerRelay = false)
+        }
+
+        val relayBase = workerBaseUrl.trim().trimEnd('/')
+        val relayUnavailableUntil = workerRelayUnavailableUntilMs[cluster] ?: 0L
+        val relayCandidate = if (
+            relayBase.startsWith("https://", ignoreCase = true) &&
+            !isTestOrLocalRpcUrl(relayBase) &&
+            relayUnavailableUntil <= now
+        ) {
+            val relayUrl = "$relayBase/v1/rpc/${cluster.wireName()}"
+            if (orderedDirect.none { it.url == relayUrl }) {
+                RpcEndpointCandidate(url = relayUrl, isWorkerRelay = true)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        return if (relayCandidate != null) orderedDirect + relayCandidate else orderedDirect
     }
 
     suspend fun getGenesisHash(cluster: SolanaCluster): String {
@@ -534,55 +669,263 @@ class SolanaRpcClient(
             put("params", params)
         }.toString()
 
-        val endpoints = endpointsFor(cluster)
-        var lastError: SolanaRpcException? = null
+        val candidates = candidateEndpointsFor(cluster, method)
+        val directEndpointCount = candidates.count { !it.isWorkerRelay }
+        val directFailures = mutableListOf<SolanaRpcException>()
+        val diagnosticSummary = mutableListOf<String>()
+        var relayFailure: SolanaRpcException? = null
 
-        for ((index, endpoint) in endpoints.withIndex()) {
-            val hasFallback = index < endpoints.lastIndex
-            val response = try {
-                transport.postJson(endpoint, payload)
-            } catch (e: SolanaRpcException) {
-                lastError = e
-                if (e.isNetworkError && hasFallback) {
-                    continue
+        for ((index, candidate) in candidates.withIndex()) {
+            val endpoint = candidate.url
+            val host = extractSafeRpcHost(endpoint)
+            val hasMoreEndpoints = index < candidates.lastIndex
+            val maxAttempts = when {
+                candidate.isWorkerRelay -> 1
+                directEndpointCount <= 1 && !hasMoreEndpoints -> TRANSIENT_RETRY_DELAYS_MS.size + 1
+                else -> 2
+            }
+
+            var attempt = 0
+            while (attempt < maxAttempts) {
+                val response = try {
+                    transport.postJson(endpoint, payload)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: SolanaRpcException) {
+                    val canRetrySameEndpoint = !candidate.isWorkerRelay &&
+                        attempt < maxAttempts - 1 &&
+                        e.isNetworkError &&
+                        e.cause !is SSLException &&
+                        (e.cause !is SocketTimeoutException || !hasMoreEndpoints)
+                    if (canRetrySameEndpoint) {
+                        delay(retryDelayForAttempt(attempt))
+                        attempt++
+                        continue
+                    }
+                    if (candidate.isWorkerRelay) {
+                        relayFailure = e
+                    } else {
+                        markEndpointCooldown(endpoint)
+                        directFailures.add(e)
+                        diagnosticSummary.add("$host: ${shortRpcDiagnostic(e)}")
+                    }
+                    break
+                } catch (e: IOException) {
+                    val mapped = mapRawTransportIoException(host, e)
+                    val canRetrySameEndpoint = !candidate.isWorkerRelay &&
+                        attempt < maxAttempts - 1 &&
+                        e !is SSLException &&
+                        (e !is SocketTimeoutException || !hasMoreEndpoints)
+                    if (canRetrySameEndpoint) {
+                        delay(retryDelayForAttempt(attempt))
+                        attempt++
+                        continue
+                    }
+                    if (candidate.isWorkerRelay) {
+                        relayFailure = mapped
+                    } else {
+                        markEndpointCooldown(endpoint)
+                        directFailures.add(mapped)
+                        diagnosticSummary.add("$host: ${shortRpcDiagnostic(mapped)}")
+                    }
+                    break
                 }
-                throw e
-            }
 
-            if (response.statusCode !in 200..299) {
-                val httpError = SolanaRpcException(
-                    code = response.statusCode,
-                    message = "Solana RPC HTTP ${response.statusCode} for $method",
-                )
-                lastError = httpError
-                val retryableStatus = response.statusCode == 408 ||
-                    response.statusCode == 429 ||
-                    response.statusCode in 500..599
-                if (retryableStatus && hasFallback) {
-                    continue
+                if (response.statusCode !in 200..299) {
+                    if (candidate.isWorkerRelay && response.statusCode in setOf(404, 405, 501)) {
+                        workerRelayUnavailableUntilMs[cluster] =
+                            System.currentTimeMillis() + WORKER_RELAY_UNAVAILABLE_COOLDOWN_MS
+                        break
+                    }
+
+                    val httpError = SolanaRpcException(
+                        code = response.statusCode,
+                        message = "Solana RPC HTTP ${response.statusCode} ($host, $method)",
+                    )
+                    val isRetryableSameEndpointHttp = response.statusCode == 408 ||
+                        response.statusCode == 429 ||
+                        response.statusCode in 500..599
+                    val isFailoverHttp = isRetryableSameEndpointHttp ||
+                        response.statusCode == 401 ||
+                        response.statusCode == 403
+
+                    if (!candidate.isWorkerRelay &&
+                        isRetryableSameEndpointHttp &&
+                        !hasMoreEndpoints &&
+                        attempt < maxAttempts - 1
+                    ) {
+                        delay(retryDelayForAttempt(attempt))
+                        attempt++
+                        continue
+                    }
+
+                    if (candidate.isWorkerRelay) {
+                        relayFailure = httpError
+                        break
+                    }
+
+                    if (isFailoverHttp) {
+                        markEndpointCooldown(endpoint)
+                        directFailures.add(httpError)
+                        diagnosticSummary.add("$host: HTTP ${response.statusCode}")
+                        break
+                    }
+
+                    throw httpError
                 }
-                throw httpError
-            }
 
-            val root = try {
-                json.parseToJsonElement(response.body).jsonObject
-            } catch (e: Exception) {
-                throw SolanaRpcException(message = "Malformed JSON from Solana RPC ($method)", cause = e)
+                val root = try {
+                    json.parseToJsonElement(response.body).jsonObject
+                } catch (e: Exception) {
+                    val parseError = SolanaRpcException(
+                        message = "Malformed JSON from Solana RPC ($host, $method)",
+                        cause = e,
+                    )
+                    if (candidate.isWorkerRelay) {
+                        relayFailure = parseError
+                    } else {
+                        markEndpointCooldown(endpoint)
+                        directFailures.add(parseError)
+                        diagnosticSummary.add("$host: malformed JSON")
+                    }
+                    break
+                }
+
+                val errorObj = root["error"]
+                if (errorObj != null && errorObj !is JsonNull) {
+                    val err = errorObj as? JsonObject
+                    val code = err?.get("code")?.jsonPrimitive?.intOrNull
+                    val message = err?.get("message")?.jsonPrimitive?.contentOrNull
+                        ?: (errorObj as? JsonPrimitive)?.contentOrNull
+                        ?: errorObj.toString()
+                    val rpcErr = SolanaRpcException(
+                        code = code,
+                        message = "Solana RPC error ($method): $message",
+                    )
+                    if (isProviderFailoverRpcError(code, message)) {
+                        if (!candidate.isWorkerRelay &&
+                            !hasMoreEndpoints &&
+                            attempt < maxAttempts - 1
+                        ) {
+                            delay(retryDelayForAttempt(attempt))
+                            attempt++
+                            continue
+                        }
+                        if (candidate.isWorkerRelay) {
+                            relayFailure = rpcErr
+                        } else {
+                            markEndpointCooldown(endpoint)
+                            directFailures.add(rpcErr)
+                            diagnosticSummary.add("$host: RPC ${code ?: "error"}")
+                        }
+                        break
+                    }
+                    throw rpcErr
+                }
+
+                val result = root["result"]
+                if (result == null) {
+                    val missingResultErr = SolanaRpcException(
+                        message = "Missing result field in Solana RPC response ($host, $method)",
+                    )
+                    if (candidate.isWorkerRelay) {
+                        relayFailure = missingResultErr
+                    } else {
+                        markEndpointCooldown(endpoint)
+                        directFailures.add(missingResultErr)
+                        diagnosticSummary.add("$host: missing result")
+                    }
+                    break
+                }
+
+                if (!candidate.isWorkerRelay) {
+                    endpointCooldownUntilMs.remove(endpoint)
+                }
+                return result
             }
-            val errorObj = root["error"]
-            if (errorObj != null && errorObj !is JsonNull) {
-                val err = errorObj.jsonObject
-                val code = err["code"]?.jsonPrimitive?.intOrNull
-                val message = err["message"]?.jsonPrimitive?.contentOrNull ?: errorObj.toString()
-                throw SolanaRpcException(code = code, message = "Solana RPC error ($method): $message")
-            }
-            return root["result"]
-                ?: throw SolanaRpcException(message = "Missing result field in Solana RPC response ($method)")
         }
 
-        throw lastError ?: SolanaRpcException(
+        if (directFailures.size == 1) {
+            throw directFailures.first()
+        }
+        if (directFailures.size > 1) {
+            val primary = directFailures.first()
+            val allNetworkErrors = directFailures.all { it.isNetworkError }
+            val summary = diagnosticSummary.distinct().joinToString("; ")
+            throw SolanaRpcException(
+                code = primary.code,
+                message = "Solana RPC failed for $method ($summary)",
+                isNetworkError = allNetworkErrors,
+                cause = primary.cause,
+            )
+        }
+        throw relayFailure ?: SolanaRpcException(
             message = "No Solana RPC endpoint available for $method",
             isNetworkError = true,
         )
+    }
+
+    private fun retryDelayForAttempt(attempt: Int): Long =
+        TRANSIENT_RETRY_DELAYS_MS[attempt.coerceIn(0, TRANSIENT_RETRY_DELAYS_MS.lastIndex)]
+
+    private fun markEndpointCooldown(endpoint: String) {
+        endpointCooldownUntilMs[endpoint] = System.currentTimeMillis() + ENDPOINT_COOLDOWN_MS
+    }
+
+    private fun mapRawTransportIoException(host: String, e: IOException): SolanaRpcException =
+        when (e) {
+            is UnknownHostException -> SolanaRpcException(
+                message = "Unable to resolve Solana RPC host ($host): ${e.message ?: "DNS lookup failed"}",
+                isNetworkError = true,
+                cause = e,
+            )
+            is SocketTimeoutException -> SolanaRpcException(
+                message = "Solana RPC request timed out ($host)",
+                isNetworkError = true,
+                cause = e,
+            )
+            is SSLException -> SolanaRpcException(
+                message = "TLS handshake failed with Solana RPC ($host): ${e.message ?: "TLS error"}",
+                isNetworkError = true,
+                cause = e,
+            )
+            is ConnectException -> SolanaRpcException(
+                message = "Unable to connect to Solana RPC ($host): ${e.message ?: "connection refused"}",
+                isNetworkError = true,
+                cause = e,
+            )
+            else -> SolanaRpcException(
+                message = "Solana RPC network error ($host): ${e.message ?: "I/O failure"}",
+                isNetworkError = true,
+                cause = e,
+            )
+        }
+
+    private fun isProviderFailoverRpcError(code: Int?, message: String): Boolean {
+        if (code != null && code in RETRYABLE_JSON_RPC_ERROR_CODES) return true
+        val lower = message.lowercase()
+        return lower.contains("too many requests") ||
+            lower.contains("rate limit") ||
+            lower.contains("rate-limit") ||
+            lower.contains("node is behind") ||
+            lower.contains("request blocked") ||
+            lower.contains("temporarily unavailable") ||
+            lower.contains("service unavailable") ||
+            lower.contains("gateway timeout") ||
+            lower.contains("try again") ||
+            lower.contains("access forbidden") ||
+            lower.contains("api key")
+    }
+
+    private fun shortRpcDiagnostic(error: SolanaRpcException): String = when {
+        error.cause is UnknownHostException -> "DNS lookup failed"
+        error.cause is SocketTimeoutException -> "timed out"
+        error.cause is SSLException -> "TLS handshake failed"
+        error.cause is ConnectException -> "connection refused"
+        error.cause is IOException -> "network I/O error"
+        error.code != null && error.message.startsWith("Solana RPC HTTP ") -> "HTTP ${error.code}"
+        error.message.startsWith("Malformed JSON") -> "malformed JSON"
+        error.code != null -> "RPC ${error.code}"
+        else -> error.message.take(80)
     }
 }

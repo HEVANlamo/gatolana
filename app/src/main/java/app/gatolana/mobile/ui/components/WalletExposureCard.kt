@@ -9,9 +9,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -39,9 +42,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -116,10 +121,28 @@ fun WalletExposureCard(
     onReviewPermissions: (() -> Unit)? = null,
     onRefresh: (() -> Unit)? = null,
     onOpenUrl: ((String) -> Unit)? = null,
+    onDismissError: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     var showPermissionsSheet by remember { mutableStateOf(false) }
+
+    val rawErrorMessage = state.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+    var dismissedErrorMessage by rememberSaveable(state.cluster, state.isWalletConnected) {
+        mutableStateOf<String?>(null)
+    }
+    LaunchedEffect(rawErrorMessage, state.isLoading) {
+        if (state.isLoading || rawErrorMessage == null) {
+            dismissedErrorMessage = null
+        }
+    }
+    val visibleErrorMessage = rawErrorMessage?.takeIf { it != dismissedErrorMessage }
+    val handleRefresh: (() -> Unit)? = onRefresh?.let { refresh ->
+        {
+            dismissedErrorMessage = null
+            refresh()
+        }
+    }
 
     val hasExposureRisk = state.activeDelegateCount > 0 ||
         state.permanentDelegateCount > 0 ||
@@ -158,17 +181,16 @@ fun WalletExposureCard(
             trailing = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (onRefresh != null && state.isWalletConnected) {
+                    if (handleRefresh != null && state.isWalletConnected) {
                         IconButton(
-                            onClick = onRefresh,
+                            onClick = handleRefresh,
                             enabled = !state.isLoading,
-                            modifier = Modifier.size(28.dp),
                         ) {
                             if (state.isLoading) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                     color = SunlitPalette.Action,
                                 )
@@ -177,7 +199,7 @@ fun WalletExposureCard(
                                     imageVector = Icons.Rounded.Refresh,
                                     contentDescription = "Refresh wallet exposure",
                                     tint = SunlitPalette.TextPrimary,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
@@ -214,30 +236,51 @@ fun WalletExposureCard(
             return@SunlitCard
         }
 
-        if (!state.errorMessage.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = SunlitPalette.WarningSoft,
-                border = BorderStroke(1.dp, SunlitPalette.Warning.copy(alpha = 0.30f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+        val hasNoLoadedHoldings = state.tokenRows.isEmpty() && !state.hasSkrSummary
+        if (visibleErrorMessage != null) {
+            WalletExposureErrorBanner(
+                message = visibleErrorMessage,
+                onDismiss = {
+                    dismissedErrorMessage = visibleErrorMessage
+                    onDismissError?.invoke()
+                },
+            )
+        }
+
+        // Never fall through to false $0.00 / green "No delegates" when RPC scan failed with no holdings loaded.
+        if (rawErrorMessage != null && hasNoLoadedHoldings) {
+            if (visibleErrorMessage == null) {
+                Text(
+                    text = "Wallet exposure scan did not finish. Tap Retry to check balances and delegates.",
+                    style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
+                )
+            }
+            if (handleRefresh != null) {
+                OutlinedButton(
+                    onClick = handleRefresh,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(vertical = 11.dp),
+                    border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = SunlitPalette.Surface,
+                        contentColor = SunlitPalette.TextPrimary,
+                    ),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
+                        imageVector = Icons.Rounded.Refresh,
                         contentDescription = null,
-                        tint = SunlitPalette.Warning,
+                        tint = SunlitPalette.TextPrimary,
                         modifier = Modifier.size(16.dp),
                     )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = state.errorMessage,
-                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Warning),
+                        text = "Retry",
+                        style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
                     )
                 }
             }
+            return@SunlitCard
         }
 
         // 3-Metric Summary Row: Portfolio | Active delegates | Balance exposed
@@ -467,6 +510,49 @@ fun WalletExposureCard(
                 Text(
                     text = "Review permissions",
                     style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WalletExposureErrorBanner(
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = SunlitPalette.WarningSoft,
+        border = BorderStroke(1.dp, SunlitPalette.Warning.copy(alpha = 0.30f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = SunlitPalette.Warning,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Warning),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 6.dp),
+            )
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Dismiss",
+                    tint = SunlitPalette.Warning,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -718,6 +804,7 @@ fun WalletPermissionsModalSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -733,6 +820,7 @@ fun WalletPermissionsModalSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -766,15 +854,20 @@ fun WalletPermissionsModalSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 440.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (revocableDelegates.isEmpty() && permanentDelegates.isEmpty()) {
+                    val scanIncomplete = !state.errorMessage.isNullOrBlank() && state.tokenRows.isEmpty()
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = SunlitPalette.PositiveSoft,
-                        border = BorderStroke(1.dp, SunlitPalette.Positive.copy(alpha = 0.25f)),
+                        color = if (scanIncomplete) SunlitPalette.WarningSoft else SunlitPalette.PositiveSoft,
+                        border = BorderStroke(
+                            1.dp,
+                            (if (scanIncomplete) SunlitPalette.Warning else SunlitPalette.Positive).copy(alpha = 0.25f),
+                        ),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
@@ -783,14 +876,20 @@ fun WalletPermissionsModalSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.VerifiedUser,
+                                imageVector = if (scanIncomplete) Icons.Rounded.WarningAmber else Icons.Rounded.VerifiedUser,
                                 contentDescription = null,
-                                tint = SunlitPalette.Positive,
+                                tint = if (scanIncomplete) SunlitPalette.Warning else SunlitPalette.Positive,
                                 modifier = Modifier.size(20.dp),
                             )
                             Text(
-                                text = "No active SPL token delegates or Token-2022 permanent delegates detected on this wallet.",
-                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Positive),
+                                text = if (scanIncomplete) {
+                                    "Permissions could not be loaded. Refresh wallet exposure to check delegates."
+                                } else {
+                                    "No active SPL token delegates or Token-2022 permanent delegates detected on this wallet."
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = if (scanIncomplete) SunlitPalette.Warning else SunlitPalette.Positive,
+                                ),
                             )
                         }
                     }

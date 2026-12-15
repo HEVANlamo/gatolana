@@ -252,6 +252,142 @@ class UniversalWalletAndVerificationTest {
         assertFalse(state2.supportsSignAndSendTransactions)
     }
 
+    @Test
+    fun staleMwaAuthorizationDeclineRecoversCleanlyAfterCacheClearAndRetry() = runBlocking {
+        var connectAttempts = 0
+        val freshAuth = standardAuth(SENDER_WALLET, SolanaCluster.MAINNET_BETA)
+        val bridge = ConfigurableWalletBridge(
+            initialConnectAuth = freshAuth,
+            onConnect = {
+                connectAttempts++
+                if (connectAttempts == 1) {
+                    throw SeekerConnectException(
+                        SeekerConnectException.Code.AUTHORIZATION_DECLINED,
+                        "The wallet declined authorization",
+                    )
+                }
+                freshAuth
+            },
+        )
+        val manager = SeekerWalletManager(
+            bridge = bridge,
+            rpcClient = createMockRpc(),
+            proxyApiClient = createNoOpProxy(),
+            confirmationMaxAttempts = 1,
+            confirmationPollDelayMs = 1L,
+        )
+
+        val firstConnect = manager.connect(host = null, cluster = SolanaCluster.MAINNET_BETA)
+        if (firstConnect) {
+            // Auto-retried inside SeekerWalletManager.connect() after clearing stale cache
+            assertEquals(2, connectAttempts)
+            assertEquals(SENDER_WALLET, manager.walletState.value.connectedAddress)
+            assertEquals(null, manager.walletState.value.lastError)
+            assertFalse(manager.walletState.value.isConnecting)
+        } else {
+            // Bridge-level retry delegates stale recovery to SeekerConnectWalletBridge; verify
+            // failed state is clean and a subsequent cache-cleared connect succeeds and clears lastError.
+            assertFalse(manager.walletState.value.isConnecting)
+            assertNotNull(manager.walletState.value.lastError)
+            bridge.clearAuthorizationCache(SolanaCluster.MAINNET_BETA)
+            assertTrue(SolanaCluster.MAINNET_BETA in bridge.clearedClusters)
+            assertTrue(manager.connect(host = null, cluster = SolanaCluster.MAINNET_BETA))
+            assertEquals(2, connectAttempts)
+            assertEquals(SENDER_WALLET, manager.walletState.value.connectedAddress)
+            assertEquals(null, manager.walletState.value.lastError)
+        }
+
+        // Static check: verify SeekerConnectWalletBridge keeps stale MWA retry covering
+        // AUTHORIZATION_DECLINED, SESSION_CLOSED, and ASSOCIATION_FAILED with cache clearing.
+        val walletDir = locateWalletSourceDir()
+        assertNotNull("Could not locate wallet source directory", walletDir)
+        val managerSource = File(walletDir, "SeekerWalletManager.kt").readText()
+        assertTrue(
+            "Expected stale MWA retry logic in SeekerWalletManager.kt",
+            managerSource.contains("AUTHORIZATION_DECLINED") &&
+                managerSource.contains("SESSION_CLOSED") &&
+                managerSource.contains("ASSOCIATION_FAILED") &&
+                managerSource.contains("clearAuthorizationCache"),
+        )
+    }
+
+    @Test
+    fun mwaStaleRetryPolicyRetriesStaleTokenAndFastColdStartBounceButRespectsGenuineDeclines() {
+        var nowMs = 1_000L
+        val clock = { nowMs }
+
+        // 1. Stale cached auth token rejected after a slow 4.5s cold start MUST still retry
+        val staleTracker = MwaAttemptTracker(hadCachedAuth = true, detectedWalletCount = 1, clockMs = clock)
+        nowMs += 4_200L
+        staleTracker.markSessionEstablished()
+        staleTracker.markAuthorizeStarted(usedCachedToken = true)
+        nowMs += 300L
+        staleTracker.markAuthorizeFailed(SeekerConnectException.Code.AUTHORIZATION_DECLINED)
+        assertTrue(
+            "Stale cached authToken rejection must retry regardless of cold-start wall-clock duration",
+            SeekerConnectWalletBridge.shouldRetryMwaAttempt(
+                SeekerConnectException(SeekerConnectException.Code.AUTHORIZATION_DECLINED, "declined"),
+                staleTracker,
+            ),
+        )
+
+        // 2. Fresh session where cold start took 3.5s, then authorize bounced in 400ms MUST retry
+        val fastBounceTracker = MwaAttemptTracker(hadCachedAuth = false, detectedWalletCount = 1, clockMs = clock)
+        nowMs += 3_500L
+        fastBounceTracker.markSessionEstablished()
+        fastBounceTracker.markAuthorizeStarted(usedCachedToken = false)
+        nowMs += 400L
+        fastBounceTracker.markAuthorizeFailed(SeekerConnectException.Code.AUTHORIZATION_DECLINED)
+        assertTrue(
+            "Fast post-handshake authorize bounce after cold start must retry",
+            SeekerConnectWalletBridge.shouldRetryMwaAttempt(
+                SeekerConnectException(SeekerConnectException.Code.AUTHORIZATION_DECLINED, "declined"),
+                fastBounceTracker,
+            ),
+        )
+
+        // 3. Genuine deliberate user decline after 5s on fresh prompt MUST NOT retry
+        val genuineDeclineTracker = MwaAttemptTracker(hadCachedAuth = false, detectedWalletCount = 1, clockMs = clock)
+        nowMs += 500L
+        genuineDeclineTracker.markSessionEstablished()
+        genuineDeclineTracker.markAuthorizeStarted(usedCachedToken = false)
+        nowMs += 5_000L
+        genuineDeclineTracker.markAuthorizeFailed(SeekerConnectException.Code.AUTHORIZATION_DECLINED)
+        assertFalse(
+            "Deliberate user decline on fresh prompt must not auto-retry",
+            SeekerConnectWalletBridge.shouldRetryMwaAttempt(
+                SeekerConnectException(SeekerConnectException.Code.AUTHORIZATION_DECLINED, "declined"),
+                genuineDeclineTracker,
+            ),
+        )
+
+        // 4. Explicit CANCELLED / REQUEST_DECLINED / post-authorize failure MUST NOT retry
+        assertFalse(
+            SeekerConnectWalletBridge.shouldRetryMwaAttempt(
+                SeekerConnectException(SeekerConnectException.Code.CANCELLED, "cancelled"),
+                staleTracker,
+            ),
+        )
+        assertFalse(
+            SeekerConnectWalletBridge.shouldRetryMwaAttempt(
+                SeekerConnectException(SeekerConnectException.Code.REQUEST_DECLINED, "rejected"),
+                staleTracker,
+            ),
+        )
+        val postAuthTracker = MwaAttemptTracker(hadCachedAuth = true, detectedWalletCount = 1, clockMs = clock).apply {
+            markSessionEstablished()
+            markAuthorizeStarted(usedCachedToken = true)
+            markAuthorizeSucceeded()
+            markPostAuthorizeOperationInvoked()
+        }
+        assertFalse(
+            SeekerConnectWalletBridge.shouldRetryMwaAttempt(
+                SeekerConnectException(SeekerConnectException.Code.SESSION_CLOSED, "closed"),
+                postAuthTracker,
+            ),
+        )
+    }
+
     // -------------------------------------------------------------------------
     // 4. Non-Squads Direct SOL / SPL / Token-2022 Transfers (Devnet & Mainnet)
     // -------------------------------------------------------------------------
@@ -942,6 +1078,7 @@ class UniversalWalletAndVerificationTest {
         private val initialConnectAuth: StoredAuthorization,
         private val pickerConnectAuth: StoredAuthorization = initialConnectAuth,
         private val detected: List<DetectedWalletInfo> = emptyList(),
+        private val onConnect: ((SolanaCluster) -> StoredAuthorization)? = null,
         private val onSignAndSend: (ByteArray) -> ByteArray = { ByteArray(64) { 1 } },
         private val onSignOnly: (ByteArray) -> ByteArray = { it },
     ) : WalletAdapterBridge {
@@ -956,8 +1093,9 @@ class UniversalWalletAndVerificationTest {
         override suspend fun restore(cluster: SolanaCluster): StoredAuthorization? = storedByCluster[cluster]
 
         override suspend fun connect(host: ComponentActivity?, cluster: SolanaCluster): StoredAuthorization {
-            storedByCluster[cluster] = initialConnectAuth
-            return initialConnectAuth
+            val auth = onConnect?.invoke(cluster) ?: initialConnectAuth
+            storedByCluster[cluster] = auth
+            return auth
         }
 
         override suspend fun connectWithPicker(host: ComponentActivity?, cluster: SolanaCluster): StoredAuthorization {

@@ -175,6 +175,9 @@ class HistoryStore(
 
     fun setSaveBrowsingHistory(enabled: Boolean) {
         synchronized(lock) {
+            if (_saveBrowsingHistory.value == enabled && (enabled || _recentUrls.value.isEmpty())) {
+                return
+            }
             storage.putString(KEY_SAVE_BROWSING_HISTORY, enabled.toString())
             _saveBrowsingHistory.value = enabled
             if (!enabled) {
@@ -187,11 +190,12 @@ class HistoryStore(
     fun recordVisitedUrl(url: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
+        val sanitized = sanitizeUrlForLocalHistory(clean) ?: return
         synchronized(lock) {
             if (!_saveBrowsingHistory.value) return
-            // Store origin + path without sensitive query/fragment tokens to stay privacy-first
-            val sanitized = sanitizeUrlForLocalHistory(clean) ?: return
-            val updated = (listOf(sanitized) + _recentUrls.value.filterNot { it == sanitized })
+            val current = _recentUrls.value
+            if (current.firstOrNull() == sanitized) return
+            val updated = (listOf(sanitized) + current.filterNot { it == sanitized })
                 .take(MAX_RECENT_URLS)
             persistRecentUrls(updated)
             _recentUrls.value = updated
@@ -211,6 +215,7 @@ class HistoryStore(
 
     fun setDefaultBrowserBannerDismissed(dismissed: Boolean) {
         synchronized(lock) {
+            if (_dismissedDefaultBrowserBanner.value == dismissed) return
             storage.putString(KEY_DISMISSED_DEFAULT_BROWSER_BANNER, dismissed.toString())
             _dismissedDefaultBrowserBanner.value = dismissed
         }
@@ -282,12 +287,16 @@ class HistoryStore(
 
     private fun sanitizeUrlForLocalHistory(raw: String): String? {
         val withoutFragment = raw.substringBefore('#').trim()
-        if (!withoutFragment.startsWith("https://", ignoreCase = true) &&
-            !withoutFragment.startsWith("http://", ignoreCase = true)
-        ) {
-            return null
+        val lower = withoutFragment.lowercase()
+        val schemeLen = when {
+            lower.startsWith("https://") -> 8
+            lower.startsWith("http://") -> 7
+            else -> return null
         }
         // Strip query params so auth tokens or referral secrets are never persisted locally
-        return withoutFragment.substringBefore('?').trimEnd('/').ifBlank { null }
+        val withoutQuery = withoutFragment.substringBefore('?')
+        val afterScheme = withoutQuery.substring(schemeLen).trimEnd('/')
+        if (afterScheme.isBlank()) return null
+        return withoutQuery.trimEnd('/')
     }
 }

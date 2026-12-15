@@ -308,15 +308,19 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (historyClearedNotice) {
-                            "History cleared"
-                        } else if (state.browsingHistoryCount > 0) {
+                        text = if (state.browsingHistoryCount > 0) {
                             "${state.browsingHistoryCount} recent site(s) saved"
+                        } else if (historyClearedNotice) {
+                            "History cleared"
                         } else {
                             "No saved browsing history"
                         },
                         style = MaterialTheme.typography.bodySmall.copy(
-                            color = if (historyClearedNotice) SunlitPalette.Positive else SunlitPalette.TextSecondary,
+                            color = if (historyClearedNotice && state.browsingHistoryCount == 0) {
+                                SunlitPalette.Positive
+                            } else {
+                                SunlitPalette.TextSecondary
+                            },
                         ),
                     )
 
@@ -382,14 +386,22 @@ fun SettingsScreen(
                             selected = state.selectedCluster == SolanaCluster.MAINNET_BETA,
                             activeColor = SunlitPalette.Positive,
                             activeContainer = SunlitPalette.PositiveSoft,
-                            onClick = { onSwitchCluster(SolanaCluster.MAINNET_BETA) },
+                            onClick = {
+                                if (state.selectedCluster != SolanaCluster.MAINNET_BETA) {
+                                    onSwitchCluster(SolanaCluster.MAINNET_BETA)
+                                }
+                            },
                         )
                         SettingsClusterPill(
                             label = "Devnet",
                             selected = state.selectedCluster == SolanaCluster.DEVNET,
                             activeColor = SunlitPalette.Warning,
                             activeContainer = SunlitPalette.WarningSoft,
-                            onClick = { onSwitchCluster(SolanaCluster.DEVNET) },
+                            onClick = {
+                                if (state.selectedCluster != SolanaCluster.DEVNET) {
+                                    onSwitchCluster(SolanaCluster.DEVNET)
+                                }
+                            },
                         )
                     }
                 }
@@ -505,7 +517,7 @@ private fun SettingsClusterPill(
         ),
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick),
+            .clickable(enabled = !selected, onClick = onClick),
     ) {
         Text(
             text = label,

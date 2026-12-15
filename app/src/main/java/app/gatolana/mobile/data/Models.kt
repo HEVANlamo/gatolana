@@ -429,6 +429,10 @@ data class InstantTokenSheetState(
     val accountDataLengthBytes: Int? = null,
     val decisionKey: String? = null,
     val triggeredFromBrowserSpa: Boolean = false,
+    val verifyAccountType: Boolean = false,
+    val poolDex: String? = null,
+    val poolAddress: String? = null,
+    val sessionId: Long = 0L,
 )
 
 @Serializable

@@ -46,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,7 +125,12 @@ data class WalletUiState(
             val err = sgtErrorMessage.orEmpty()
             return if (err.contains("mainnet", ignoreCase = true) ||
                 err.contains("rpc", ignoreCase = true) ||
-                err.contains("unavailable", ignoreCase = true)
+                err.contains("unavailable", ignoreCase = true) ||
+                err.contains("network", ignoreCase = true) ||
+                err.contains("connectivity", ignoreCase = true) ||
+                err.contains("offline", ignoreCase = true) ||
+                err.contains("timeout", ignoreCase = true) ||
+                err.contains("timed out", ignoreCase = true)
             ) {
                 SgtVerificationStatus.MAINNET_DATA_UNAVAILABLE
             } else {
@@ -170,11 +176,39 @@ fun WalletScreen(
     onOpenDemoProposal: ((DemoProposalSummary) -> Unit)? = null,
     onDismissBanner: () -> Unit = {},
     onOpenUrl: ((String) -> Unit)? = null,
+    onDismissExposureError: (() -> Unit)? = null,
+    onDismissDemoError: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val isConnected = !state.connectedWalletAddress.isNullOrBlank()
     var copiedAddress by remember(state.connectedWalletAddress) { mutableStateOf(false) }
     var squadsExpanded by rememberSaveable { mutableStateOf(false) }
+
+    val rawStatusBanner = state.statusBannerMessage?.trim()?.takeIf { it.isNotEmpty() }
+    var dismissedBannerMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(rawStatusBanner) {
+        if (rawStatusBanner == null) {
+            dismissedBannerMessage = null
+        }
+    }
+    val visibleStatusBanner = rawStatusBanner?.takeIf { it != dismissedBannerMessage }
+
+    val handleConnectWallet: () -> Unit = {
+        dismissedBannerMessage = null
+        onConnectWallet()
+    }
+    val handleSwitchWallet: () -> Unit = {
+        dismissedBannerMessage = null
+        onSwitchWallet()
+    }
+    val handleDisconnectWallet: () -> Unit = {
+        dismissedBannerMessage = null
+        onDisconnectWallet()
+    }
+    val handleRevokeDelegate: (ExposedTokenRowUi) -> Unit = { row ->
+        dismissedBannerMessage = null
+        onRevokeDelegate(row)
+    }
 
     // Keep Squads expanded if a session is actively running
     val effectiveSquadsExpanded = squadsExpanded || state.isStartingDemo
@@ -259,33 +293,50 @@ fun WalletScreen(
                 }
             }
 
-            // Optional dismissible status banner
-            if (!state.statusBannerMessage.isNullOrBlank()) {
+            // Optional dismissible status / error banner (48dp touch target, local + host dismiss)
+            if (visibleStatusBanner != null) {
+                val isErrorBanner = isWalletStatusBannerError(visibleStatusBanner)
+                val bannerContainer = if (isErrorBanner) SunlitPalette.CriticalSoft else SunlitPalette.ActionSoft
+                val bannerAccent = if (isErrorBanner) SunlitPalette.Critical else SunlitPalette.Action
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = SunlitPalette.ActionSoft,
-                    border = BorderStroke(1.dp, SunlitPalette.Action.copy(alpha = 0.25f)),
+                    color = bannerContainer,
+                    border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.25f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (isErrorBanner) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = bannerAccent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                         Text(
-                            text = state.statusBannerMessage,
-                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Action),
-                            modifier = Modifier.weight(1f),
+                            text = visibleStatusBanner,
+                            style = MaterialTheme.typography.bodySmall.copy(color = bannerAccent),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 6.dp),
                         )
                         IconButton(
-                            onClick = onDismissBanner,
-                            modifier = Modifier.size(24.dp),
+                            onClick = {
+                                dismissedBannerMessage = visibleStatusBanner
+                                onDismissBanner()
+                            },
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Dismiss",
-                                tint = SunlitPalette.Action,
-                                modifier = Modifier.size(16.dp),
+                                tint = bannerAccent,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
@@ -342,7 +393,7 @@ fun WalletScreen(
                 ) {
                     if (!isConnected) {
                         Button(
-                            onClick = onConnectWallet,
+                            onClick = handleConnectWallet,
                             enabled = !state.isConnectingWallet,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
@@ -381,7 +432,7 @@ fun WalletScreen(
                         }
                     } else {
                         OutlinedButton(
-                            onClick = onSwitchWallet,
+                            onClick = handleSwitchWallet,
                             enabled = !state.isConnectingWallet,
                             modifier = Modifier.weight(1.2f),
                             shape = RoundedCornerShape(12.dp),
@@ -408,7 +459,7 @@ fun WalletScreen(
                         }
 
                         OutlinedButton(
-                            onClick = onDisconnectWallet,
+                            onClick = handleDisconnectWallet,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(vertical = 10.dp),
@@ -440,11 +491,10 @@ fun WalletScreen(
                         IconButton(
                             onClick = onRefreshSgt,
                             enabled = !state.isLoadingSgt,
-                            modifier = Modifier.size(28.dp),
                         ) {
                             if (state.isLoadingSgt) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                     color = SunlitPalette.Action,
                                 )
@@ -453,7 +503,7 @@ fun WalletScreen(
                                     imageVector = Icons.Rounded.Refresh,
                                     contentDescription = "Refresh account status",
                                     tint = SunlitPalette.TextSecondary,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
@@ -533,14 +583,22 @@ fun WalletScreen(
                             selected = state.selectedCluster == SolanaCluster.MAINNET_BETA,
                             activeColor = SunlitPalette.Positive,
                             activeContainer = SunlitPalette.PositiveSoft,
-                            onClick = { onSwitchCluster(SolanaCluster.MAINNET_BETA) },
+                            onClick = {
+                                if (state.selectedCluster != SolanaCluster.MAINNET_BETA) {
+                                    onSwitchCluster(SolanaCluster.MAINNET_BETA)
+                                }
+                            },
                         )
                         NetworkSwitchPill(
                             label = "Devnet",
                             selected = state.selectedCluster == SolanaCluster.DEVNET,
                             activeColor = SunlitPalette.Warning,
                             activeContainer = SunlitPalette.WarningSoft,
-                            onClick = { onSwitchCluster(SolanaCluster.DEVNET) },
+                            onClick = {
+                                if (state.selectedCluster != SolanaCluster.DEVNET) {
+                                    onSwitchCluster(SolanaCluster.DEVNET)
+                                }
+                            },
                         )
                     }
                 }
@@ -558,9 +616,10 @@ fun WalletScreen(
             // 4. Embedded WalletExposureCard (Portfolio, Active delegates, SPL Revoke, SKR exposure, Token-2022)
             WalletExposureCard(
                 state = state.walletExposure,
-                onRevokeDelegate = onRevokeDelegate,
+                onRevokeDelegate = handleRevokeDelegate,
                 onRefresh = onRefreshExposure,
                 onOpenUrl = onOpenUrl,
+                onDismissError = onDismissExposureError ?: onDismissBanner,
             )
 
             // 5. Connected Websites List (revoke / disconnect)
@@ -607,11 +666,12 @@ fun WalletScreen(
                     demoError = state.demoError,
                     expanded = effectiveSquadsExpanded,
                     onToggleExpanded = { squadsExpanded = !effectiveSquadsExpanded },
-                    onConnectWallet = onConnectWallet,
+                    onConnectWallet = handleConnectWallet,
                     onStartDevnetDemo = onStartDevnetDemo ?: {},
                     onResumeDemoSession = onResumeDemoSession ?: onStartDevnetDemo ?: {},
                     onRefreshDemoStatus = onRefreshDemoStatus ?: {},
                     onOpenDemoProposal = onOpenDemoProposal ?: {},
+                    onDismissDemoError = onDismissDemoError,
                 )
             }
 
@@ -691,7 +751,7 @@ private fun NetworkSwitchPill(
         ),
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick),
+            .clickable(enabled = !selected, onClick = onClick),
     ) {
         Text(
             text = label,
@@ -783,10 +843,19 @@ private fun SquadsCoSignerCollapsedCard(
     onResumeDemoSession: () -> Unit,
     onRefreshDemoStatus: () -> Unit,
     onOpenDemoProposal: (DemoProposalSummary) -> Unit,
+    onDismissDemoError: (() -> Unit)? = null,
 ) {
     val isProvisioning = isStartingDemo ||
         (session != null && !session.ready && session.stage != DemoProvisionStage.FAILED)
     val canResumePaused = session != null && !session.ready && !isStartingDemo
+    val rawDemoError = (demoError ?: session?.errorMessage)?.trim()?.takeIf { it.isNotEmpty() }
+    var dismissedDemoError by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(rawDemoError, isStartingDemo) {
+        if (isStartingDemo || rawDemoError == null) {
+            dismissedDemoError = null
+        }
+    }
+    val visibleDemoError = rawDemoError?.takeIf { it != dismissedDemoError }
 
     SunlitCard(containerColor = SunlitPalette.Surface) {
         Row(
@@ -851,7 +920,10 @@ private fun SquadsCoSignerCollapsedCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = onStartDevnetDemo,
+                            onClick = {
+                                dismissedDemoError = null
+                                onStartDevnetDemo()
+                            },
                             enabled = !isProvisioning,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
@@ -882,7 +954,10 @@ private fun SquadsCoSignerCollapsedCard(
 
                         if (canResumePaused) {
                             OutlinedButton(
-                                onClick = onResumeDemoSession,
+                                onClick = {
+                                    dismissedDemoError = null
+                                    onResumeDemoSession()
+                                },
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                 border = BorderStroke(1.dp, SunlitPalette.Action),
@@ -893,7 +968,10 @@ private fun SquadsCoSignerCollapsedCard(
 
                         if (session != null && !session.ready) {
                             OutlinedButton(
-                                onClick = onRefreshDemoStatus,
+                                onClick = {
+                                    dismissedDemoError = null
+                                    onRefreshDemoStatus()
+                                },
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                 border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
@@ -909,8 +987,7 @@ private fun SquadsCoSignerCollapsedCard(
                     }
                 }
 
-                val errorMsg = demoError ?: session?.errorMessage
-                if (!errorMsg.isNullOrBlank()) {
+                if (visibleDemoError != null) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = SunlitPalette.CriticalSoft,
@@ -918,7 +995,9 @@ private fun SquadsCoSignerCollapsedCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
-                            modifier = Modifier.padding(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -929,9 +1008,25 @@ private fun SquadsCoSignerCollapsedCard(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = errorMsg,
+                                text = visibleDemoError,
                                 style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(vertical = 6.dp),
                             )
+                            IconButton(
+                                onClick = {
+                                    dismissedDemoError = visibleDemoError
+                                    onDismissDemoError?.invoke()
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = SunlitPalette.Critical,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1054,4 +1149,25 @@ private fun SquadsCoSignerCollapsedCard(
             }
         }
     }
+}
+
+private fun isWalletStatusBannerError(message: String): Boolean {
+    val lower = message.lowercase()
+    return lower.contains("error") ||
+        lower.contains("failed") ||
+        lower.contains("unable") ||
+        lower.contains("could not") ||
+        lower.contains("unavailable") ||
+        lower.contains("declined") ||
+        lower.contains("cancelled") ||
+        lower.contains("canceled") ||
+        lower.contains("timeout") ||
+        lower.contains("timed out") ||
+        lower.contains("no network") ||
+        lower.contains("connectivity") ||
+        lower.contains("rejected") ||
+        lower.contains("invalid") ||
+        lower.contains("denied") ||
+        lower.contains("offline") ||
+        lower.contains("rpc")
 }

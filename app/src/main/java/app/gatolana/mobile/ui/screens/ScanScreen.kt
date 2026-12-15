@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,7 +44,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -119,10 +122,20 @@ fun ScanScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var localInputError by remember { mutableStateOf<String?>(null) }
 
+    val rawStatusBanner = state.statusBannerMessage?.trim()?.takeIf { it.isNotEmpty() }
+    var dismissedBannerMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(rawStatusBanner) {
+        if (rawStatusBanner == null) {
+            dismissedBannerMessage = null
+        }
+    }
+    val visibleStatusBanner = rawStatusBanner?.takeIf { it != dismissedBannerMessage }
+
     // Immediately show full-screen CameraX + ZXing scanner when open; closes on first decoded frame
     if (state.isQrScannerOpen) {
         QrScannerView(
             onQrDecoded = { payload ->
+                dismissedBannerMessage = null
                 onCloseQrScanner()
                 onQrDecoded(payload)
             },
@@ -133,157 +146,190 @@ fun ScanScreen(
         return
     }
 
-    // Expanded shared TokenResultSheet (opens immediately with shimmer placeholders on decode/check)
-    val sheet = state.tokenSheetState
-    if (sheet != null && sheet.isVisible) {
-        val targetMint = sheet.mint ?: sheet.tokenReview?.mint
-        TokenResultSheet(
-            isLoading = sheet.isLoading,
-            mint = targetMint,
-            cluster = sheet.cluster,
-            tokenReview = sheet.tokenReview,
-            error = sheet.error,
-            originalUrl = sheet.originalUrl,
-            onDismiss = onDismissTokenSheet,
-            onScanAgain = onScanAgain,
-            onRetry = if (!targetMint.isNullOrBlank() && onRetryToken != null) {
-                { onRetryToken(targetMint, sheet.cluster) }
-            } else {
-                null
-            },
-            onOpenUrl = onOpenExternalUrl,
-            onContinueToWebsite = if (!sheet.originalUrl.isNullOrBlank() && onContinueToWebsite != null) {
-                { onContinueToWebsite(sheet.originalUrl) }
-            } else {
-                null
-            },
-            onGoBack = onDismissTokenSheet,
-            isNonMintAccount = sheet.isNonMintAccount,
-            nonMintAccountInfo = state.nonMintAccountInfo,
-            accountOwnerProgram = sheet.accountOwnerProgram,
-            accountKindLabel = sheet.accountKindLabel,
-        )
+    // Single active modal sheet slot (priority: SuspiciousWebsite > TokenResult > UnsupportedError)
+    // Prevents stacked ModalBottomSheetDialog scrims and keys each sheet on its request identity.
+    val suspiciousInfo = state.suspiciousSiteSheet
+    val sheet = state.tokenSheetState?.takeIf { it.isVisible }
+    val unsupportedMessage = state.unsupportedInputError?.trim()?.takeIf { it.isNotEmpty() }
+    val hasActiveSheet = suspiciousInfo != null || sheet != null || unsupportedMessage != null
+
+    LaunchedEffect(hasActiveSheet) {
+        if (hasActiveSheet) {
+            keyboardController?.hide()
+        }
     }
 
-    // Suspicious or blocklisted URL decoded from QR / paste
-    state.suspiciousSiteSheet?.let { suspiciousInfo ->
-        SuspiciousWebsiteSheet(
-            info = suspiciousInfo,
-            onGoBack = onDismissSuspiciousSite,
-            onProceedAnyway = onProceedSuspiciousSite,
-            onDismiss = onDismissSuspiciousSite,
-        )
-    }
-
-    // Clean modal feedback for invalid/unsupported QR or network failure outside TokenResultSheet
-    val unsupportedMessage = state.unsupportedInputError?.takeIf { it.isNotBlank() }
-    if (unsupportedMessage != null && sheet?.isVisible != true && state.suspiciousSiteSheet == null) {
-        val errorSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = onDismissUnsupportedError,
-            sheetState = errorSheetState,
-            containerColor = SunlitPalette.Surface,
-            scrimColor = Color(0x66111827),
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            dragHandle = {
-                BottomSheetDefaults.DragHandle(
-                    width = 36.dp,
-                    height = 4.dp,
-                    color = SunlitPalette.BorderStrong,
+    when {
+        suspiciousInfo != null -> {
+            key(suspiciousInfo.url, suspiciousInfo.domainLabel) {
+                SuspiciousWebsiteSheet(
+                    info = suspiciousInfo,
+                    onGoBack = onDismissSuspiciousSite,
+                    onProceedAnyway = onProceedSuspiciousSite,
+                    onDismiss = onDismissSuspiciousSite,
                 )
-            },
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        tint = SunlitPalette.Critical,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Text(
-                        text = "Unable to check input",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            color = SunlitPalette.TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                    )
-                }
+            }
+        }
 
-                HorizontalDivider(color = SunlitPalette.Border)
+        sheet != null -> {
+            val targetMint = sheet.mint ?: sheet.tokenReview?.mint
+            key(sheet.decisionKey, targetMint, sheet.originalUrl, sheet.cluster) {
+                TokenResultSheet(
+                    isLoading = sheet.isLoading,
+                    mint = targetMint,
+                    cluster = sheet.cluster,
+                    tokenReview = sheet.tokenReview,
+                    error = sheet.error,
+                    originalUrl = sheet.originalUrl,
+                    onDismiss = onDismissTokenSheet,
+                    onScanAgain = onScanAgain,
+                    onRetry = if (!targetMint.isNullOrBlank() && onRetryToken != null) {
+                        { onRetryToken(targetMint, sheet.cluster) }
+                    } else {
+                        null
+                    },
+                    onOpenUrl = onOpenExternalUrl,
+                    onContinueToWebsite = if (!sheet.originalUrl.isNullOrBlank() && onContinueToWebsite != null) {
+                        { onContinueToWebsite(sheet.originalUrl) }
+                    } else {
+                        null
+                    },
+                    onGoBack = onDismissTokenSheet,
+                    isNonMintAccount = sheet.isNonMintAccount,
+                    nonMintAccountInfo = state.nonMintAccountInfo,
+                    accountOwnerProgram = sheet.accountOwnerProgram,
+                    accountKindLabel = sheet.accountKindLabel,
+                )
+            }
+        }
 
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = SunlitPalette.CriticalSoft,
-                    border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.25f)),
-                    modifier = Modifier.fillMaxWidth(),
+        unsupportedMessage != null -> {
+            key(unsupportedMessage) {
+                val errorSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                ModalBottomSheet(
+                    onDismissRequest = onDismissUnsupportedError,
+                    sheetState = errorSheetState,
+                    modifier = Modifier.statusBarsPadding(),
+                    containerColor = SunlitPalette.Surface,
+                    scrimColor = Color(0x66111827),
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    dragHandle = {
+                        BottomSheetDefaults.DragHandle(
+                            width = 36.dp,
+                            height = 4.dp,
+                            color = SunlitPalette.BorderStrong,
+                        )
+                    },
                 ) {
-                    Text(
-                        text = unsupportedMessage,
-                        style = MaterialTheme.typography.bodyMedium.copy(color = SunlitPalette.TextPrimary),
-                        modifier = Modifier.padding(12.dp),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Button(
-                        onClick = {
-                            onDismissUnsupportedError()
-                            onScanAgain()
-                        },
-                        modifier = Modifier.weight(1.2f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(vertical = 12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SunlitPalette.Action,
-                            contentColor = Color.White,
-                        ),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .imePadding()
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.QrCodeScanner,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Scan again",
-                            style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = SunlitPalette.Critical,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Text(
+                                    text = "Unable to check input",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        color = SunlitPalette.TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                )
+                            }
+                            IconButton(onClick = onDismissUnsupportedError) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = SunlitPalette.TextSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
 
-                    OutlinedButton(
-                        onClick = onDismissUnsupportedError,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(vertical = 12.dp),
-                        border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = ScanSecondaryButtonContainer,
-                            contentColor = SunlitPalette.TextPrimary,
-                        ),
-                    ) {
-                        Text(
-                            text = "Close",
-                            style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                        HorizontalDivider(color = SunlitPalette.Border)
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = SunlitPalette.CriticalSoft,
+                            border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.25f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = unsupportedMessage,
+                                style = MaterialTheme.typography.bodyMedium.copy(color = SunlitPalette.TextPrimary),
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    onDismissUnsupportedError()
+                                    onScanAgain()
+                                },
+                                modifier = Modifier.weight(1.2f),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SunlitPalette.Action,
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.QrCodeScanner,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Scan again",
+                                    style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = onDismissUnsupportedError,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                                border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = ScanSecondaryButtonContainer,
+                                    contentColor = SunlitPalette.TextPrimary,
+                                ),
+                            ) {
+                                Text(
+                                    text = "Close",
+                                    style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -296,6 +342,7 @@ fun ScanScreen(
             localInputError = "Paste an address, link, or transaction."
         } else {
             localInputError = null
+            dismissedBannerMessage = null
             keyboardController?.hide()
             onSubmitInput(trimmed)
         }
@@ -328,33 +375,50 @@ fun ScanScreen(
                 ClusterBadge(cluster = state.selectedCluster)
             }
 
-            // Optional dismissible status banner
-            if (!state.statusBannerMessage.isNullOrBlank()) {
+            // Optional dismissible status / error banner (48dp touch target, local + host dismiss)
+            if (visibleStatusBanner != null) {
+                val isErrorBanner = isScanStatusBannerError(visibleStatusBanner)
+                val bannerContainer = if (isErrorBanner) SunlitPalette.CriticalSoft else SunlitPalette.ActionSoft
+                val bannerAccent = if (isErrorBanner) SunlitPalette.Critical else SunlitPalette.Action
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = SunlitPalette.ActionSoft,
-                    border = BorderStroke(1.dp, SunlitPalette.Action.copy(alpha = 0.25f)),
+                    color = bannerContainer,
+                    border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.25f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        if (isErrorBanner) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = bannerAccent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                         Text(
-                            text = state.statusBannerMessage,
-                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Action),
-                            modifier = Modifier.weight(1f),
+                            text = visibleStatusBanner,
+                            style = MaterialTheme.typography.bodySmall.copy(color = bannerAccent),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 6.dp),
                         )
                         IconButton(
-                            onClick = onDismissBanner,
-                            modifier = Modifier.size(24.dp),
+                            onClick = {
+                                dismissedBannerMessage = visibleStatusBanner
+                                onDismissBanner()
+                            },
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Dismiss",
-                                tint = SunlitPalette.Action,
-                                modifier = Modifier.size(16.dp),
+                                tint = bannerAccent,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
@@ -394,7 +458,10 @@ fun ScanScreen(
                     )
 
                     Button(
-                        onClick = onOpenQrScanner,
+                        onClick = {
+                            dismissedBannerMessage = null
+                            onOpenQrScanner()
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(vertical = 13.dp),
@@ -462,13 +529,12 @@ fun ScanScreen(
                                         inputText = ""
                                         localInputError = null
                                     },
-                                    modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Clear",
                                         tint = SunlitPalette.TextSecondary,
-                                        modifier = Modifier.size(16.dp),
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             } else {
@@ -479,7 +545,6 @@ fun ScanScreen(
                                             localInputError = null
                                         }
                                     },
-                                    modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.ContentPaste,
@@ -540,4 +605,25 @@ fun ScanScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
     }
+}
+
+private fun isScanStatusBannerError(message: String): Boolean {
+    val lower = message.lowercase()
+    return lower.contains("error") ||
+        lower.contains("failed") ||
+        lower.contains("unable") ||
+        lower.contains("could not") ||
+        lower.contains("unavailable") ||
+        lower.contains("declined") ||
+        lower.contains("cancelled") ||
+        lower.contains("canceled") ||
+        lower.contains("timeout") ||
+        lower.contains("timed out") ||
+        lower.contains("no network") ||
+        lower.contains("connectivity") ||
+        lower.contains("rejected") ||
+        lower.contains("invalid") ||
+        lower.contains("denied") ||
+        lower.contains("offline") ||
+        lower.contains("rpc")
 }

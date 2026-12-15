@@ -2,10 +2,15 @@ package app.gatolana.mobile.browser
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.util.Log
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -60,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,7 +75,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -92,8 +100,10 @@ import app.gatolana.mobile.data.PermissionItem
 import app.gatolana.mobile.data.PermissionScope
 import app.gatolana.mobile.data.ProxyApiClient
 import app.gatolana.mobile.data.RiskSeverity
+import app.gatolana.mobile.data.SolanaAccountInfo
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SolanaRpcClient
+import app.gatolana.mobile.data.SolanaRpcException
 import app.gatolana.mobile.data.TokenReviewResponse
 import app.gatolana.mobile.data.wireName
 import app.gatolana.mobile.security.DomainTrustLabel
@@ -111,11 +121,15 @@ import app.gatolana.mobile.ui.theme.SunlitPalette
 import app.gatolana.mobile.wallet.IndependentVerificationGate
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
 import app.gatolana.mobile.wallet.toMwaChainId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.IDN
 import java.net.URI
 import java.net.URLEncoder
 import java.time.OffsetDateTime
@@ -175,12 +189,14 @@ data class ProtectedBrowserUiState(
     val isLoadingPage: Boolean = false,
     val isProcessingWallet: Boolean = false,
     val approvedTokenDecisionKey: String? = null,
+    val navigationNonce: Long = 0L,
 )
 
 private data class LocalBrowserTokenSheet(
     val decisionKey: String,
     val targetUrl: String,
     val target: GateTarget,
+    val attemptId: Long = 0L,
     val isLoading: Boolean = true,
     val mint: String? = null,
     val cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
@@ -224,11 +240,13 @@ fun ProtectedBrowserScreen(
     val context = LocalContext.current
     val hostActivity = remember(context) { context.findComponentActivity() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val proxyApiClient = remember { ProxyApiClient() }
-    val rpcClient = remember { SolanaRpcClient() }
+    // Lazily allocate standalone network clients only if ProtectedBrowserScreen runs without a host controller
+    var lazyProxyApiClient by remember { mutableStateOf<ProxyApiClient?>(null) }
+    var lazyRpcClient by remember { mutableStateOf<SolanaRpcClient?>(null) }
 
     val controllerState = controller?.uiState?.collectAsStateWithLifecycle()?.value
 
@@ -259,14 +277,16 @@ fun ProtectedBrowserScreen(
     }
 
     val activeUrl = state.currentUrl?.takeIf { it.isNotBlank() }
+    val latestActiveUrl by rememberUpdatedState(activeUrl)
     val activeHost = remember(activeUrl, state.currentHost) {
         state.currentHost.takeIf { it.isNotBlank() }
             ?: BrowserFirewallBridge.extractTrustedOrigin(activeUrl)?.host
             ?: extractHttpHost(activeUrl).orEmpty()
     }
+    val latestActiveHost by rememberUpdatedState(activeHost)
     val effectiveCluster = controllerState?.activeCluster ?: state.activeCluster
     val effectiveWallet = controllerState?.connectedAddress ?: state.connectedWalletAddress
-    val effectiveDomainLabel = remember(activeHost, state.domainLabel, activeUrl) {
+    val effectiveDomainLabel = remember(activeHost, state.currentHost, state.domainLabel, activeUrl, onClassifyHost) {
         if (activeUrl == null) {
             DomainRiskLabel.UNKNOWN
         } else if (state.currentHost.isNotBlank()) {
@@ -280,69 +300,213 @@ fun ProtectedBrowserScreen(
         shortcuts.filterNot { it.isDemo }.ifEmpty { DEFAULT_BROWSER_SHORTCUTS }
     }
 
-    var addressInput by rememberSaveable(activeUrl) {
-        mutableStateOf(
-            when {
-                activeUrl == null -> ""
-                activeUrl == BrowserFirewallBridge.DEMO_DAPP_URL -> "Demo dApp (Devnet)"
-                else -> activeUrl
-            },
-        )
+    var isAddressFocused by remember { mutableStateOf(false) }
+    var addressInput by rememberSaveable {
+        mutableStateOf(formatBrowserAddressDisplay(activeUrl))
     }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewBridgeRef by remember { mutableStateOf<BrowserFirewallBridge?>(null) }
+    var lastCrashedWebViewRef by remember { mutableStateOf<WebView?>(null) }
+    var rendererCrashed by remember { mutableStateOf(false) }
     var webViewInstanceKey by remember { mutableIntStateOf(0) }
     var lastLoadedUrl by remember { mutableStateOf<String?>(null) }
+    var lastLoadedWebViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastRequestedRootUrl by remember { mutableStateOf<String?>(null) }
+    var localExplicitNavSeq by remember { mutableLongStateOf(0L) }
+    var lastHandledExplicitNavSeq by remember { mutableLongStateOf(0L) }
+    var lastHandledExternalNonce by remember { mutableLongStateOf(0L) }
+    var lastHandledApprovalLoadSig by remember { mutableStateOf<String?>(null) }
+    var lastApprovedNavigationAtMs by remember { mutableLongStateOf(0L) }
+    var pendingApprovedNavigationUrl by remember { mutableStateOf<String?>(null) }
+    val recentReportedWebUrls = remember { ArrayDeque<Pair<String, Long>>() }
+
     var pageProgress by remember { mutableIntStateOf(0) }
     var isWebLoading by remember { mutableStateOf(false) }
+    var hasCommittedCurrentPage by remember { mutableStateOf(false) }
+    var hadLoadErrorForCurrentNav by remember { mutableStateOf(false) }
+    var lastErrorUrl by remember { mutableStateOf<String?>(null) }
     var pageError by remember { mutableStateOf<String?>(null) }
+    var pageErrorHost by remember { mutableStateOf<String?>(null) }
+    var pageErrorUrl by remember { mutableStateOf<String?>(null) }
     var isSlowLoading by remember { mutableStateOf(false) }
     var canGoBack by remember { mutableStateOf(false) }
     var inputError by remember { mutableStateOf<String?>(null) }
 
     // Exact-once token decision key and inline TokenResultSheet fallback state
     var localApprovedTokenDecisionKey by remember { mutableStateOf<String?>(null) }
-    val effectiveApprovedTokenKey = state.approvedTokenDecisionKey ?: localApprovedTokenDecisionKey
+    var localApprovedSecondaryDecisionKey by remember { mutableStateOf<String?>(null) }
+    var committedApprovedTokenKey by remember { mutableStateOf<String?>(null) }
     val latestStateApprovedTokenKey by rememberUpdatedState(state.approvedTokenDecisionKey)
     var revertingSpaDecisionKey by remember { mutableStateOf<String?>(null) }
+    var revertingSpaStartedAtMs by remember { mutableLongStateOf(0L) }
     var localTokenSheet by remember { mutableStateOf<LocalBrowserTokenSheet?>(null) }
+    var localTokenSheetAttemptId by remember { mutableLongStateOf(0L) }
     var localSuspiciousSheet by remember { mutableStateOf<SuspiciousWebsiteInfo?>(null) }
     var localTokenJob by remember { mutableStateOf<Job?>(null) }
 
+    val recordReportedWebUrl: (String) -> Unit = { url ->
+        val canonical = canonicalizeUrlForComparison(url)
+        if (canonical != null) {
+            val now = System.currentTimeMillis()
+            while (recentReportedWebUrls.size >= 24) {
+                recentReportedWebUrls.removeFirst()
+            }
+            recentReportedWebUrls.addLast(canonical to now)
+        }
+    }
+
+    val isRecentLaggingEcho: (String, String?) -> Boolean = { candidateUrl, currentWebUrl ->
+        val canonicalCandidate = canonicalizeUrlForComparison(candidateUrl)
+        if (canonicalCandidate == null) {
+            false
+        } else {
+            val now = System.currentTimeMillis()
+            val candidateReportedAt = recentReportedWebUrls.lastOrNull { (u, ts) ->
+                u == canonicalCandidate && (now - ts) <= 3_000L
+            }?.second
+            if (candidateReportedAt == null) {
+                false
+            } else {
+                val currentCanonical = canonicalizeUrlForComparison(currentWebUrl)
+                    ?: canonicalizeUrlForComparison(lastLoadedUrl)
+                when {
+                    currentCanonical == null -> false
+                    currentCanonical == canonicalCandidate -> true
+                    else -> recentReportedWebUrls.any { (u, ts) ->
+                        u == currentCanonical && ts >= candidateReportedAt
+                    }
+                }
+            }
+        }
+    }
+
+    val clearStaleControllerMessagesIfAny: () -> Unit = {
+        val currentCtrl = controller?.uiState?.value
+        if (currentCtrl != null && (currentCtrl.lastErrorMessage != null || currentCtrl.lastEventMessage != null)) {
+            controller.clearMessages()
+        }
+    }
+
+    val isDecisionApprovedOrCommitted: (String?) -> Boolean = { decisionKey ->
+        val currentApprovedKey = latestStateApprovedTokenKey ?: localApprovedTokenDecisionKey
+        UnifiedUrlRouter.isSameDecision(decisionKey, currentApprovedKey) ||
+            UnifiedUrlRouter.isSameDecision(decisionKey, localApprovedSecondaryDecisionKey) ||
+            UnifiedUrlRouter.isSameDecision(decisionKey, committedApprovedTokenKey)
+    }
+
+    // Keep address bar synced when activeUrl changes unless the user is actively typing
+    LaunchedEffect(activeUrl) {
+        inputError = null
+        if (!isAddressFocused) {
+            addressInput = formatBrowserAddressDisplay(activeUrl)
+        }
+    }
+
+    // Pause / resume active WebView and flush cookies across Activity lifecycle transitions
+    DisposableEffect(lifecycleOwner, webViewRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            val view = webViewRef ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    if (!rendererCrashed) {
+                        runCatching { view.onResume() }
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!rendererCrashed) {
+                        runCatching { view.onPause() }
+                    }
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val exitToBrowserHome: () -> Unit = {
+        localTokenJob?.cancel()
+        localTokenSheet = null
+        localSuspiciousSheet = null
+        val view = webViewRef
+        if (view != null && !rendererCrashed) {
+            runCatching { view.stopLoading() }
+        }
+        pageError = null
+        pageErrorHost = null
+        pageErrorUrl = null
+        lastErrorUrl = null
+        hadLoadErrorForCurrentNav = false
+        hasCommittedCurrentPage = false
+        isSlowLoading = false
+        isWebLoading = false
+        pageProgress = 0
+        canGoBack = false
+        inputError = null
+        lastLoadedUrl = null
+        lastLoadedWebViewRef = null
+        lastRequestedRootUrl = null
+        lastHandledApprovalLoadSig = null
+        pendingApprovedNavigationUrl = null
+        recentReportedWebUrls.clear()
+        localApprovedTokenDecisionKey = null
+        localApprovedSecondaryDecisionKey = null
+        committedApprovedTokenKey = null
+        revertingSpaDecisionKey = null
+        clearStaleControllerMessagesIfAny()
+        onGoHome()
+    }
+
     val handleNavigateBackOrHome: () -> Unit = {
         val view = webViewRef
-        // If still loading, errored, or no real prior page exists, exit immediately to Browser Home
-        // instead of bouncing back into a stuck redirect or spinning indefinitely.
-        if (!isWebLoading && pageError == null && hasNavigableBackHistory(view)) {
-            isSlowLoading = false
-            view?.goBack()
-        } else {
-            view?.stopLoading()
+        val blockedOrCurrentUrl = pageErrorUrl ?: activeUrl
+        if (!rendererCrashed && hasNavigableDistinctBackHistory(view, blockedOrCurrentUrl)) {
+            runCatching { view?.stopLoading() }
             pageError = null
+            pageErrorHost = null
+            pageErrorUrl = null
+            lastErrorUrl = null
+            hadLoadErrorForCurrentNav = false
             isSlowLoading = false
             isWebLoading = false
             pageProgress = 0
-            lastLoadedUrl = null
-            localApprovedTokenDecisionKey = null
-            revertingSpaDecisionKey = null
-            onGoHome()
+            inputError = null
+            view?.goBack()
+            canGoBack = hasNavigableDistinctBackHistory(view, null)
+        } else {
+            exitToBrowserHome()
         }
     }
 
     val retryActivePage: () -> Unit = {
-        val targetUrl = activeUrl
+        val targetUrl = pageErrorUrl?.takeIf { DefaultBrowserManager.isHttpOrHttpsUrl(it) } ?: activeUrl
         if (targetUrl != null) {
             pageError = null
+            pageErrorHost = null
+            pageErrorUrl = null
+            lastErrorUrl = null
+            hadLoadErrorForCurrentNav = false
+            hasCommittedCurrentPage = false
             isSlowLoading = false
             isWebLoading = true
             pageProgress = 12
+            inputError = null
+            recentReportedWebUrls.clear()
+            clearStaleControllerMessagesIfAny()
             val view = webViewRef
-            if (view == null) {
+            if (view == null || rendererCrashed) {
+                rendererCrashed = false
                 lastLoadedUrl = null
+                lastLoadedWebViewRef = null
+                lastRequestedRootUrl = targetUrl
                 webViewInstanceKey += 1
             } else {
                 lastLoadedUrl = targetUrl
-                view.stopLoading()
+                lastLoadedWebViewRef = view
+                lastRequestedRootUrl = targetUrl
+                runCatching { view.stopLoading() }
                 view.loadUrl(targetUrl)
             }
         }
@@ -354,6 +518,8 @@ fun ProtectedBrowserScreen(
         if (target != null && key != null && (target is GateTarget.TokenInspection || target is GateTarget.PoolUrlTarget)) {
             if (!UnifiedUrlRouter.isSameDecision(localTokenSheet?.decisionKey, key)) {
                 localTokenJob?.cancel()
+                val attemptId = localTokenSheetAttemptId + 1L
+                localTokenSheetAttemptId = attemptId
                 val initialMint = when (target) {
                     is GateTarget.TokenInspection -> target.mint
                     is GateTarget.PoolUrlTarget -> target.poolAddress
@@ -373,19 +539,24 @@ fun ProtectedBrowserScreen(
                     decisionKey = key,
                     targetUrl = decision.normalizedUrl,
                     target = target,
+                    attemptId = attemptId,
                     isLoading = true,
                     mint = initialMint,
                     cluster = initialCluster,
                     sourceLabel = sourceLabel,
                     triggeredFromSpa = fromSpa,
                 )
+                val effectiveProxyClient = lazyProxyApiClient ?: ProxyApiClient().also { lazyProxyApiClient = it }
+                val effectiveRpcClient = lazyRpcClient ?: SolanaRpcClient().also { lazyRpcClient = it }
                 localTokenJob = coroutineScope.launch {
                     val loaded = loadBrowserTokenSheetData(
                         target = target,
-                        proxyApiClient = proxyApiClient,
-                        rpcClient = rpcClient,
+                        proxyApiClient = effectiveProxyClient,
+                        rpcClient = effectiveRpcClient,
                     )
-                    if (UnifiedUrlRouter.isSameDecision(localTokenSheet?.decisionKey, key)) {
+                    if (localTokenSheet?.attemptId == attemptId &&
+                        UnifiedUrlRouter.isSameDecision(localTokenSheet?.decisionKey, key)
+                    ) {
                         localTokenSheet = localTokenSheet?.copy(
                             isLoading = false,
                             mint = loaded.resolvedMint ?: localTokenSheet?.mint,
@@ -404,22 +575,46 @@ fun ProtectedBrowserScreen(
     val handleSpaOrHistoryRouteCandidate: (WebView, String, Boolean) -> Unit = { view, candidateUrl, fromVisitedHistory ->
         val clean = candidateUrl.trim()
         if (clean.isNotEmpty() && DefaultBrowserManager.isHttpOrHttpsUrl(clean)) {
+            val now = System.currentTimeMillis()
+            val activeRevertKey = revertingSpaDecisionKey?.takeIf { (now - revertingSpaStartedAtMs) <= 2_000L }
+            if (activeRevertKey == null && revertingSpaDecisionKey != null) {
+                revertingSpaDecisionKey = null
+            }
+
             val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
             when (decision.destination) {
                 RouteDestination.TOKEN_OR_TX_REVIEW -> {
                     val decisionKey = decision.decisionKey
-                    val currentApprovedKey = latestStateApprovedTokenKey ?: localApprovedTokenDecisionKey
-                    if (!UnifiedUrlRouter.isSameDecision(decisionKey, currentApprovedKey)) {
-                        view.stopLoading()
-                        val currentWebKey = view.url?.let { currentUrlStr ->
+                    val parsedTarget = decision.parsedTarget
+                    val isDefaultJupiterHomepageHydration = fromVisitedHistory &&
+                        !hasCommittedCurrentPage &&
+                        decision.normalizedHost.equals("jup.ag", ignoreCase = true) &&
+                        isBareRootHomepageUrl(lastRequestedRootUrl) &&
+                        parsedTarget is GateTarget.TokenInspection &&
+                        parsedTarget.mint in DEFAULT_JUPITER_HOMEPAGE_MINTS
+
+                    if (isDefaultJupiterHomepageHydration) {
+                        recordReportedWebUrl(decision.normalizedUrl)
+                        lastLoadedUrl = decision.normalizedUrl
+                        canGoBack = hasNavigableDistinctBackHistory(view, null)
+                        if (!isAddressFocused) {
+                            addressInput = formatBrowserAddressDisplay(decision.normalizedUrl)
+                        }
+                    } else if (!isDecisionApprovedOrCommitted(decisionKey)) {
+                        runCatching { view.stopLoading() }
+                        isWebLoading = false
+                        isSlowLoading = false
+                        pageProgress = 0
+                        val currentWebKey = runCatching { view.url }.getOrNull()?.let { currentUrlStr ->
                             UnifiedUrlRouter.route(currentUrlStr, GateInvocationSource.LINK_CLICK).decisionKey
                         }
-                        if ((fromVisitedHistory || UnifiedUrlRouter.isSameDecision(currentWebKey, decisionKey)) &&
-                            UnifiedUrlRouter.isSameDecision(currentWebKey, decisionKey) &&
-                            hasNavigableBackHistory(view) &&
-                            revertingSpaDecisionKey != decisionKey
+                        if (UnifiedUrlRouter.isSameDecision(currentWebKey, decisionKey) &&
+                            !rendererCrashed &&
+                            hasNavigableDistinctBackHistory(view, decision.normalizedUrl) &&
+                            activeRevertKey != decisionKey
                         ) {
                             revertingSpaDecisionKey = decisionKey
+                            revertingSpaStartedAtMs = now
                             view.goBack()
                         }
                         if (controller != null) {
@@ -430,16 +625,15 @@ fun ProtectedBrowserScreen(
                     } else {
                         revertingSpaDecisionKey = null
                         val isCommittedNavigation = fromVisitedHistory ||
-                            view.url.equals(decision.normalizedUrl, ignoreCase = true)
+                            sameBrowserUrl(runCatching { view.url }.getOrNull(), decision.normalizedUrl)
                         if (isCommittedNavigation) {
+                            recordReportedWebUrl(decision.normalizedUrl)
                             lastLoadedUrl = decision.normalizedUrl
-                            canGoBack = hasNavigableBackHistory(view)
+                            canGoBack = hasNavigableDistinctBackHistory(view, null)
                             controller?.onPageUrlChanged(decision.normalizedUrl)
                             onPageUrlChanged?.invoke(decision.normalizedUrl)
-                            addressInput = if (decision.normalizedUrl == BrowserFirewallBridge.DEMO_DAPP_URL) {
-                                "Demo dApp (Devnet)"
-                            } else {
-                                decision.normalizedUrl
+                            if (!isAddressFocused) {
+                                addressInput = formatBrowserAddressDisplay(decision.normalizedUrl)
                             }
                         }
                     }
@@ -447,11 +641,20 @@ fun ProtectedBrowserScreen(
 
                 RouteDestination.SECURITY_WARNING -> {
                     localApprovedTokenDecisionKey = null
-                    view.stopLoading()
-                    val currentWebHost = view.url?.let { currentUrlStr ->
+                    localApprovedSecondaryDecisionKey = null
+                    committedApprovedTokenKey = null
+                    runCatching { view.stopLoading() }
+                    isWebLoading = false
+                    isSlowLoading = false
+                    pageProgress = 0
+                    val currentWebUrl = runCatching { view.url }.getOrNull()
+                    val currentWebHost = currentWebUrl?.let { currentUrlStr ->
                         UnifiedUrlRouter.route(currentUrlStr, GateInvocationSource.LINK_CLICK).normalizedHost
                     }
-                    if (currentWebHost == decision.normalizedHost && hasNavigableBackHistory(view)) {
+                    if (currentWebHost == decision.normalizedHost &&
+                        !rendererCrashed &&
+                        hasNavigableDistinctBackHistory(view, currentWebUrl)
+                    ) {
                         view.goBack()
                     }
                     if (controller != null) {
@@ -472,29 +675,45 @@ fun ProtectedBrowserScreen(
 
                 RouteDestination.INTERNAL_DAPP_BROWSER,
                 RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
-                    val wasReverting = revertingSpaDecisionKey != null
-                    if (wasReverting) {
+                    // Ignore delayed goBack() callbacks after the user already tapped "Continue to website"
+                    val isSupersededRevertEcho = (now - lastApprovedNavigationAtMs) <= 1_500L &&
+                        pendingApprovedNavigationUrl != null &&
+                        !sameBrowserUrl(decision.normalizedUrl, pendingApprovedNavigationUrl)
+                    if (isSupersededRevertEcho) {
                         revertingSpaDecisionKey = null
-                    }
-                    val isCommittedNavigation = fromVisitedHistory ||
-                        view.url.equals(decision.normalizedUrl, ignoreCase = true)
-                    if (isCommittedNavigation) {
-                        if (!wasReverting && localApprovedTokenDecisionKey != null) {
+                    } else {
+                        val wasReverting = activeRevertKey != null
+                        if (wasReverting) {
+                            revertingSpaDecisionKey = null
+                        }
+                        val isCommittedNavigation = fromVisitedHistory ||
+                            sameBrowserUrl(runCatching { view.url }.getOrNull(), decision.normalizedUrl)
+                        val activeKeyToCheck = localApprovedTokenDecisionKey ?: committedApprovedTokenKey
+                        val shouldKeepApproval = activeKeyToCheck != null &&
+                            shouldPreserveLocalTokenApproval(decision.normalizedUrl, decision, activeKeyToCheck)
+                        if (isCommittedNavigation) {
+                            if (!wasReverting && !shouldKeepApproval) {
+                                if (localApprovedTokenDecisionKey != null) {
+                                    localApprovedTokenDecisionKey = null
+                                    localApprovedSecondaryDecisionKey = null
+                                    controller?.onSpaRouteCandidate(decision.normalizedUrl)
+                                }
+                                committedApprovedTokenKey = null
+                            }
+                            recordReportedWebUrl(decision.normalizedUrl)
+                            lastLoadedUrl = decision.normalizedUrl
+                            canGoBack = hasNavigableDistinctBackHistory(view, null)
+                            controller?.onPageUrlChanged(decision.normalizedUrl)
+                            onPageUrlChanged?.invoke(decision.normalizedUrl)
+                            if (!isAddressFocused) {
+                                addressInput = formatBrowserAddressDisplay(decision.normalizedUrl)
+                            }
+                        } else if (!wasReverting && !shouldKeepApproval && localApprovedTokenDecisionKey != null) {
                             localApprovedTokenDecisionKey = null
+                            localApprovedSecondaryDecisionKey = null
+                            committedApprovedTokenKey = null
                             controller?.onSpaRouteCandidate(decision.normalizedUrl)
                         }
-                        lastLoadedUrl = decision.normalizedUrl
-                        canGoBack = hasNavigableBackHistory(view)
-                        controller?.onPageUrlChanged(decision.normalizedUrl)
-                        onPageUrlChanged?.invoke(decision.normalizedUrl)
-                        addressInput = if (decision.normalizedUrl == BrowserFirewallBridge.DEMO_DAPP_URL) {
-                            "Demo dApp (Devnet)"
-                        } else {
-                            decision.normalizedUrl
-                        }
-                    } else if (!wasReverting && localApprovedTokenDecisionKey != null) {
-                        localApprovedTokenDecisionKey = null
-                        controller?.onSpaRouteCandidate(decision.normalizedUrl)
                     }
                 }
             }
@@ -503,71 +722,154 @@ fun ProtectedBrowserScreen(
 
     val submitAddress: (String) -> Unit = { raw ->
         keyboardController?.hide()
+        focusManager.clearFocus(force = true)
+        isAddressFocused = false
         val normalized = normalizeBrowserInput(raw)
         if (normalized == null) {
-            inputError = "Enter a valid HTTPS website address."
+            inputError = "Enter a valid website address."
         } else {
             inputError = null
+            recentReportedWebUrls.clear()
+            clearStaleControllerMessagesIfAny()
             if (controller == null) {
                 val decision = UnifiedUrlRouter.route(normalized, GateInvocationSource.LINK_CLICK)
                 if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-                    !UnifiedUrlRouter.isSameDecision(decision.decisionKey, effectiveApprovedTokenKey) &&
+                    !isDecisionApprovedOrCommitted(decision.decisionKey) &&
                     (decision.parsedTarget is GateTarget.TokenInspection || decision.parsedTarget is GateTarget.PoolUrlTarget)
                 ) {
                     launchLocalTokenInspection(decision, false)
                 } else {
+                    localExplicitNavSeq += 1L
                     onNavigateUrl(normalized)
                 }
             } else {
+                localExplicitNavSeq += 1L
                 onNavigateUrl(normalized)
             }
         }
     }
 
     // Keep WebView synchronized when state.currentUrl updates externally (e.g., Continue to website or router handoff)
-    LaunchedEffect(activeUrl, webViewRef) {
+    LaunchedEffect(
+        activeUrl,
+        state.approvedTokenDecisionKey,
+        state.navigationNonce,
+        webViewRef,
+        localExplicitNavSeq,
+        rendererCrashed,
+    ) {
         if (activeUrl == null) {
             localApprovedTokenDecisionKey = null
+            localApprovedSecondaryDecisionKey = null
+            committedApprovedTokenKey = null
             revertingSpaDecisionKey = null
             lastLoadedUrl = null
+            lastLoadedWebViewRef = null
+            lastRequestedRootUrl = null
+            lastHandledApprovalLoadSig = null
+            pendingApprovedNavigationUrl = null
+            recentReportedWebUrls.clear()
             pageError = null
+            pageErrorHost = null
+            pageErrorUrl = null
+            lastErrorUrl = null
+            hadLoadErrorForCurrentNav = false
+            hasCommittedCurrentPage = false
+            rendererCrashed = false
             isWebLoading = false
             isSlowLoading = false
             pageProgress = 0
             canGoBack = false
+            inputError = null
             return@LaunchedEffect
         }
-        val activeDecision = UnifiedUrlRouter.route(activeUrl, GateInvocationSource.LINK_CLICK)
-        if (activeDecision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-            activeDecision.decisionKey != null
-        ) {
-            localApprovedTokenDecisionKey = activeDecision.decisionKey
-            revertingSpaDecisionKey = null
-        } else {
-            localApprovedTokenDecisionKey = null
-            revertingSpaDecisionKey = null
+
+        val isExplicitLocalNav = localExplicitNavSeq != lastHandledExplicitNavSeq
+        val isNewExternalNonce = state.navigationNonce != 0L && state.navigationNonce != lastHandledExternalNonce
+        val approvalSig = state.approvedTokenDecisionKey?.let { key ->
+            "$key|${canonicalizeUrlForComparison(activeUrl).orEmpty()}"
         }
+        val isNewTokenApproval = approvalSig != null && approvalSig != lastHandledApprovalLoadSig
+
+        if (isNewTokenApproval) {
+            lastApprovedNavigationAtMs = System.currentTimeMillis()
+            pendingApprovedNavigationUrl = activeUrl
+            revertingSpaDecisionKey = null
+            recentReportedWebUrls.clear()
+        }
+
+        // If the renderer crashed previously and a new navigation / approval / explicit command arrives,
+        // recreate the WebView instance immediately so the new URL loads cleanly.
+        if (rendererCrashed) {
+            val isNewTarget = pageErrorUrl == null || !sameBrowserUrl(activeUrl, pageErrorUrl)
+            if (isNewTarget || isExplicitLocalNav || isNewExternalNonce || isNewTokenApproval) {
+                rendererCrashed = false
+                pageError = null
+                pageErrorHost = null
+                pageErrorUrl = null
+                lastErrorUrl = null
+                hadLoadErrorForCurrentNav = false
+                hasCommittedCurrentPage = false
+                lastLoadedUrl = null
+                lastLoadedWebViewRef = null
+                recentReportedWebUrls.clear()
+                webViewInstanceKey += 1
+            }
+            return@LaunchedEffect
+        }
+
         val view = webViewRef ?: return@LaunchedEffect
+        val isFreshWebView = lastLoadedWebViewRef !== view
         val currentWebUrl = runCatching { view.url }.getOrNull()
-        if (!sameBrowserUrl(activeUrl, lastLoadedUrl) && !sameBrowserUrl(activeUrl, currentWebUrl)) {
+
+        val shouldForceLoad = isFreshWebView || isExplicitLocalNav || isNewExternalNonce || isNewTokenApproval
+        val isLaggingRedirectEcho = !shouldForceLoad && isRecentLaggingEcho(activeUrl, currentWebUrl)
+        val shouldLoad = shouldForceLoad || (
+            !isLaggingRedirectEcho &&
+                !sameBrowserUrl(activeUrl, lastLoadedUrl) &&
+                !sameBrowserUrl(activeUrl, currentWebUrl)
+            )
+
+        if (isExplicitLocalNav) {
+            lastHandledExplicitNavSeq = localExplicitNavSeq
+        }
+        if (isNewExternalNonce) {
+            lastHandledExternalNonce = state.navigationNonce
+        }
+        if (isNewTokenApproval) {
+            lastHandledApprovalLoadSig = approvalSig
+        }
+
+        if (shouldLoad) {
             pageError = null
+            pageErrorHost = null
+            pageErrorUrl = null
+            lastErrorUrl = null
+            hadLoadErrorForCurrentNav = false
+            hasCommittedCurrentPage = false
             isWebLoading = true
             isSlowLoading = false
             pageProgress = 12
             lastLoadedUrl = activeUrl
+            lastLoadedWebViewRef = view
+            lastRequestedRootUrl = activeUrl
+            recentReportedWebUrls.clear()
+            if (!isFreshWebView) {
+                runCatching { view.stopLoading() }
+            }
             view.loadUrl(activeUrl)
         }
     }
 
-    // Surface a non-blocking slow-load notice if a page stays in loading state past 6 seconds
-    LaunchedEffect(isWebLoading, activeUrl) {
-        if (!isWebLoading || activeUrl == null) {
+    // Surface a non-blocking slow-load notice if a page stays stalled before first paint past 6 seconds
+    LaunchedEffect(isWebLoading, activeUrl, hasCommittedCurrentPage) {
+        if (!isWebLoading || activeUrl == null || hasCommittedCurrentPage) {
             isSlowLoading = false
             return@LaunchedEffect
         }
         isSlowLoading = false
         delay(6_000L)
-        if (isWebLoading && pageError == null) {
+        if (isWebLoading && !hasCommittedCurrentPage && pageError == null && pageProgress < 80) {
             isSlowLoading = true
         }
     }
@@ -671,122 +973,225 @@ fun ProtectedBrowserScreen(
         }
     }
 
-    // Active Inline TokenResultSheet (when ProtectedBrowserScreen handles token interception directly)
-    localTokenSheet?.let { sheet ->
-        val dismissLocalTokenSheet: () -> Unit = {
-            localTokenJob?.cancel()
-            val pendingKey = sheet.decisionKey
-            val wasSpa = sheet.triggeredFromSpa
-            localTokenSheet = null
-            val view = webViewRef
-            if (view != null && wasSpa) {
-                val currentKey = view.url?.let { UnifiedUrlRouter.route(it, GateInvocationSource.LINK_CLICK).decisionKey }
-                if (UnifiedUrlRouter.isSameDecision(currentKey, pendingKey) && view.canGoBack()) {
-                    revertingSpaDecisionKey = pendingKey
-                    view.goBack()
+    val activeSuspiciousSheet = state.suspiciousSiteSheet ?: localSuspiciousSheet
+    val hasLocalOverlaySheet = activeSuspiciousSheet != null ||
+        resolvedTransactionImpact != null ||
+        resolvedMessageReview != null ||
+        resolvedConnectReview != null ||
+        localTokenSheet != null
+
+    // Handle Android system Back cleanly when browsing a page so WebView history and instant Home exit work
+    BackHandler(enabled = activeUrl != null && !hasLocalOverlaySheet) {
+        handleNavigateBackOrHome()
+    }
+
+    // Single prioritized modal sheet slot so two ModalBottomSheet dialogs never stack with double scrims
+    when {
+        activeSuspiciousSheet != null -> {
+            val suspiciousInfo = activeSuspiciousSheet
+            val isLocal = state.suspiciousSiteSheet == null
+            val handleDismissSuspicious: () -> Unit = {
+                if (isLocal) {
+                    localSuspiciousSheet = null
+                } else {
+                    onDismissSuspiciousSite()
+                }
+                isWebLoading = false
+                isSlowLoading = false
+                pageProgress = 0
+                val view = webViewRef
+                val currentWebUrl = runCatching { view?.url }.getOrNull()
+                val currentHostNorm = extractHttpHost(currentWebUrl)?.removePrefix("www.")
+                val suspiciousHostNorm = suspiciousInfo.host.trim().lowercase().removePrefix("www.")
+                val isSittingOnSuspiciousPage = !currentHostNorm.isNullOrBlank() &&
+                    suspiciousHostNorm.isNotBlank() &&
+                    (currentHostNorm == suspiciousHostNorm || currentHostNorm.endsWith(".$suspiciousHostNorm"))
+                val isStrandedBlankPage = activeUrl != null &&
+                    !hasCommittedCurrentPage &&
+                    (currentWebUrl.isNullOrBlank() || currentWebUrl == "about:blank" || isSittingOnSuspiciousPage)
+                when {
+                    isSittingOnSuspiciousPage &&
+                        !rendererCrashed &&
+                        hasNavigableDistinctBackHistory(view, currentWebUrl) -> {
+                        runCatching { view?.stopLoading() }
+                        view?.goBack()
+                    }
+                    isSittingOnSuspiciousPage || isStrandedBlankPage -> {
+                        exitToBrowserHome()
+                    }
+                    else -> Unit
                 }
             }
+            val proceedAction: (() -> Unit)? = when {
+                isLocal && suspiciousInfo.domainLabel == DomainRiskLabel.SUSPICIOUS -> {
+                    {
+                        val targetUrl = suspiciousInfo.url
+                        localSuspiciousSheet = null
+                        recentReportedWebUrls.clear()
+                        localExplicitNavSeq += 1L
+                        onNavigateUrl(targetUrl)
+                    }
+                }
+                onProceedSuspiciousSite != null -> {
+                    {
+                        recentReportedWebUrls.clear()
+                        localExplicitNavSeq += 1L
+                        onProceedSuspiciousSite()
+                    }
+                }
+                else -> null
+            }
+            key("suspicious", suspiciousInfo.url, suspiciousInfo.domainLabel) {
+                SuspiciousWebsiteSheet(
+                    info = suspiciousInfo,
+                    onGoBack = handleDismissSuspicious,
+                    onProceedAnyway = proceedAction,
+                    onDismiss = handleDismissSuspicious,
+                )
+            }
         }
-        TokenResultSheet(
-            isLoading = sheet.isLoading,
-            mint = sheet.mint ?: sheet.tokenReview?.mint,
-            cluster = sheet.cluster,
-            tokenReview = sheet.tokenReview,
-            error = sheet.error,
-            originalUrl = sheet.targetUrl,
-            onDismiss = dismissLocalTokenSheet,
-            onGoBack = dismissLocalTokenSheet,
-            onScanAgain = null,
-            onRetry = {
-                val decision = UnifiedUrlRouter.route(sheet.targetUrl, GateInvocationSource.LINK_CLICK)
-                localTokenSheet = null
-                launchLocalTokenInspection(decision, sheet.triggeredFromSpa)
-            },
-            onOpenUrl = onOpenExternalUrl,
-            onContinueToWebsite = {
+
+        resolvedTransactionImpact != null -> {
+            val txInfo = resolvedTransactionImpact
+            key("tx", txInfo.origin, txInfo.title, txInfo.transactionCount) {
+                TransactionImpactSheet(
+                    info = txInfo,
+                    onReject = handleReject,
+                    onApprove = handleApprove,
+                    onOpenUrl = onOpenExternalUrl,
+                )
+            }
+        }
+
+        resolvedMessageReview != null -> {
+            val messageInfo = resolvedMessageReview
+            key("msg", messageInfo.origin, messageInfo.messagePreview) {
+                MessageReviewSheet(
+                    info = messageInfo,
+                    onReject = handleReject,
+                    onApprove = handleApprove,
+                )
+            }
+        }
+
+        resolvedConnectReview != null -> {
+            val connectInfo = resolvedConnectReview
+            key("connect", connectInfo.origin, connectInfo.host) {
+                ConnectReviewSheet(
+                    info = connectInfo,
+                    onReject = handleReject,
+                    onApprove = handleApprove,
+                )
+            }
+        }
+
+        localTokenSheet != null -> {
+            val sheet = localTokenSheet!!
+            val dismissLocalTokenSheet: () -> Unit = {
                 localTokenJob?.cancel()
-                localApprovedTokenDecisionKey = sheet.decisionKey
-                revertingSpaDecisionKey = null
+                val pendingKey = sheet.decisionKey
+                val wasSpa = sheet.triggeredFromSpa
                 val targetUrl = sheet.targetUrl
                 localTokenSheet = null
+                isWebLoading = false
+                isSlowLoading = false
                 val view = webViewRef
-                if (view != null && activeUrl == targetUrl) {
-                    pageError = null
-                    isWebLoading = true
-                    isSlowLoading = false
-                    pageProgress = 12
-                    lastLoadedUrl = targetUrl
-                    view.loadUrl(targetUrl)
-                } else {
-                    lastLoadedUrl = null
-                    onNavigateUrl(targetUrl)
+                val currentWebUrl = runCatching { view?.url }.getOrNull()
+                if (view != null && wasSpa && !rendererCrashed) {
+                    val currentKey = currentWebUrl?.let {
+                        UnifiedUrlRouter.route(it, GateInvocationSource.LINK_CLICK).decisionKey
+                    }
+                    if (UnifiedUrlRouter.isSameDecision(currentKey, pendingKey)) {
+                        if (hasNavigableDistinctBackHistory(view, targetUrl)) {
+                            revertingSpaDecisionKey = pendingKey
+                            revertingSpaStartedAtMs = System.currentTimeMillis()
+                            view.goBack()
+                        } else {
+                            exitToBrowserHome()
+                        }
+                    }
+                } else if (activeUrl != null &&
+                    !hasCommittedCurrentPage &&
+                    (currentWebUrl.isNullOrBlank() ||
+                        currentWebUrl == "about:blank" ||
+                        sameBrowserUrl(currentWebUrl, targetUrl))
+                ) {
+                    exitToBrowserHome()
                 }
-            },
-            isNonMintAccount = sheet.nonMintAccountInfo != null,
-            nonMintAccountInfo = sheet.nonMintAccountInfo,
-            sourceLabel = sheet.sourceLabel,
-            resolvedFromPool = sheet.resolvedFromPool,
-        )
-    }
-
-    // Active Modal Review Sheets
-    val activeSuspiciousSheet = state.suspiciousSiteSheet ?: localSuspiciousSheet
-    activeSuspiciousSheet?.let { suspiciousInfo ->
-        val isLocal = state.suspiciousSiteSheet == null
-        SuspiciousWebsiteSheet(
-            info = suspiciousInfo,
-            onGoBack = {
-                if (isLocal) {
-                    localSuspiciousSheet = null
-                } else {
-                    onDismissSuspiciousSite()
-                }
-                if (hasNavigableBackHistory(webViewRef)) {
-                    webViewRef?.goBack()
-                }
-            },
-            onProceedAnyway = if (isLocal && suspiciousInfo.domainLabel == DomainRiskLabel.SUSPICIOUS) {
-                {
-                    val targetUrl = suspiciousInfo.url
-                    localSuspiciousSheet = null
-                    onNavigateUrl(targetUrl)
-                }
-            } else {
-                onProceedSuspiciousSite
-            },
-            onDismiss = {
-                if (isLocal) {
-                    localSuspiciousSheet = null
-                } else {
-                    onDismissSuspiciousSite()
-                }
-            },
-        )
-    }
-
-    resolvedConnectReview?.let { connectInfo ->
-        ConnectReviewSheet(
-            info = connectInfo,
-            onReject = handleReject,
-            onApprove = handleApprove,
-        )
-    }
-
-    resolvedMessageReview?.let { messageInfo ->
-        MessageReviewSheet(
-            info = messageInfo,
-            onReject = handleReject,
-            onApprove = handleApprove,
-        )
-    }
-
-    resolvedTransactionImpact?.let { txInfo ->
-        TransactionImpactSheet(
-            info = txInfo,
-            onReject = handleReject,
-            onApprove = handleApprove,
-            onOpenUrl = onOpenExternalUrl,
-        )
+            }
+            key("local_token", sheet.decisionKey, sheet.targetUrl, sheet.attemptId) {
+                TokenResultSheet(
+                    isLoading = sheet.isLoading,
+                    mint = sheet.mint ?: sheet.tokenReview?.mint,
+                    cluster = sheet.cluster,
+                    tokenReview = sheet.tokenReview,
+                    error = sheet.error,
+                    originalUrl = sheet.targetUrl,
+                    onDismiss = dismissLocalTokenSheet,
+                    onGoBack = dismissLocalTokenSheet,
+                    onScanAgain = null,
+                    onRetry = {
+                        val decision = UnifiedUrlRouter.route(sheet.targetUrl, GateInvocationSource.LINK_CLICK)
+                        localTokenSheet = null
+                        launchLocalTokenInspection(decision, sheet.triggeredFromSpa)
+                    },
+                    onOpenUrl = onOpenExternalUrl?.let { openExternal ->
+                        { externalUrl ->
+                            localTokenJob?.cancel()
+                            localTokenSheet = null
+                            openExternal(externalUrl)
+                        }
+                    },
+                    onContinueToWebsite = {
+                        localTokenJob?.cancel()
+                        localApprovedTokenDecisionKey = sheet.decisionKey
+                        localApprovedSecondaryDecisionKey = sheet.mint
+                            ?.takeIf { GateIntentParser.isValidSolanaPublicKey(it) && !sheet.resolvedFromPool.isNullOrBlank() }
+                            ?.let { resolvedMint ->
+                                UnifiedUrlRouter.tokenDecisionKey(
+                                    GateTarget.TokenInspection(
+                                        mint = resolvedMint,
+                                        cluster = sheet.cluster,
+                                        rawInput = sheet.targetUrl,
+                                        originalUrl = sheet.targetUrl,
+                                    ),
+                                )
+                            }
+                        lastApprovedNavigationAtMs = System.currentTimeMillis()
+                        pendingApprovedNavigationUrl = sheet.targetUrl
+                        revertingSpaDecisionKey = null
+                        recentReportedWebUrls.clear()
+                        val targetUrl = sheet.targetUrl
+                        localTokenSheet = null
+                        val view = webViewRef
+                        if (view != null && !rendererCrashed && sameBrowserUrl(activeUrl, targetUrl)) {
+                            pageError = null
+                            pageErrorHost = null
+                            pageErrorUrl = null
+                            lastErrorUrl = null
+                            hadLoadErrorForCurrentNav = false
+                            hasCommittedCurrentPage = false
+                            isWebLoading = true
+                            isSlowLoading = false
+                            pageProgress = 12
+                            lastLoadedUrl = targetUrl
+                            lastLoadedWebViewRef = view
+                            lastRequestedRootUrl = targetUrl
+                            runCatching { view.stopLoading() }
+                            view.loadUrl(targetUrl)
+                        } else {
+                            lastLoadedUrl = null
+                            localExplicitNavSeq += 1L
+                            onNavigateUrl(targetUrl)
+                        }
+                    },
+                    isNonMintAccount = sheet.nonMintAccountInfo != null,
+                    nonMintAccountInfo = sheet.nonMintAccountInfo,
+                    sourceLabel = sheet.sourceLabel,
+                    resolvedFromPool = sheet.resolvedFromPool,
+                )
+            }
+        }
     }
 
     Surface(
@@ -838,44 +1243,42 @@ fun ProtectedBrowserScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         if (activeUrl != null) {
-                            IconButton(
-                                onClick = handleNavigateBackOrHome,
-                                modifier = Modifier.size(36.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (canGoBack && !isWebLoading && pageError == null) {
-                                        Icons.AutoMirrored.Rounded.ArrowBack
-                                    } else {
-                                        Icons.Rounded.Home
-                                    },
-                                    contentDescription = if (canGoBack && !isWebLoading && pageError == null) "Back" else "Browser home",
-                                    tint = SunlitPalette.TextPrimary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            if (canGoBack && !isWebLoading && pageError == null) {
+                            if (canGoBack && !rendererCrashed) {
                                 IconButton(
-                                    onClick = {
-                                        webViewRef?.stopLoading()
-                                        pageError = null
-                                        isSlowLoading = false
-                                        isWebLoading = false
-                                        pageProgress = 0
-                                        lastLoadedUrl = null
-                                        localApprovedTokenDecisionKey = null
-                                        revertingSpaDecisionKey = null
-                                        onGoHome()
-                                    },
-                                    modifier = Modifier.size(32.dp),
+                                    onClick = handleNavigateBackOrHome,
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = SunlitPalette.TextPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = exitToBrowserHome,
+                                    modifier = Modifier.size(40.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Home,
                                         contentDescription = "Browser home",
                                         tint = SunlitPalette.TextSecondary,
-                                        modifier = Modifier.size(18.dp),
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = exitToBrowserHome,
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Home,
+                                        contentDescription = "Browser home",
+                                        tint = SunlitPalette.TextPrimary,
+                                        modifier = Modifier.size(20.dp),
                                     )
                                 }
                             }
@@ -887,7 +1290,11 @@ fun ProtectedBrowserScreen(
                                 addressInput = it
                                 inputError = null
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onFocusChanged { focusState ->
+                                    isAddressFocused = focusState.isFocused
+                                },
                             placeholder = {
                                 Text(
                                     text = "Search or enter website",
@@ -913,13 +1320,13 @@ fun ProtectedBrowserScreen(
                                             addressInput = ""
                                             inputError = null
                                         },
-                                        modifier = Modifier.size(32.dp),
+                                        modifier = Modifier.size(48.dp),
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Close,
                                             contentDescription = "Clear",
                                             tint = SunlitPalette.TextSecondary,
-                                            modifier = Modifier.size(16.dp),
+                                            modifier = Modifier.size(18.dp),
                                         )
                                     }
                                 }
@@ -946,8 +1353,9 @@ fun ProtectedBrowserScreen(
                             IconButton(
                                 onClick = {
                                     val view = webViewRef
-                                    val currentWebUrl = view?.url
+                                    val currentWebUrl = runCatching { view?.url }.getOrNull()
                                     if (pageError != null ||
+                                        rendererCrashed ||
                                         view == null ||
                                         currentWebUrl.isNullOrBlank() ||
                                         currentWebUrl == "about:blank"
@@ -955,13 +1363,20 @@ fun ProtectedBrowserScreen(
                                         retryActivePage()
                                     } else {
                                         pageError = null
+                                        pageErrorHost = null
+                                        pageErrorUrl = null
+                                        lastErrorUrl = null
+                                        hadLoadErrorForCurrentNav = false
+                                        hasCommittedCurrentPage = false
                                         isSlowLoading = false
                                         isWebLoading = true
                                         pageProgress = 12
+                                        recentReportedWebUrls.clear()
+                                        clearStaleControllerMessagesIfAny()
                                         view.reload()
                                     }
                                 },
-                                modifier = Modifier.size(36.dp),
+                                modifier = Modifier.size(40.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
@@ -1003,11 +1418,30 @@ fun ProtectedBrowserScreen(
                         }
                     }
 
-                    if (!inputError.isNullOrBlank()) {
-                        Text(
-                            text = inputError!!,
-                            style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
-                        )
+                    val activeInputError = inputError?.takeIf { it.isNotBlank() }
+                    if (activeInputError != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = activeInputError,
+                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = { inputError = null },
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss input error",
+                                    tint = SunlitPalette.Critical,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1025,27 +1459,40 @@ fun ProtectedBrowserScreen(
 
             if (activeUrl != null && isSlowLoading && pageError == null) {
                 SlowPageLoadStrip(
-                    canGoBack = canGoBack,
+                    canGoBack = canGoBack && !rendererCrashed,
                     onRetry = retryActivePage,
                     onBackOrHome = handleNavigateBackOrHome,
                 )
             }
 
-            // Optional status / error notice
-            val rawBannerText = state.errorMessage
-                ?: controllerState?.lastErrorMessage
-                ?: state.statusMessage
-                ?: controllerState?.lastEventMessage
-            var dismissedBannerText by remember { mutableStateOf<String?>(null) }
-            LaunchedEffect(rawBannerText) {
-                if (rawBannerText.isNullOrBlank()) {
-                    dismissedBannerText = null
-                } else if (dismissedBannerText != null && dismissedBannerText != rawBannerText) {
-                    dismissedBannerText = null
+            // Optional status / error notice (normalizes blank strings, clears both state & controller errors cleanly)
+            val stateError = state.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+            val controllerError = controllerState?.lastErrorMessage?.trim()?.takeIf { it.isNotEmpty() }
+            val stateStatus = state.statusMessage?.trim()?.takeIf { it.isNotEmpty() }
+            val controllerStatus = controllerState?.lastEventMessage?.trim()?.takeIf { it.isNotEmpty() }
+            val effectiveError = stateError ?: controllerError
+            val effectiveStatus = stateStatus ?: controllerStatus
+
+            var dismissedErrorMessage by rememberSaveable { mutableStateOf<String?>(null) }
+            var dismissedStatusMessage by rememberSaveable { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(effectiveError, effectiveStatus) {
+                if (effectiveError == null) {
+                    dismissedErrorMessage = null
+                } else if (dismissedErrorMessage != null && dismissedErrorMessage != effectiveError) {
+                    dismissedErrorMessage = null
+                }
+                if (effectiveStatus == null) {
+                    dismissedStatusMessage = null
+                } else if (dismissedStatusMessage != null && dismissedStatusMessage != effectiveStatus) {
+                    dismissedStatusMessage = null
                 }
             }
-            val bannerText = rawBannerText?.takeUnless { it == dismissedBannerText }
-            val bannerIsError = !state.errorMessage.isNullOrBlank() || !controllerState?.lastErrorMessage.isNullOrBlank()
+
+            val visibleError = effectiveError?.takeUnless { it == dismissedErrorMessage }
+            val visibleStatus = effectiveStatus?.takeUnless { it == dismissedStatusMessage }
+            val bannerIsError = visibleError != null
+            val bannerText = visibleError ?: visibleStatus
             if (!bannerText.isNullOrBlank()) {
                 Surface(
                     color = if (bannerIsError) SunlitPalette.CriticalSoft else SunlitPalette.ActionSoft,
@@ -1059,7 +1506,9 @@ fun ProtectedBrowserScreen(
                     shape = RoundedCornerShape(10.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1068,21 +1517,24 @@ fun ProtectedBrowserScreen(
                             style = MaterialTheme.typography.bodySmall.copy(
                                 color = if (bannerIsError) SunlitPalette.Critical else SunlitPalette.Action,
                             ),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(vertical = 8.dp),
                         )
                         IconButton(
                             onClick = {
-                                dismissedBannerText = bannerText
+                                dismissedErrorMessage = effectiveError
+                                dismissedStatusMessage = effectiveStatus
                                 controller?.clearMessages()
                                 onDismissBanner()
                             },
-                            modifier = Modifier.size(34.dp),
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Dismiss",
                                 tint = if (bannerIsError) SunlitPalette.Critical else SunlitPalette.Action,
-                                modifier = Modifier.size(17.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
@@ -1095,19 +1547,30 @@ fun ProtectedBrowserScreen(
                     shortcuts = productionShortcuts,
                     recentSites = state.recentSites,
                     saveBrowsingHistory = state.saveBrowsingHistory,
-                    onSelectShortcut = { shortcut -> onNavigateUrl(shortcut.url) },
+                    onSelectShortcut = { shortcut ->
+                        inputError = null
+                        recentReportedWebUrls.clear()
+                        clearStaleControllerMessagesIfAny()
+                        localExplicitNavSeq += 1L
+                        onNavigateUrl(shortcut.url)
+                    },
                     onSelectRecent = { site ->
+                        inputError = null
+                        recentReportedWebUrls.clear()
+                        clearStaleControllerMessagesIfAny()
                         if (controller == null) {
                             val decision = UnifiedUrlRouter.route(site.url, GateInvocationSource.LINK_CLICK)
                             if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-                                !UnifiedUrlRouter.isSameDecision(decision.decisionKey, effectiveApprovedTokenKey) &&
+                                !isDecisionApprovedOrCommitted(decision.decisionKey) &&
                                 (decision.parsedTarget is GateTarget.TokenInspection || decision.parsedTarget is GateTarget.PoolUrlTarget)
                             ) {
                                 launchLocalTokenInspection(decision, false)
                             } else {
+                                localExplicitNavSeq += 1L
                                 onNavigateUrl(site.url)
                             }
                         } else {
+                            localExplicitNavSeq += 1L
                             onNavigateUrl(site.url)
                         }
                     },
@@ -1116,21 +1579,25 @@ fun ProtectedBrowserScreen(
                 )
             } else {
                 val latestController by rememberUpdatedState(controller)
-                val latestWalletAddress by rememberUpdatedState(state.connectedWalletAddress)
                 val latestCluster by rememberUpdatedState(state.activeCluster)
                 val latestOnPageUrlChanged by rememberUpdatedState(onPageUrlChanged)
                 val latestOnPageFinished by rememberUpdatedState(onPageFinished)
                 val latestShouldAllowNavigation by rememberUpdatedState(shouldAllowNavigation)
                 val latestHandleSpaOrHistory by rememberUpdatedState(handleSpaOrHistoryRouteCandidate)
                 val latestLaunchLocalToken by rememberUpdatedState(launchLocalTokenInspection)
+                val latestRecordReportedWebUrl by rememberUpdatedState(recordReportedWebUrl)
+                val latestIsDecisionApproved by rememberUpdatedState(isDecisionApprovedOrCommitted)
 
-                DisposableEffect(controller, webViewInstanceKey) {
+                // Re-attach bridge cleanly if controller instance changes without destroying the live WebView
+                DisposableEffect(controller, webViewBridgeRef) {
+                    val currentBridge = webViewBridgeRef
+                    if (controller != null && currentBridge != null) {
+                        controller.attachBridge(currentBridge)
+                    }
                     onDispose {
-                        controller?.attachBridge(null)
-                        webViewRef?.stopLoading()
-                        webViewRef?.destroy()
-                        webViewRef = null
-                        lastLoadedUrl = null
+                        if (currentBridge != null && webViewBridgeRef === currentBridge) {
+                            controller?.attachBridge(null)
+                        }
                     }
                 }
 
@@ -1161,44 +1628,123 @@ fun ProtectedBrowserScreen(
                                 webView.webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                         if (pageError != null) return
-                                        if (newProgress > 0) {
-                                            pageProgress = newProgress
-                                        }
                                         if (newProgress >= 100) {
+                                            pageProgress = 100
                                             isWebLoading = false
                                             isSlowLoading = false
-                                        } else if (newProgress > 0) {
-                                            isWebLoading = true
+                                        } else if (isWebLoading && newProgress > 0) {
+                                            pageProgress = newProgress
+                                            if (newProgress >= 80) {
+                                                isSlowLoading = false
+                                            }
                                         }
                                     }
+
+                                    override fun onPermissionRequest(request: PermissionRequest?) {
+                                        if (request == null) return
+                                        val isHttpsOrigin = request.origin?.scheme.equals("https", ignoreCase = true)
+                                        val protectedMedia = request.resources?.filter {
+                                            it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                                        }.orEmpty()
+                                        if (isHttpsOrigin && protectedMedia.isNotEmpty()) {
+                                            request.grant(protectedMedia.toTypedArray())
+                                        } else {
+                                            request.deny()
+                                        }
+                                    }
+
+                                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                                        if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                            runCatching {
+                                                Log.w(
+                                                    BROWSER_LOG_TAG,
+                                                    "JS console error (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()}): ${consoleMessage.message()}",
+                                                )
+                                            }
+                                        }
+                                        return super.onConsoleMessage(consoleMessage)
+                                    }
                                 }
+
                                 webView.webViewClient = BrowserFirewallBridge.createHardenedWebViewClient(
                                     assetLoader = assetLoader,
                                     initialPublicKeyProvider = {
-                                        latestController?.uiState?.value?.connectedAddress ?: latestWalletAddress
+                                        val ctrlState = latestController?.uiState?.value
+                                        val currentOrigin = BrowserFirewallBridge.extractTrustedOrigin(
+                                            runCatching { webView.url }.getOrNull() ?: latestActiveUrl,
+                                        )?.origin
+                                        if (ctrlState != null &&
+                                            currentOrigin != null &&
+                                            currentOrigin in ctrlState.connectedOrigins
+                                        ) {
+                                            ctrlState.connectedAddress
+                                        } else {
+                                            null
+                                        }
                                     },
                                     initialChainProvider = {
                                         (latestController?.uiState?.value?.activeCluster ?: latestCluster).toMwaChainId()
                                     },
+                                    connectedOriginsProvider = {
+                                        latestController?.uiState?.value?.connectedOrigins.orEmpty()
+                                    },
+                                    onPageStartedCallback = { startedUrl ->
+                                        pageError = null
+                                        pageErrorHost = null
+                                        pageErrorUrl = null
+                                        lastErrorUrl = null
+                                        hadLoadErrorForCurrentNav = false
+                                        hasCommittedCurrentPage = false
+                                        isSlowLoading = false
+                                        isWebLoading = true
+                                        pageProgress = 15
+                                        if (!startedUrl.isNullOrBlank() &&
+                                            DefaultBrowserManager.isHttpOrHttpsUrl(startedUrl)
+                                        ) {
+                                            latestRecordReportedWebUrl(startedUrl)
+                                        }
+                                    },
+                                    onPageCommitVisibleCallback = { _ ->
+                                        hasCommittedCurrentPage = true
+                                        isSlowLoading = false
+                                        canGoBack = hasNavigableDistinctBackHistory(webView, null)
+                                    },
+                                    onNavigationBlocked = { _ ->
+                                        isWebLoading = false
+                                        isSlowLoading = false
+                                        pageProgress = 0
+                                    },
                                     onUrlChanged = { url ->
+                                        if (pageError != null &&
+                                            lastErrorUrl != null &&
+                                            !url.isNullOrBlank() &&
+                                            !sameBrowserUrl(url, lastErrorUrl)
+                                        ) {
+                                            pageError = null
+                                            pageErrorHost = null
+                                            pageErrorUrl = null
+                                            lastErrorUrl = null
+                                            hadLoadErrorForCurrentNav = false
+                                        }
                                         if (!url.isNullOrBlank() && DefaultBrowserManager.isHttpOrHttpsUrl(url)) {
                                             val urlDecision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
-                                            val currentApprovedKey = latestStateApprovedTokenKey ?: localApprovedTokenDecisionKey
+                                            val isDefaultJupiterHydration =
+                                                urlDecision.normalizedHost.equals("jup.ag", ignoreCase = true) &&
+                                                    isBareRootHomepageUrl(lastRequestedRootUrl) &&
+                                                    (urlDecision.parsedTarget as? GateTarget.TokenInspection)?.mint in
+                                                    DEFAULT_JUPITER_HOMEPAGE_MINTS
                                             val isBlockedUnapprovedToken =
                                                 urlDecision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-                                                    !UnifiedUrlRouter.isSameDecision(
-                                                        urlDecision.decisionKey,
-                                                        currentApprovedKey,
-                                                    )
+                                                    !isDefaultJupiterHydration &&
+                                                    !latestIsDecisionApproved(urlDecision.decisionKey)
                                             if (!isBlockedUnapprovedToken) {
+                                                latestRecordReportedWebUrl(url)
                                                 lastLoadedUrl = url
-                                                canGoBack = hasNavigableBackHistory(webView)
+                                                canGoBack = hasNavigableDistinctBackHistory(webView, null)
                                                 latestController?.onPageUrlChanged(url)
                                                 latestOnPageUrlChanged?.invoke(url)
-                                                addressInput = if (url == BrowserFirewallBridge.DEMO_DAPP_URL) {
-                                                    "Demo dApp (Devnet)"
-                                                } else {
-                                                    url
+                                                if (!isAddressFocused) {
+                                                    addressInput = formatBrowserAddressDisplay(url)
                                                 }
                                             }
                                         }
@@ -1206,20 +1752,18 @@ fun ProtectedBrowserScreen(
                                     shouldAllowNavigation = { targetUrl ->
                                         val isAllowedWebScheme = DefaultBrowserManager.isHttpOrHttpsUrl(targetUrl)
                                         if (!isAllowedWebScheme) {
+                                            isWebLoading = false
+                                            isSlowLoading = false
+                                            pageProgress = 0
                                             false
                                         } else {
                                             val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
-                                            val currentApprovedKey = latestStateApprovedTokenKey ?: localApprovedTokenDecisionKey
                                             val allowed = if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) {
                                                 val allowCb = latestShouldAllowNavigation
-                                                if (UnifiedUrlRouter.isSameDecision(decision.decisionKey, currentApprovedKey)) {
+                                                if (latestIsDecisionApproved(decision.decisionKey)) {
                                                     true
                                                 } else if (allowCb != null) {
-                                                    val cbAllowed = allowCb.invoke(targetUrl)
-                                                    if (cbAllowed && decision.decisionKey != null) {
-                                                        localApprovedTokenDecisionKey = decision.decisionKey
-                                                    }
-                                                    cbAllowed
+                                                    allowCb.invoke(targetUrl)
                                                 } else {
                                                     latestLaunchLocalToken(decision, false)
                                                     false
@@ -1228,78 +1772,132 @@ fun ProtectedBrowserScreen(
                                                 if (decision.destination == RouteDestination.INTERNAL_DAPP_BROWSER ||
                                                     decision.destination == RouteDestination.EXTERNAL_OR_NORMAL_WEB
                                                 ) {
-                                                    localApprovedTokenDecisionKey = null
+                                                    val activeKey = localApprovedTokenDecisionKey ?: committedApprovedTokenKey
+                                                    if (activeKey != null &&
+                                                        !shouldPreserveLocalTokenApproval(targetUrl, decision, activeKey)
+                                                    ) {
+                                                        localApprovedTokenDecisionKey = null
+                                                        localApprovedSecondaryDecisionKey = null
+                                                        committedApprovedTokenKey = null
+                                                    }
                                                 }
                                                 latestShouldAllowNavigation?.invoke(targetUrl) ?: true
                                             }
                                             if (allowed) {
                                                 pageError = null
+                                                pageErrorHost = null
+                                                pageErrorUrl = null
+                                                lastErrorUrl = null
+                                                hadLoadErrorForCurrentNav = false
                                                 isSlowLoading = false
-                                                isWebLoading = true
-                                                pageProgress = 12
+                                            } else {
+                                                isWebLoading = false
+                                                isSlowLoading = false
+                                                pageProgress = 0
                                             }
                                             allowed
                                         }
                                     },
-                                    onVisitedHistoryUpdated = { url, _ ->
-                                        if (!url.isNullOrBlank()) {
+                                    onVisitedHistoryUpdated = { url, isReload ->
+                                        if (!isReload && !url.isNullOrBlank()) {
                                             latestHandleSpaOrHistory(webView, url, true)
                                         }
                                     },
                                     onPageFinishedCallback = { url ->
                                         isWebLoading = false
                                         isSlowLoading = false
-                                        pageProgress = 100
-                                        canGoBack = hasNavigableBackHistory(webView)
-                                        if (!url.isNullOrBlank() && DefaultBrowserManager.isHttpOrHttpsUrl(url)) {
-                                            val finishedDecision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
-                                            if (finishedDecision.destination != RouteDestination.TOKEN_OR_TX_REVIEW) {
-                                                localApprovedTokenDecisionKey = null
-                                                revertingSpaDecisionKey = null
+                                        pageProgress = if (hadLoadErrorForCurrentNav) 0 else 100
+                                        canGoBack = hasNavigableDistinctBackHistory(webView, null)
+                                        if (!hadLoadErrorForCurrentNav) {
+                                            hasCommittedCurrentPage = true
+                                            if (!url.isNullOrBlank() && DefaultBrowserManager.isHttpOrHttpsUrl(url)) {
+                                                val finishedDecision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
+                                                if (finishedDecision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) {
+                                                    if (latestIsDecisionApproved(finishedDecision.decisionKey)) {
+                                                        committedApprovedTokenKey = finishedDecision.decisionKey
+                                                        // Consume one-time standalone approval after commit
+                                                        localApprovedTokenDecisionKey = null
+                                                        localApprovedSecondaryDecisionKey = null
+                                                    }
+                                                } else {
+                                                    val activeKey = localApprovedTokenDecisionKey ?: committedApprovedTokenKey
+                                                    if (activeKey == null ||
+                                                        !shouldPreserveLocalTokenApproval(url, finishedDecision, activeKey)
+                                                    ) {
+                                                        localApprovedTokenDecisionKey = null
+                                                        localApprovedSecondaryDecisionKey = null
+                                                        committedApprovedTokenKey = null
+                                                    }
+                                                    revertingSpaDecisionKey = null
+                                                }
                                             }
+                                            latestOnPageFinished?.invoke(url)
                                         }
-                                        latestOnPageFinished?.invoke(url)
                                     },
-                                    onPageError = { _, errorCode, description ->
-                                        isWebLoading = false
-                                        isSlowLoading = false
-                                        pageProgress = 0
-                                        pageError = formatWebPageError(errorCode, description)
+                                    onPageError = { failedUrl, errorCode, description ->
+                                        val isAborted = description.contains("ERR_ABORTED", ignoreCase = true)
+                                        val currentWebUrl = runCatching { webView.url }.getOrNull()
+                                        val expectedTarget = latestActiveUrl ?: lastLoadedUrl
+                                        val isStaleError = !failedUrl.isNullOrBlank() &&
+                                            !currentWebUrl.isNullOrBlank() &&
+                                            !sameBrowserUrl(failedUrl, currentWebUrl) &&
+                                            (expectedTarget == null || !sameBrowserUrl(failedUrl, expectedTarget))
+                                        if (!isAborted && !isStaleError) {
+                                            hadLoadErrorForCurrentNav = true
+                                            lastErrorUrl = failedUrl ?: latestActiveUrl
+                                            pageErrorHost = extractHttpHost(failedUrl) ?: latestActiveHost
+                                            pageErrorUrl = failedUrl ?: latestActiveUrl
+                                            isWebLoading = false
+                                            isSlowLoading = false
+                                            pageProgress = 0
+                                            pageError = formatWebPageError(errorCode, description)
+                                        }
                                     },
                                     onRenderProcessGoneCallback = {
-                                        webViewRef = null
+                                        lastCrashedWebViewRef = webView
+                                        rendererCrashed = true
                                         isWebLoading = false
                                         isSlowLoading = false
+                                        hasCommittedCurrentPage = false
+                                        canGoBack = false
                                         pageProgress = 0
+                                        pageErrorHost = latestActiveHost
+                                        pageErrorUrl = latestActiveUrl
                                         pageError = "Web page renderer stopped unexpectedly. Tap Retry to reload."
                                     },
                                 )
-                                val initialDecision = UnifiedUrlRouter.route(activeUrl, GateInvocationSource.LINK_CLICK)
-                                if (initialDecision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-                                    initialDecision.decisionKey != null
-                                ) {
-                                    localApprovedTokenDecisionKey = initialDecision.decisionKey
-                                }
-                                pageError = null
-                                isSlowLoading = false
-                                isWebLoading = true
-                                pageProgress = 12
+                                webViewBridgeRef = bridge
                                 webViewRef = webView
-                                lastLoadedUrl = activeUrl
-                                webView.loadUrl(activeUrl)
                                 webView
                             },
-                            update = { view ->
-                                canGoBack = hasNavigableBackHistory(view)
+                            onRelease = { releasingView ->
+                                runCatching { CookieManager.getInstance().flush() }
+                                if (webViewRef === releasingView) {
+                                    latestController?.attachBridge(null)
+                                    webViewRef = null
+                                    webViewBridgeRef = null
+                                    lastLoadedUrl = null
+                                    lastLoadedWebViewRef = null
+                                }
+                                if (releasingView === lastCrashedWebViewRef) {
+                                    lastCrashedWebViewRef = null
+                                } else {
+                                    runCatching { releasingView.stopLoading() }
+                                    runCatching { releasingView.onPause() }
+                                    runCatching { (releasingView.parent as? ViewGroup)?.removeView(releasingView) }
+                                    runCatching { releasingView.destroy() }
+                                }
                             },
+                            update = {},
                         )
                     }
 
                     val activeError = pageError
                     if (activeError != null) {
                         BrowserPageErrorOverlay(
-                            host = activeHost,
+                            host = pageErrorHost?.takeIf { it.isNotBlank() } ?: activeHost,
                             errorMessage = activeError,
+                            canGoBack = canGoBack && !rendererCrashed,
                             onRetry = retryActivePage,
                             onGoBack = handleNavigateBackOrHome,
                         )
@@ -1395,15 +1993,17 @@ private fun CompactDefaultBrowserStrip(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onSetDefaultBrowser)
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                    .padding(end = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(onClick = onSetDefaultBrowser)
+                        .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Language,
@@ -1423,13 +2023,13 @@ private fun CompactDefaultBrowserStrip(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(24.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Dismiss",
                         tint = SunlitPalette.Action,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -1608,9 +2208,23 @@ private suspend fun loadBrowserTokenSheetData(
             rpcClient = rpcClient,
         )
 
-        is GateTarget.PoolUrlTarget -> {
-            when (val res = proxyApiClient.resolvePoolUrl(target.dex, target.poolAddress, target.originalUrl)) {
+        is GateTarget.PoolUrlTarget -> coroutineScope {
+            val poolResolveDeferred = async {
+                proxyApiClient.resolvePoolUrl(target.dex, target.poolAddress, target.originalUrl)
+            }
+            val directAccountDeferred = async {
+                try {
+                    Result.success(rpcClient.getAccountInfo(target.cluster, target.poolAddress))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+            }
+
+            when (val res = poolResolveDeferred.await()) {
                 is ApiResult.Success -> {
+                    directAccountDeferred.cancel()
                     val embedded = res.data.resolvedTokenReview
                     if (embedded != null && GateIntentParser.isValidSolanaPublicKey(embedded.mint)) {
                         LoadedBrowserTokenData(
@@ -1639,7 +2253,7 @@ private suspend fun loadBrowserTokenSheetData(
                     }
                 }
                 is ApiResult.Failure -> {
-                    val directAcc = runCatching { rpcClient.getAccountInfo(target.cluster, target.poolAddress) }.getOrNull()
+                    val directAcc = directAccountDeferred.await().getOrNull()
                     if (directAcc != null && isBrowserMintAccount(directAcc.owner, directAcc.data)) {
                         loadBrowserMintOrAccount(
                             mint = target.poolAddress,
@@ -1648,6 +2262,7 @@ private suspend fun loadBrowserTokenSheetData(
                             resolvedFromPool = null,
                             proxyApiClient = proxyApiClient,
                             rpcClient = rpcClient,
+                            prefetchedAccount = directAcc,
                         )
                     } else {
                         LoadedBrowserTokenData(
@@ -1670,13 +2285,31 @@ private suspend fun loadBrowserMintOrAccount(
     resolvedFromPool: String?,
     proxyApiClient: ProxyApiClient,
     rpcClient: SolanaRpcClient,
-): LoadedBrowserTokenData {
+    prefetchedAccount: SolanaAccountInfo? = null,
+): LoadedBrowserTokenData = coroutineScope {
+    var cachedAccount: SolanaAccountInfo? = prefetchedAccount
+    var rpcFailedWithNetworkError = false
+
+    val reviewDeferred = async { proxyApiClient.reviewToken(mint, cluster) }
+
     if (verifyAccountType) {
-        val accRes = runCatching { rpcClient.getAccountInfo(cluster, mint) }
+        val accRes = try {
+            Result.success(rpcClient.getAccountInfo(cluster, mint))
+        } catch (e: CancellationException) {
+            reviewDeferred.cancel()
+            throw e
+        } catch (e: Exception) {
+            if (e is SolanaRpcException && e.isNetworkError) {
+                rpcFailedWithNetworkError = true
+            }
+            Result.failure(e)
+        }
         if (accRes.isSuccess) {
             val acc = accRes.getOrNull()
+            cachedAccount = acc
             val isRealMint = acc != null && isBrowserMintAccount(acc.owner, acc.data)
             if (!isRealMint) {
+                reviewDeferred.cancel()
                 val solBalanceUi = acc?.let {
                     IndependentVerificationGate.formatUnits(it.lamports.coerceAtLeast(0L).toULong(), 9)
                 }
@@ -1696,7 +2329,7 @@ private suspend fun loadBrowserMintOrAccount(
                     acc.owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> "Token-2022 account (non-mint)"
                     else -> "Non-mint account"
                 }
-                return LoadedBrowserTokenData(
+                return@coroutineScope LoadedBrowserTokenData(
                     resolvedMint = mint,
                     cluster = cluster,
                     nonMintAccountInfo = NonMintAccountInfo(
@@ -1717,7 +2350,7 @@ private suspend fun loadBrowserMintOrAccount(
         }
     }
 
-    return when (val res = proxyApiClient.reviewToken(mint, cluster)) {
+    when (val res = reviewDeferred.await()) {
         is ApiResult.Success -> LoadedBrowserTokenData(
             resolvedMint = res.data.mint,
             cluster = res.data.cluster,
@@ -1725,7 +2358,17 @@ private suspend fun loadBrowserMintOrAccount(
             resolvedFromPool = resolvedFromPool,
         )
         is ApiResult.Failure -> {
-            val acc = runCatching { rpcClient.getAccountInfo(cluster, mint) }.getOrNull()
+            val acc = cachedAccount ?: if (!rpcFailedWithNetworkError) {
+                try {
+                    rpcClient.getAccountInfo(cluster, mint)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
             val decoded = acc?.let { runCatching { LocalSolanaPrimitives.decodeTokenMint(it.data) }.getOrNull() }
             if (acc != null && decoded != null) {
                 val program = when (acc.owner) {
@@ -1861,18 +2504,19 @@ internal fun normalizeBrowserInput(raw: String): String? {
         return BrowserFirewallBridge.DEMO_DAPP_URL
     }
     if (lower.startsWith("https://")) {
-        return if (BrowserFirewallBridge.extractTrustedOrigin(trimmed) != null) trimmed else null
+        val candidate = "https://" + trimmed.substring("https://".length)
+        return if (extractHttpHost(candidate) != null) candidate else null
     }
     if (lower.startsWith("http://")) {
-        val upgraded = "https://" + trimmed.removePrefix("http://").removePrefix("HTTP://")
-        return if (BrowserFirewallBridge.extractTrustedOrigin(upgraded) != null) upgraded else null
+        val candidate = "http://" + trimmed.substring("http://".length)
+        return if (extractHttpHost(candidate) != null) candidate else null
     }
     if (trimmed.contains(" ") || !trimmed.contains(".")) {
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
         return "https://duckduckgo.com/?q=$encoded"
     }
     val candidate = "https://$trimmed"
-    return if (BrowserFirewallBridge.extractTrustedOrigin(candidate) != null) candidate else null
+    return if (extractHttpHost(candidate) != null) candidate else null
 }
 
 @Composable
@@ -1942,6 +2586,7 @@ private fun SlowPageLoadStrip(
 private fun BrowserPageErrorOverlay(
     host: String,
     errorMessage: String,
+    canGoBack: Boolean = true,
     onRetry: () -> Unit,
     onGoBack: () -> Unit,
 ) {
@@ -2004,7 +2649,7 @@ private fun BrowserPageErrorOverlay(
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(
-                            text = "Go back",
+                            text = if (canGoBack) "Go back" else "Open Home",
                             style = MaterialTheme.typography.labelLarge.copy(
                                 color = SunlitPalette.TextPrimary,
                                 fontWeight = FontWeight.Medium,
@@ -2039,6 +2684,65 @@ private fun BrowserPageErrorOverlay(
     }
 }
 
+private const val BROWSER_LOG_TAG = "ProtectedBrowserScreen"
+
+private val DEFAULT_JUPITER_HOMEPAGE_MINTS = setOf(
+    "So11111111111111111111111111111111111111112",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+)
+
+private fun formatBrowserAddressDisplay(url: String?): String = when {
+    url.isNullOrBlank() -> ""
+    url == BrowserFirewallBridge.DEMO_DAPP_URL -> "Demo dApp (Devnet)"
+    else -> url
+}
+
+private fun isBareRootHomepageUrl(url: String?): Boolean {
+    val trimmed = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val schemeEnd = trimmed.indexOf("://")
+    val afterScheme = if (schemeEnd > 0) trimmed.substring(schemeEnd + 3) else trimmed
+    val pathStart = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    if (pathStart == -1) return true
+    val rest = afterScheme.substring(pathStart)
+    return rest == "/"
+}
+
+private fun shouldPreserveLocalTokenApproval(
+    url: String,
+    decision: RoutedUrlDecision,
+    activeApprovedKey: String,
+): Boolean {
+    if (decision.destination == RouteDestination.SECURITY_WARNING) {
+        return false
+    }
+    if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) {
+        return UnifiedUrlRouter.isSameDecision(activeApprovedKey, decision.decisionKey)
+    }
+    val trimmed = url.trim()
+    if (trimmed.equals("about:blank", ignoreCase = true) || trimmed.startsWith("about:blank#", ignoreCase = true)) {
+        return true
+    }
+    val lowerUrl = trimmed.lowercase()
+    val host = decision.normalizedHost.lowercase().removePrefix("www.")
+    val isChallengeRedirect = host.endsWith("cloudflare.com") ||
+        lowerUrl.contains("/cdn-cgi/") ||
+        lowerUrl.contains("__cf_chl") ||
+        lowerUrl.contains("cf_chl_") ||
+        lowerUrl.contains("cf_clearance") ||
+        lowerUrl.contains("turnstile")
+    if (isChallengeRedirect) {
+        return true
+    }
+    val approvedHost = activeApprovedKey.substringBefore(':').lowercase().removePrefix("www.")
+    val isSameHost = approvedHost.isNotEmpty() &&
+        host.isNotEmpty() &&
+        (host == approvedHost || host.endsWith(".$approvedHost") || approvedHost.endsWith(".$host"))
+    if (!isSameHost) {
+        return false
+    }
+    return !isBareRootHomepageUrl(trimmed)
+}
+
 private fun formatWebPageError(errorCode: Int, description: String): String {
     val clean = description.trim()
     return when {
@@ -2060,25 +2764,81 @@ private fun formatWebPageError(errorCode: Int, description: String): String {
     }
 }
 
-private fun sameBrowserUrl(a: String?, b: String?): Boolean {
-    if (a.isNullOrBlank() || b.isNullOrBlank()) return false
-    val normA = a.trim().trimEnd('/')
-    val normB = b.trim().trimEnd('/')
-    return normA.equals(normB, ignoreCase = true)
+private fun canonicalizeUrlForComparison(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) {
+        return trimmed.trimEnd('/')
+    }
+    val scheme = trimmed.substring(0, schemeEnd).lowercase()
+    val afterScheme = trimmed.substring(schemeEnd + 3)
+    val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    val rawAuthority = if (authorityEnd == -1) afterScheme else afterScheme.substring(0, authorityEnd)
+    val authority = rawAuthority.lowercase().let { auth ->
+        when {
+            scheme == "https" && auth.endsWith(":443") -> auth.removeSuffix(":443")
+            scheme == "http" && auth.endsWith(":80") -> auth.removeSuffix(":80")
+            else -> auth
+        }
+    }
+    val rest = if (authorityEnd == -1) "" else afterScheme.substring(authorityEnd)
+    val queryOrFragIdx = rest.indexOfFirst { it == '?' || it == '#' }
+    val pathPart = if (queryOrFragIdx == -1) rest else rest.substring(0, queryOrFragIdx)
+    val suffixPart = if (queryOrFragIdx == -1) "" else rest.substring(queryOrFragIdx)
+    val normalizedPath = pathPart.trimEnd('/')
+    return "$scheme://$authority$normalizedPath$suffixPart"
 }
 
-private fun hasNavigableBackHistory(view: WebView?): Boolean {
+private fun sameBrowserUrl(a: String?, b: String?): Boolean {
+    val normA = canonicalizeUrlForComparison(a) ?: return false
+    val normB = canonicalizeUrlForComparison(b) ?: return false
+    return normA == normB
+}
+
+private fun hasNavigableDistinctBackHistory(view: WebView?, excludedUrl: String? = null): Boolean {
     if (view == null || !view.canGoBack()) return false
     val history = runCatching { view.copyBackForwardList() }.getOrNull() ?: return false
     val prevIndex = history.currentIndex - 1
     if (prevIndex < 0) return false
-    val prevUrl = history.getItemAtIndex(prevIndex)?.url
-    return !prevUrl.isNullOrBlank() && prevUrl != "about:blank"
+    val prevUrl = history.getItemAtIndex(prevIndex)?.url?.trim() ?: return false
+    if (prevUrl.isEmpty() ||
+        prevUrl.equals("about:blank", ignoreCase = true) ||
+        prevUrl.startsWith("about:blank#", ignoreCase = true) ||
+        prevUrl.equals("about:srcdoc", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (!excludedUrl.isNullOrBlank() && sameBrowserUrl(prevUrl, excludedUrl)) {
+        return false
+    }
+    return true
 }
 
 private fun extractHttpHost(url: String?): String? {
     val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    return runCatching { URI(raw).host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } }.getOrNull()
+    val uriHost = runCatching { URI(raw).host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } }.getOrNull()
+    if (uriHost != null) {
+        return uriHost
+    }
+    val schemeEnd = raw.indexOf("://")
+    if (schemeEnd <= 0) return null
+    val scheme = raw.substring(0, schemeEnd).lowercase()
+    if (scheme != "https" && scheme != "http") return null
+    val afterScheme = raw.substring(schemeEnd + 3)
+    val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '\\' || it == '?' || it == '#' }
+    val authority = (if (authorityEnd == -1) afterScheme else afterScheme.substring(0, authorityEnd))
+        .substringAfterLast('@')
+        .trim()
+    if (authority.isEmpty()) return null
+    val hostOnly = if (authority.startsWith("[")) {
+        val endBracket = authority.indexOf(']')
+        if (endBracket <= 1) return null
+        authority.substring(1, endBracket)
+    } else {
+        authority.substringBefore(':')
+    }
+    if (hostOnly.isEmpty() || hostOnly.any { it.isWhitespace() }) return null
+    return runCatching { IDN.toASCII(hostOnly).trim().lowercase().takeIf { it.isNotEmpty() } }.getOrNull()
 }
 
 private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {

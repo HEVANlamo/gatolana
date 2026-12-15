@@ -3,6 +3,7 @@ package app.gatolana.mobile.data
 import app.gatolana.mobile.security.DomainAnalysisResult
 import app.gatolana.mobile.security.DomainTrustLabel
 import app.gatolana.mobile.security.LocalDomainAnalyzer
+import app.gatolana.mobile.security.UnifiedUrlRouter
 import app.gatolana.mobile.security.UrlClassification
 import com.funkatronics.encoders.Base58
 import java.net.URI
@@ -108,8 +109,8 @@ typealias PoolUrlTarget = GateTarget.PoolUrlTarget
  */
 object GateIntentParser {
 
-    private val GATOLANA_URI_REGEX = Regex("""gatolana://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
-    private val SOLANA_URI_REGEX = Regex("""solana:[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val GATOLANA_URI_REGEX = Regex("""(?<=^|[\s"'<(\[])gatolana://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val SOLANA_URI_REGEX = Regex("""(?<=^|[\s"'<(\[])solana:[^\s"'<>]+""", RegexOption.IGNORE_CASE)
     private val HTTPS_URL_REGEX = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
     private val BASE58_CANDIDATE_REGEX = Regex("""(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])""")
 
@@ -119,6 +120,21 @@ object GateIntentParser {
     private val COMMON_QUOTE_MINTS = setOf(WRAPPED_SOL_MINT, USDC_MINT, USDT_MINT)
 
     private const val GATOLANA_WORKER_HOST = "gatolana-worker.hiehie3829.workers.dev"
+
+    private val SUPPORTED_TOKEN_PLATFORMS = listOf(
+        "pump.fun",
+        "dexscreener.com",
+        "solscan.io",
+        "birdeye.so",
+        "jup.ag",
+        "geckoterminal.com",
+        "gmgn.ai",
+        "raydium.io",
+        "rugcheck.xyz",
+        "explorer.solana.com",
+        "axiom.trade",
+        "photon-sol.tinyastro.io",
+    )
 
     private data class ParsedHttpUrl(
         val rawUrl: String,
@@ -143,69 +159,112 @@ object GateIntentParser {
             )
         }
 
-        // 1. Check for direct or embedded gatolana:// URI
-        GATOLANA_URI_REGEX.find(trimmed)?.value?.let { uriStr ->
+        // 1. Detect direct HTTP(S) or protocol-relative URLs FIRST so query params like
+        //    "?cluster=solana:devnet" or "?ref=gatolana://..." are never hijacked by URI regexes.
+        val directUrl = when {
+            (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) &&
+                trimmed.none { it.isWhitespace() } -> trimmed
+            trimmed.startsWith("//") && trimmed.none { it.isWhitespace() } -> "https:$trimmed"
+            else -> null
+        }
+
+        if (directUrl != null) {
+            val unwrappedDirect = UnifiedUrlRouter.unwrapKnownRedirectUrl(directUrl)
+            if (unwrappedDirect.startsWith("gatolana://", ignoreCase = true)) {
+                parseGatolanaUri(
+                    uriStr = unwrappedDirect,
+                    originalInput = trimmed,
+                    source = source ?: GateInvocationSource.DEEP_LINK,
+                )?.let { return it }
+            }
+            if (unwrappedDirect.startsWith("solana:", ignoreCase = true)) {
+                parseSolanaUri(
+                    solanaUri = unwrappedDirect,
+                    originalInput = trimmed,
+                    source = source ?: GateInvocationSource.SOLANA_URI,
+                )?.let { return it }
+            }
+
+            val effectiveSource = source ?: GateInvocationSource.LINK_CLICK
+            parseHttpsUrl(unwrappedDirect, trimmed, effectiveSource)?.let { return it }
+
+            buildWebsiteCheckTarget(
+                urlStr = unwrappedDirect,
+                originalInput = trimmed,
+                source = effectiveSource,
+            )?.let { return it }
+
+            return GateTarget.Unsupported(
+                rawInput = trimmed,
+                reason = "Could not find a valid Solana mint, token link, solana: URI, or gatolana:// link.",
+                originalUrl = unwrappedDirect,
+                source = effectiveSource,
+            )
+        }
+
+        // 2. Check for direct or embedded gatolana:// URI (boundary-anchored)
+        GATOLANA_URI_REGEX.find(trimmed)?.value?.let { rawMatch ->
+            val uriStr = cleanEmbeddedUrl(rawMatch)
             val effectiveSource = source ?: GateInvocationSource.DEEP_LINK
             parseGatolanaUri(uriStr, trimmed, effectiveSource)?.let { return it }
         }
 
-        // 2. Check for direct or embedded solana: URI (Solana Pay / transfer)
-        SOLANA_URI_REGEX.find(trimmed)?.value?.let { solanaUri ->
+        // 3. Check for direct or embedded solana: URI (Solana Pay / transfer, boundary-anchored)
+        SOLANA_URI_REGEX.find(trimmed)?.value?.let { rawMatch ->
+            val solanaUri = cleanEmbeddedUrl(rawMatch)
             val effectiveSource = source ?: GateInvocationSource.SOLANA_URI
             parseSolanaUri(solanaUri, trimmed, effectiveSource)?.let { return it }
         }
 
-        // 3. Check for direct or embedded HTTP(S) URL (12 token platforms + Gatolana Worker App Links + WebsiteCheck)
-        val directUrl = if (
-            (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) &&
-            trimmed.none { it.isWhitespace() }
-        ) {
-            trimmed
-        } else {
-            null
-        }
+        // 4. Embedded HTTP(S) URLs in shared/selected text:
+        //    Unwrap known redirectors and enforce BLOCKLISTED > SUSPICIOUS > TOKEN_LINK precedence.
+        val rawEmbeddedMatches = HTTPS_URL_REGEX.findAll(trimmed)
+            .map { cleanEmbeddedUrl(it.value) }
+            .filter { it.isNotEmpty() }
+            .toList()
+        val candidateUrls = rawEmbeddedMatches.map { UnifiedUrlRouter.unwrapKnownRedirectUrl(it) }
 
-        val candidateUrls = if (directUrl != null) {
-            listOf(directUrl)
-        } else {
-            HTTPS_URL_REGEX.findAll(trimmed)
-                .map { cleanEmbeddedUrl(it.value) }
-                .filter { it.isNotEmpty() }
-                .toList()
-        }
-
-        for (urlStr in candidateUrls) {
-            val effectiveSource = source ?: if (directUrl != null) {
-                GateInvocationSource.LINK_CLICK
-            } else {
-                GateInvocationSource.PROCESS_TEXT
+        val embeddedWebsiteChecks = candidateUrls
+            .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            .mapNotNull { urlStr ->
+                buildWebsiteCheckTarget(
+                    urlStr = urlStr,
+                    originalInput = trimmed,
+                    source = source ?: GateInvocationSource.PROCESS_TEXT,
+                )
             }
-            parseHttpsUrl(urlStr, trimmed, effectiveSource)?.let { return it }
-        }
 
-        // 3b. Direct HTTP(S) URLs not matching a token/pool/app-link route become WebsiteCheck targets
-        if (directUrl != null) {
-            buildWebsiteCheckTarget(
-                urlStr = directUrl,
-                originalInput = trimmed,
-                source = source ?: GateInvocationSource.LINK_CLICK,
-            )?.let { return it }
-        }
-
-        // 3c. Embedded suspicious/blocklisted URLs take priority over arbitrary text tokens
-        val embeddedWebsiteChecks = candidateUrls.mapNotNull { urlStr ->
-            buildWebsiteCheckTarget(
-                urlStr = urlStr,
-                originalInput = trimmed,
-                source = source ?: GateInvocationSource.PROCESS_TEXT,
-            )
-        }
+        // 4a. BLOCKLISTED embedded URL always wins over everything else
         embeddedWebsiteChecks.firstOrNull {
-            it.classification == UrlClassification.BLOCKLISTED || it.classification == UrlClassification.SUSPICIOUS
+            it.classification == UrlClassification.BLOCKLISTED
         }?.let { return it }
 
-        // 4. Direct or embedded 32-byte Base58 Solana mint/pubkey -> Mainnet Token Inspection
-        val candidate = BASE58_CANDIDATE_REGEX.findAll(trimmed)
+        // 4b. SUSPICIOUS embedded URL always wins over token/pool links and Base58 scans
+        embeddedWebsiteChecks.firstOrNull {
+            it.classification == UrlClassification.SUSPICIOUS
+        }?.let { return it }
+
+        // 4c. Supported token/pool/app-link routes (or unwrapped gatolana:// / solana: targets)
+        for (urlStr in candidateUrls) {
+            val effectiveSource = source ?: GateInvocationSource.PROCESS_TEXT
+            if (urlStr.startsWith("gatolana://", ignoreCase = true)) {
+                parseGatolanaUri(urlStr, trimmed, source ?: GateInvocationSource.DEEP_LINK)?.let { return it }
+            } else if (urlStr.startsWith("solana:", ignoreCase = true)) {
+                parseSolanaUri(urlStr, trimmed, source ?: GateInvocationSource.SOLANA_URI)?.let { return it }
+            } else {
+                parseHttpsUrl(urlStr, trimmed, effectiveSource)?.let { return it }
+            }
+        }
+
+        // 5. Direct or embedded 32-byte Base58 Solana mint/pubkey -> Mainnet Token Inspection
+        //    Strip matched HTTP(S) URLs before scanning so random IDs inside Web2 URLs
+        //    (e.g. Google Docs IDs or tracking parameters) are never misparsed as Solana mints.
+        val textWithoutUrls = if (rawEmbeddedMatches.isEmpty()) {
+            trimmed
+        } else {
+            HTTPS_URL_REGEX.replace(trimmed, " ")
+        }
+        val candidate = BASE58_CANDIDATE_REGEX.findAll(textWithoutUrls)
             .map { it.value }
             .firstOrNull { isValidSolanaPublicKey(it) }
 
@@ -215,19 +274,19 @@ object GateIntentParser {
                 mint = candidate,
                 cluster = SolanaCluster.MAINNET_BETA,
                 rawInput = trimmed,
-                originalUrl = directUrl,
+                originalUrl = null,
                 source = effectiveSource,
             )
         }
 
-        // 5. Fallback to embedded WebsiteCheck if shared text contained an HTTP(S) link
+        // 6. Fallback to embedded WebsiteCheck if shared text contained an HTTP(S) link
         embeddedWebsiteChecks.firstOrNull()?.let { return it }
 
         return GateTarget.Unsupported(
             rawInput = trimmed,
             reason = "Could not find a valid Solana mint, token link, solana: URI, or gatolana:// link.",
-            originalUrl = directUrl,
-            source = source ?: if (directUrl != null) GateInvocationSource.LINK_CLICK else GateInvocationSource.DEEP_LINK,
+            originalUrl = null,
+            source = source ?: GateInvocationSource.DEEP_LINK,
         )
     }
 
@@ -292,9 +351,14 @@ object GateIntentParser {
     }
 
     private fun parseHttpUrlComponents(urlStr: String): ParsedHttpUrl? {
-        val parsedUri = runCatching { URI(urlStr) }.getOrNull()
+        val parsedUri = if (!urlStr.contains('\\')) runCatching { URI(urlStr) }.getOrNull() else null
         if (parsedUri != null && !parsedUri.host.isNullOrBlank()) {
-            val host = parsedUri.host.lowercase().trimEnd('.')
+            val rawHost = parsedUri.host
+            val host = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+                rawHost.substring(1, rawHost.length - 1).lowercase()
+            } else {
+                rawHost.lowercase().trimEnd('.')
+            }
             val rawPath = parsedUri.rawPath.orEmpty()
             val segments = rawPath.split('/').filter { it.isNotBlank() }
             return ParsedHttpUrl(
@@ -307,7 +371,7 @@ object GateIntentParser {
             )
         }
 
-        // Resilient manual fallback when query params contain unencoded characters
+        // Resilient manual fallback when query params contain unencoded characters or backslashes
         val withoutScheme = urlStr.substringAfter("://", missingDelimiterValue = "")
         if (withoutScheme.isEmpty()) return null
         val withoutFragment = withoutScheme.substringBefore('#')
@@ -315,15 +379,25 @@ object GateIntentParser {
         val authorityAndPath = if (queryIndex >= 0) withoutFragment.substring(0, queryIndex) else withoutFragment
         val rawQuery = if (queryIndex >= 0) withoutFragment.substring(queryIndex + 1) else null
 
-        val slashIndex = authorityAndPath.indexOf('/')
+        val slashIndex = authorityAndPath.indexOfFirst { it == '/' || it == '\\' }
         val authority = if (slashIndex >= 0) authorityAndPath.substring(0, slashIndex) else authorityAndPath
-        val rawPath = if (slashIndex >= 0) authorityAndPath.substring(slashIndex) else ""
+        val rawPath = if (slashIndex >= 0) {
+            authorityAndPath.substring(slashIndex).replace('\\', '/')
+        } else {
+            ""
+        }
         val atIndex = authority.lastIndexOf('@')
         val hasUserInfo = atIndex >= 0 && authority.substring(0, atIndex).isNotBlank()
-        val host = (if (atIndex >= 0) authority.substring(atIndex + 1) else authority)
-            .substringBefore(':')
-            .lowercase()
-            .trimEnd('.')
+        val hostPort = if (atIndex >= 0) authority.substring(atIndex + 1) else authority
+        val host = if (hostPort.startsWith("[")) {
+            val closingIdx = hostPort.indexOf(']')
+            if (closingIdx > 1) hostPort.substring(1, closingIdx).trim().lowercase() else ""
+        } else {
+            hostPort
+                .substringBefore(':')
+                .lowercase()
+                .trimEnd('.')
+        }
         if (host.isBlank()) return null
 
         val segments = rawPath.split('/').filter { it.isNotBlank() }
@@ -337,6 +411,16 @@ object GateIntentParser {
         )
     }
 
+    private fun resolveSupportedPlatformHost(host: String): String {
+        val normalized = host.lowercase().trimEnd('.').removePrefix("www.")
+        for (platform in SUPPORTED_TOKEN_PLATFORMS) {
+            if (normalized == platform || normalized.endsWith(".$platform")) {
+                return platform
+            }
+        }
+        return normalized
+    }
+
     private fun parseHttpsUrl(
         urlStr: String,
         originalInput: String,
@@ -347,7 +431,7 @@ object GateIntentParser {
         if (parsed.hasUserInfo) return null
 
         val host = parsed.host
-        val canonicalHost = host.removePrefix("www.")
+        val canonicalHost = resolveSupportedPlatformHost(host)
         val segments = parsed.pathSegments
         val query = parseQueryParams(parsed.rawQuery)
         val cluster = parseCluster(queryValue(query, "cluster"), default = SolanaCluster.MAINNET_BETA)

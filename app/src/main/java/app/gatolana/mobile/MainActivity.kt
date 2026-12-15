@@ -44,7 +44,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import app.gatolana.mobile.browser.BrowserFirewallController
 import app.gatolana.mobile.browser.DefaultBrowserManager
 import app.gatolana.mobile.browser.DomainRiskLabel
@@ -64,6 +67,8 @@ import app.gatolana.mobile.data.ActiveReviewKind
 import app.gatolana.mobile.data.AppDestination
 import app.gatolana.mobile.data.AppUiState
 import app.gatolana.mobile.data.AppViewModel
+import app.gatolana.mobile.data.GateIntentParser
+import app.gatolana.mobile.data.GateInvocationSource
 import app.gatolana.mobile.data.HistoryEntry
 import app.gatolana.mobile.data.InstantTokenSheetState
 import app.gatolana.mobile.data.SgtVerificationStatus
@@ -97,6 +102,9 @@ import app.gatolana.mobile.ui.screens.WalletUiState
 import app.gatolana.mobile.ui.theme.SunlitPalette
 import app.gatolana.mobile.ui.theme.SunlitTheme
 import com.solanamobile.seekerconnect.compose.SeekerConnectDialogs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -136,11 +144,39 @@ class MainActivity : ComponentActivity() {
     }
 
     private var showLaunchOverlay by mutableStateOf(false)
+    private var isCustomTabSession by mutableStateOf(false)
+
+    private val backPressedCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            if (isCustomTabSession) {
+                val current = appViewModel.uiState.value
+                val hasOpenModal = current.isQrScannerOpen ||
+                    current.tokenSheet.isVisible ||
+                    current.scanSuspiciousSiteSheet != null ||
+                    !current.scanUnsupportedInputError.isNullOrBlank() ||
+                    current.browserState.suspiciousSiteSheet != null
+                if (hasOpenModal && appViewModel.navigateBack()) {
+                    return
+                }
+                if (current.currentDestination == AppDestination.BROWSER) {
+                    exitCustomTabSession()
+                    return
+                }
+            }
+            if (!appViewModel.navigateBack()) {
+                try {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                } finally {
+                    isEnabled = true
+                }
+            }
+        }
+    }
 
     private val requestDefaultBrowserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            appViewModel.refreshDefaultBrowserStatus(this)
-            appViewModel.refreshLinkReviewStatus(this)
+            refreshSystemStatusAsync()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -157,39 +193,57 @@ class MainActivity : ComponentActivity() {
             ),
         )
 
-        val hasExternalBrowserHandoff = hasExternalBrowserHandoff(intent)
+        val launchedFromHistory = isLaunchedFromHistory(intent)
+        val shouldHandleLaunchIntent = savedInstanceState == null && !launchedFromHistory
+        val hasExternalBrowserHandoff = shouldHandleLaunchIntent && hasExternalBrowserHandoff(intent)
+        val animatorDurationScale = LaunchIntroPolicy.readAnimatorDurationScale(this)
 
-        showLaunchOverlay = !hasExternalBrowserHandoff && LaunchIntroPolicy.shouldPlayLaunchIntro(
-            context = this,
-            intent = intent,
-            savedInstanceState = savedInstanceState,
-        )
+        showLaunchOverlay = !hasExternalBrowserHandoff &&
+            !launchedFromHistory &&
+            animatorDurationScale > 0f &&
+            animatorDurationScale <= 2f &&
+            LaunchIntroPolicy.shouldPlayLaunchIntro(
+                context = this,
+                intent = intent,
+                savedInstanceState = savedInstanceState,
+            )
 
-        onBackPressedDispatcher.addCallback(
-            this,
-            object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    if (!appViewModel.navigateBack()) {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                    }
-                }
-            },
-        )
+        onBackPressedDispatcher.addCallback(this, backPressedCallback)
 
-        appViewModel.refreshDefaultBrowserStatus(this)
-        appViewModel.refreshLinkReviewStatus(this)
-        appViewModel.refreshInstalledWallets(this)
-        handleIncomingIntent(intent)
+        if (shouldHandleLaunchIntent) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             SunlitTheme {
                 val state by appViewModel.uiState.collectAsStateWithLifecycle()
+                val hasActiveLinkOrSheet = !state.browserState.currentUrl.isNullOrBlank() ||
+                    state.tokenSheet.isVisible ||
+                    state.browserState.suspiciousSiteSheet != null ||
+                    state.scanSuspiciousSiteSheet != null
+
+                LaunchedEffect(showLaunchOverlay) {
+                    if (showLaunchOverlay) {
+                        delay(2_200L)
+                        showLaunchOverlay = false
+                    }
+                }
+                LaunchedEffect(hasActiveLinkOrSheet) {
+                    if (hasActiveLinkOrSheet && showLaunchOverlay) {
+                        showLaunchOverlay = false
+                    }
+                }
+
                 Box(modifier = Modifier.fillMaxSize()) {
                     GatolanaNavigationHost(
                         state = state,
                         browserFirewallController = appViewModel.browserFirewallController,
-                        onSelectDestination = appViewModel::navigateTo,
+                        onSelectDestination = { destination ->
+                            if (destination != AppDestination.BROWSER) {
+                                isCustomTabSession = false
+                            }
+                            appViewModel.navigateTo(destination)
+                        },
                         onNavigateBack = { appViewModel.navigateBack() },
                         onConnectWallet = { appViewModel.connectWallet(this@MainActivity) },
                         onSwitchWallet = { appViewModel.switchWallet(this@MainActivity) },
@@ -203,14 +257,14 @@ class MainActivity : ComponentActivity() {
                         onDismissTokenSheet = appViewModel::dismissTokenSheet,
                         onScanAgainFromTokenSheet = appViewModel::scanAgainFromTokenSheet,
                         onContinueTokenToWebsite = appViewModel::continueTokenToBrowserWebsite,
+                        onRetryTokenSheet = appViewModel::retryActiveTokenSheet,
                         onRequestDefaultBrowser = ::launchRequestDefaultBrowser,
-                        onRefreshDefaultBrowserStatus = {
-                            appViewModel.refreshDefaultBrowserStatus(this@MainActivity)
-                        },
+                        onRefreshDefaultBrowserStatus = ::refreshSystemStatusAsync,
                         onDismissDefaultBrowserBanner = appViewModel::dismissDefaultBrowserBanner,
                         onToggleDevnetTestMode = appViewModel::setDevnetTestModeEnabled,
                         onOpenAndroidLinkSettings = { appViewModel.openAndroidLinkSettings(this@MainActivity) },
                         onClearBanner = appViewModel::clearBanner,
+                        onDismissExposureError = appViewModel::clearWalletExposureError,
                         onSubmitGateInput = { raw -> appViewModel.handleGateInput(raw) },
                         onDismissScanSuspiciousSite = appViewModel::dismissScanSuspiciousSite,
                         onProceedScanSuspiciousSite = appViewModel::proceedScanSuspiciousSite,
@@ -229,7 +283,10 @@ class MainActivity : ComponentActivity() {
                         onOpenExternalUrl = ::openExternalUrl,
                         onClearHistory = appViewModel::clearHistory,
                         onNavigateBrowserUrl = appViewModel::navigateBrowserUrl,
-                        onBrowserGoHome = appViewModel::goBrowserHome,
+                        onBrowserGoHome = {
+                            isCustomTabSession = false
+                            appViewModel.goBrowserHome()
+                        },
                         onBrowserPageUrlChanged = appViewModel::onBrowserPageUrlChanged,
                         onBrowserPageFinished = appViewModel::onBrowserPageFinished,
                         onApproveBrowserRequest = { appViewModel.approvePendingBrowserRequest(this@MainActivity) },
@@ -246,33 +303,76 @@ class MainActivity : ComponentActivity() {
                         onRevokeDelegate = appViewModel::revokeDelegatedToken,
                         onDisconnectWebsite = appViewModel::disconnectConnectedWebsite,
                         onRefreshSgt = appViewModel::refreshSgtVerification,
+                        isCustomTabSession = isCustomTabSession,
+                        onCloseCustomTab = ::exitCustomTabSession,
                     )
-                    SeekerConnectDialogs(appViewModel.walletDialogs)
                     GatolanaLaunchOverlay(
-                        visible = showLaunchOverlay,
+                        visible = showLaunchOverlay && !hasActiveLinkOrSheet,
                         onFinished = { showLaunchOverlay = false },
                     )
+                    SeekerConnectDialogs(appViewModel.walletDialogs)
                 }
             }
         }
+
+        // Run RoleManager / PackageManager queries off the critical pre-setContent path
+        refreshSystemStatusAsync()
     }
 
     override fun onResume() {
         super.onResume()
-        appViewModel.refreshDefaultBrowserStatus(this)
-        appViewModel.refreshLinkReviewStatus(this)
-        appViewModel.refreshInstalledWallets(this)
+        backPressedCallback.isEnabled = true
+        refreshSystemStatusAsync()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        showLaunchOverlay = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        showLaunchOverlay = false
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        backPressedCallback.isEnabled = true
         showLaunchOverlay = false
         setIntent(intent)
         handleIncomingIntent(intent)
     }
 
+    private fun refreshSystemStatusAsync() {
+        val appContext = applicationContext
+        lifecycleScope.launch(Dispatchers.IO) {
+            appViewModel.refreshDefaultBrowserStatus(appContext)
+            appViewModel.refreshLinkReviewStatus(appContext)
+            appViewModel.refreshInstalledWallets(appContext)
+        }
+    }
+
+    private fun exitCustomTabSession() {
+        isCustomTabSession = false
+        appViewModel.goBrowserHome()
+        moveTaskToBack(true)
+    }
+
+    private fun isLaunchedFromHistory(incoming: Intent?): Boolean {
+        val flags = incoming?.flags ?: return false
+        return (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+    }
+
+    private fun clearConsumedIntent() {
+        setIntent(
+            Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+            },
+        )
+    }
+
     private fun hasExternalBrowserHandoff(incoming: Intent?): Boolean {
-        if (incoming == null) return false
+        if (incoming == null || isLaunchedFromHistory(incoming)) return false
         if (incoming.action == BrowserRouterActivity.ACTION_OPEN_BROWSER_URL) return true
         if (incoming.action == GateHandoffContract.ACTION_OPEN_FROM_GATE) return true
         val hasBrowserUrl = runCatching {
@@ -286,7 +386,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(incoming: Intent?) {
-        if (incoming == null) return
+        if (incoming == null || isLaunchedFromHistory(incoming)) return
+
         val browserUrl = runCatching {
             incoming.getStringExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL)
         }.getOrNull()
@@ -294,27 +395,97 @@ class MainActivity : ComponentActivity() {
             ?.takeIf { it.isNotEmpty() }
         if (browserUrl != null) {
             showLaunchOverlay = false
-            val approvedKey = runCatching {
-                incoming.getStringExtra(GateHandoffContract.EXTRA_APPROVED_DECISION_KEY)
+            val handoffNonce = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_APPROVED_HANDOFF_NONCE)
             }.getOrNull()
-            runCatching {
-                incoming.removeExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL)
-                incoming.removeExtra(GateHandoffContract.EXTRA_APPROVED_DECISION_KEY)
-            }
+            val approvedKey = GateHandoffContract.consumeApprovedDecisionKey(
+                nonce = handoffNonce,
+                url = browserUrl,
+            )
+            isCustomTabSession = runCatching {
+                incoming.getBooleanExtra(BrowserRouterActivity.EXTRA_IS_CUSTOM_TAB, false)
+            }.getOrDefault(false)
+            clearConsumedIntent()
             appViewModel.openBrowserUrlFromExternalRouter(
                 url = browserUrl,
                 approvedDecisionKey = approvedKey,
             )
             return
         }
+
+        if (incoming.action == GateHandoffContract.ACTION_OPEN_FROM_GATE) {
+            showLaunchOverlay = false
+            isCustomTabSession = false
+            val routeType = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_ROUTE_TYPE)
+            }.getOrNull()
+            val clusterWire = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_CLUSTER)
+            }.getOrNull()
+            val parsedCluster = when (clusterWire?.trim()?.lowercase()) {
+                "devnet" -> SolanaCluster.DEVNET
+                "mainnet-beta", "mainnet" -> SolanaCluster.MAINNET_BETA
+                else -> null
+            }
+            val originalUrl = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_ORIGINAL_URL)
+            }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val mint = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_MINT)
+            }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val multisigPda = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_MULTISIG_PDA)
+            }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val txIndex = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_TX_INDEX)
+            }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val payload = runCatching {
+                GateHandoffContract.extractIncomingPayload(incoming)
+            }.getOrNull()
+            val source = GateHandoffContract.extractInvocationSource(incoming).name
+            clearConsumedIntent()
+
+            when {
+                routeType == GateHandoffContract.ROUTE_TOKEN &&
+                    mint != null &&
+                    GateIntentParser.isValidSolanaPublicKey(mint) -> {
+                    val decisionKey = originalUrl?.let {
+                        UnifiedUrlRouter.route(it, GateInvocationSource.LINK_CLICK).decisionKey
+                    }
+                    appViewModel.inspectToken(
+                        mint = mint,
+                        cluster = parsedCluster ?: SolanaCluster.MAINNET_BETA,
+                        openSheet = true,
+                        originalUrl = originalUrl,
+                        source = source,
+                        decisionKey = decisionKey,
+                    )
+                }
+
+                routeType == GateHandoffContract.ROUTE_PROPOSAL &&
+                    multisigPda != null &&
+                    txIndex != null -> {
+                    appViewModel.openSquadsProposal(
+                        multisigPda = multisigPda,
+                        transactionIndex = txIndex,
+                        cluster = parsedCluster ?: SolanaCluster.DEVNET,
+                    )
+                }
+
+                payload != null -> {
+                    appViewModel.handleGateInput(payload, source = source)
+                }
+            }
+            return
+        }
+
         val payload = runCatching {
             GateHandoffContract.extractIncomingPayload(incoming)
         }.getOrNull() ?: return
         showLaunchOverlay = false
+        isCustomTabSession = false
         val source = GateHandoffContract.extractInvocationSource(incoming).name
-        runCatching {
-            incoming.removeExtra(GateHandoffContract.EXTRA_RAW_INPUT)
-        }
+        clearConsumedIntent()
         appViewModel.handleGateInput(payload, source = source)
     }
 
@@ -381,6 +552,7 @@ fun GatolanaNavigationHost(
     onDismissTokenSheet: () -> Unit = {},
     onScanAgainFromTokenSheet: () -> Unit = { onSetQrScannerOpen(true) },
     onContinueTokenToWebsite: (String?) -> Unit = {},
+    onRetryTokenSheet: (() -> Unit)? = null,
     onRequestDefaultBrowser: () -> Unit = {},
     onRefreshDefaultBrowserStatus: () -> Unit = {},
     onDismissDefaultBrowserBanner: () -> Unit = {},
@@ -407,12 +579,24 @@ fun GatolanaNavigationHost(
     onRevokeDelegate: (ExposedTokenRowUi) -> Unit = {},
     onDisconnectWebsite: (String) -> Unit = {},
     onRefreshSgt: () -> Unit = {},
+    onDismissExposureError: (() -> Unit)? = null,
+    isCustomTabSession: Boolean = false,
+    onCloseCustomTab: (() -> Unit)? = null,
 ) {
     val hideBottomBar = state.isQrScannerOpen ||
         state.currentDestination == AppDestination.SETTINGS ||
         state.currentDestination == AppDestination.DEMO_SCENARIOS ||
         state.currentDestination == AppDestination.TRANSACTION_REVIEW ||
         state.currentDestination == AppDestination.TECHNICAL_DETAILS
+
+    val isScanSurface = state.currentDestination == AppDestination.SCAN ||
+        state.currentDestination == AppDestination.HOME_SCAN
+    val hasHigherPriorityBrowserSheet = state.currentDestination == AppDestination.BROWSER && (
+        state.browserState.suspiciousSiteSheet != null ||
+            state.browserState.pendingConnectReview != null ||
+            state.browserState.pendingMessageReview != null ||
+            state.browserState.pendingTransactionImpact != null
+        )
 
     Scaffold(
         containerColor = SunlitPalette.Canvas,
@@ -436,36 +620,49 @@ fun GatolanaNavigationHost(
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
+            // Hoisted TokenResultSheet visible across all non-Scan destinations (ScanScreen
+            // renders its own TokenResultSheet with onScanAgain), mutually exclusive with
+            // higher-priority Browser firewall/security sheets and keyed per session to
+            // prevent SheetValue.Hidden stalls.
+            if (!isScanSurface && state.tokenSheet.isVisible && !hasHigherPriorityBrowserSheet) {
+                val sheet = state.tokenSheet
+                val targetMint = sheet.mint ?: sheet.tokenReview?.mint
+                key(sheet.sessionId, sheet.decisionKey, targetMint, sheet.originalUrl, sheet.cluster) {
+                    TokenResultSheet(
+                        isLoading = sheet.isLoading,
+                        mint = targetMint,
+                        cluster = sheet.cluster,
+                        tokenReview = sheet.tokenReview,
+                        error = sheet.error,
+                        originalUrl = sheet.originalUrl,
+                        onDismiss = onDismissTokenSheet,
+                        onScanAgain = null,
+                        onRetry = when {
+                            onRetryTokenSheet != null &&
+                                (!targetMint.isNullOrBlank() || !sheet.originalUrl.isNullOrBlank()) -> onRetryTokenSheet
+                            !targetMint.isNullOrBlank() -> {
+                                { onInspectToken(targetMint, sheet.cluster) }
+                            }
+                            else -> null
+                        },
+                        onOpenUrl = onOpenExternalUrl,
+                        onContinueToWebsite = sheet.originalUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                            { onContinueTokenToWebsite(url) }
+                        },
+                        onGoBack = onDismissTokenSheet,
+                        isNonMintAccount = sheet.isNonMintAccount,
+                        nonMintAccountInfo = sheet.toNonMintAccountInfo(),
+                    )
+                }
+            }
+
             when (state.currentDestination) {
                 AppDestination.BROWSER -> {
-                    if (state.tokenSheet.isVisible) {
-                        val sheet = state.tokenSheet
-                        val targetMint = sheet.mint ?: sheet.tokenReview?.mint
-                        TokenResultSheet(
-                            isLoading = sheet.isLoading,
-                            mint = targetMint,
-                            cluster = sheet.cluster,
-                            tokenReview = sheet.tokenReview,
-                            error = sheet.error,
-                            originalUrl = sheet.originalUrl,
-                            onDismiss = onDismissTokenSheet,
-                            onScanAgain = null,
-                            onRetry = targetMint?.takeIf { it.isNotBlank() }?.let { retryMint ->
-                                { onInspectToken(retryMint, sheet.cluster) }
-                            },
-                            onOpenUrl = onOpenExternalUrl,
-                            onContinueToWebsite = sheet.originalUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                                { onContinueTokenToWebsite(url) }
-                            },
-                            onGoBack = onDismissTokenSheet,
-                            isNonMintAccount = sheet.isNonMintAccount,
-                            nonMintAccountInfo = sheet.toNonMintAccountInfo(),
-                        )
-                    }
-
                     Column(modifier = Modifier.fillMaxSize()) {
                         GatolanaBrandHeaderBar(
                             onOpenSettings = { onSelectDestination(AppDestination.SETTINGS) },
+                            showCloseCustomTab = isCustomTabSession && !state.browserState.currentUrl.isNullOrBlank(),
+                            onCloseCustomTab = onCloseCustomTab,
                         )
                         if (state.browserState.currentUrl.isNullOrBlank() &&
                             !state.isDefaultBrowser &&
@@ -614,6 +811,8 @@ fun GatolanaNavigationHost(
                         },
                         onDismissBanner = onClearBanner,
                         onOpenUrl = onOpenExternalUrl,
+                        onDismissExposureError = onDismissExposureError ?: onClearBanner,
+                        onDismissDemoError = onClearBanner,
                     )
                 }
 
@@ -696,6 +895,8 @@ fun GatolanaNavigationHost(
 @Composable
 private fun GatolanaBrandHeaderBar(
     onOpenSettings: () -> Unit,
+    showCloseCustomTab: Boolean = false,
+    onCloseCustomTab: (() -> Unit)? = null,
 ) {
     Surface(
         color = SunlitPalette.Surface,
@@ -714,6 +915,19 @@ private fun GatolanaBrandHeaderBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
+                    if (showCloseCustomTab && onCloseCustomTab != null) {
+                        IconButton(
+                            onClick = onCloseCustomTab,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close tab",
+                                tint = SunlitPalette.TextPrimary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                     GatolanaSymbolCanvas(
                         modifier = Modifier.size(24.dp),
                         contentDescription = "Gatolana",
@@ -778,15 +992,17 @@ private fun DefaultBrowserCompactStrip(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onSetDefaultBrowser)
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                    .padding(start = 16.dp, end = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(onClick = onSetDefaultBrowser)
+                        .padding(vertical = 11.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Language,
@@ -806,13 +1022,13 @@ private fun DefaultBrowserCompactStrip(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(24.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Dismiss",
                         tint = SunlitPalette.Action,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

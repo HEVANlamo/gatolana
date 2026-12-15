@@ -7,22 +7,37 @@ plugins {
 fun escapeBuildConfigString(value: String): String =
     value.replace("\\", "\\\\").replace("\"", "\\\"")
 
-val workerBaseUrl = (project.findProperty("GATOLANA_WORKER_BASE_URL") as String?)
-    ?.takeIf { it.isNotBlank() }
-    ?: System.getenv("GATOLANA_WORKER_BASE_URL")?.takeIf { it.isNotBlank() }
-    ?: "https://gatolana-worker.hiehie3829.workers.dev"
+fun resolvePropOrEnv(key: String, default: String): String =
+    (project.findProperty(key) as String?)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(key)?.takeIf { it.isNotBlank() }
+        ?: default
 
-val devnetRpcUrl = (project.findProperty("GATOLANA_DEVNET_RPC_URL") as String?)
-    ?.takeIf { it.isNotBlank() }
-    ?: "https://api.devnet.solana.com"
+fun normalizeRpcUrlList(raw: String): String =
+    raw.split(',')
+        .map { it.trim().trimEnd('/') }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .joinToString(",")
 
-val mainnetRpcUrl = (project.findProperty("GATOLANA_MAINNET_RPC_URL") as String?)
-    ?.takeIf { it.isNotBlank() }
-    ?: "https://api.mainnet-beta.solana.com"
+val workerBaseUrl = resolvePropOrEnv(
+    key = "GATOLANA_WORKER_BASE_URL",
+    default = "https://gatolana-worker.hiehie3829.workers.dev",
+)
 
-val dappIdentityUri = (project.findProperty("GATOLANA_IDENTITY_URI") as String?)
-    ?.takeIf { it.isNotBlank() }
-    ?: workerBaseUrl
+val devnetRpcUrl = resolvePropOrEnv(
+    key = "GATOLANA_DEVNET_RPC_URL",
+    default = "https://api.devnet.solana.com,https://devnet.rpcpool.com",
+)
+
+val mainnetRpcUrl = resolvePropOrEnv(
+    key = "GATOLANA_MAINNET_RPC_URL",
+    default = "https://api.mainnet-beta.solana.com,https://api.mainnet.solana.com,https://solana-rpc.publicnode.com",
+)
+
+val dappIdentityUri = resolvePropOrEnv(
+    key = "GATOLANA_IDENTITY_URI",
+    default = workerBaseUrl,
+)
 
 val enableAbiSplits = (project.findProperty("enableAbiSplits") as String?)
     ?.toBooleanStrictOrNull()
@@ -76,10 +91,10 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val escapedWorkerUrl = escapeBuildConfigString(workerBaseUrl.trimEnd('/'))
-        val escapedDevnetRpc = escapeBuildConfigString(devnetRpcUrl.trimEnd('/'))
-        val escapedMainnetRpc = escapeBuildConfigString(mainnetRpcUrl.trimEnd('/'))
-        val escapedIdentityUri = escapeBuildConfigString(dappIdentityUri.trimEnd('/'))
+        val escapedWorkerUrl = escapeBuildConfigString(workerBaseUrl.trim().trimEnd('/'))
+        val escapedDevnetRpc = escapeBuildConfigString(normalizeRpcUrlList(devnetRpcUrl))
+        val escapedMainnetRpc = escapeBuildConfigString(normalizeRpcUrlList(mainnetRpcUrl))
+        val escapedIdentityUri = escapeBuildConfigString(dappIdentityUri.trim().trimEnd('/'))
 
         buildConfigField("String", "GATOLANA_WORKER_BASE_URL", "\"$escapedWorkerUrl\"")
         buildConfigField("String", "WORKER_BASE_URL", "\"$escapedWorkerUrl\"")

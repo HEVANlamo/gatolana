@@ -138,6 +138,20 @@ object LocalDomainAnalyzer {
     )
 
     /**
+     * Legitimate Solana ecosystem domains that should not trigger brand/typosquat warnings
+     * (kept separate from [KNOWN_WEB3_DOMAINS] to preserve the exact 15-domain dApp taxonomy).
+     */
+    private val LEGITIMATE_ECOSYSTEM_DOMAINS: Set<String> = setOf(
+        "solana.com",
+        "solana.fm",
+        "solanabeach.io",
+        "solanamobile.com",
+        "phantom.app",
+        "solflare.com",
+        "magiceden.io",
+    )
+
+    /**
      * Built-in controlled blocklist entries (RFC 2606 non-routable demo fixtures + local blocklist).
      * Additional entries can be supplied via [analyze] without modifying code.
      */
@@ -254,10 +268,16 @@ object LocalDomainAnalyzer {
     )
 
     private val MULTIPART_PUBLIC_SUFFIXES: Set<String> = setOf(
-        "co.uk", "org.uk", "ac.uk", "gov.uk",
-        "com.au", "net.au", "org.au",
-        "co.jp", "ne.jp", "or.jp",
-        "com.br", "com.sg", "com.vn",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "net.uk",
+        "com.au", "net.au", "org.au", "gov.au", "edu.au",
+        "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
+        "co.kr", "or.kr", "go.kr", "ne.kr",
+        "co.nz", "org.nz", "net.nz", "govt.nz",
+        "co.in", "org.in", "net.in", "gov.in",
+        "co.za", "org.za", "co.id", "co.th", "co.il",
+        "com.br", "com.sg", "com.vn", "com.cn", "com.hk", "com.tw",
+        "com.mx", "com.ar", "com.tr", "com.my", "com.ph", "com.ng",
+        "com.ua", "com.pl", "com.co", "com.pe", "com.eg", "com.sa",
     )
 
     private val CONFUSABLE_CHAR_MAP: Map<Char, Char> = mapOf(
@@ -306,6 +326,10 @@ object LocalDomainAnalyzer {
     )
 
     private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val SCHEME_HIERARCHICAL_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""")
+    private val RFC3986_SCHEME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:""")
+    private val HOST_PORT_PREFIX_REGEX = Regex("""^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+):\d+(?:[/\\?#]|$)""")
+    private val NETWORK_HOST_SCHEMES: Set<String> = setOf("http", "https", "ftp", "ftps", "ws", "wss")
 
     private data class ParsedUrlParts(
         val rawInput: String,
@@ -422,8 +446,12 @@ object LocalDomainAnalyzer {
             )
         }
 
-        // 4. Regular Web2 quiet pass-through (never spam YouTube, Facebook, news, etc.)
-        if (!hasUserInfoObfuscation && findMatchingDomain(asciiHost, WEB2_QUIET_DOMAINS) != null) {
+        // 4. Regular Web2 & legitimate ecosystem quiet pass-through (never spam YouTube, Facebook, news, solana.fm, etc.)
+        if (!hasUserInfoObfuscation && (
+                findMatchingDomain(asciiHost, WEB2_QUIET_DOMAINS) != null ||
+                    findMatchingDomain(asciiHost, LEGITIMATE_ECOSYSTEM_DOMAINS) != null
+                )
+        ) {
             return DomainAnalysisResult(
                 inputUrl = urlOrHost,
                 normalizedHost = asciiHost,
@@ -548,8 +576,23 @@ object LocalDomainAnalyzer {
         }
 
         // 5d. Path lure cues (computed before brand check as multi-signal context; scored only with other cues)
-        val lowerPath = parts.rawPath.lowercase()
-        val pathHits = DECEPTIVE_PATH_KEYWORDS.filter { lowerPath.contains("/$it") || lowerPath.contains(it) }
+        // Match against tokenized path segments so benign words like "/disclaimer" never trigger "claim".
+        val normalizedPathSegments = parts.pathSegments
+            .map { decodeUrlSegment(it).lowercase().replace('_', '-') }
+            .filter { it.isNotEmpty() }
+        val pathTokens = normalizedPathSegments
+            .flatMap { it.split('-') }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val pathHits = DECEPTIVE_PATH_KEYWORDS.filter { kw ->
+            if (kw.contains('-')) {
+                normalizedPathSegments.any { seg ->
+                    seg == kw || seg.startsWith("$kw-") || seg.endsWith("-$kw") || seg.contains("-$kw-")
+                }
+            } else {
+                kw in pathTokens
+            }
+        }
         val distinctPathConceptCount = pathHits
             .map { if (it == "rewards") "reward" else it }
             .distinct()
@@ -680,11 +723,14 @@ object LocalDomainAnalyzer {
     ): BrandMatch? {
         val registrableDomain = extractRegistrableDomain(asciiHost)
         val registrableLabel = registrableDomain.substringBefore('.')
-        val leetNormalizedRegistrable = normalizeLeet(registrableDomain)
+        val registrableTld = registrableDomain.substringAfter('.', missingDelimiterValue = "")
         val leetNormalizedLabel = normalizeLeet(registrableLabel)
-        val compactHostPrefix = asciiHost.substringBeforeLast('.').replace("-", "").replace(".", "")
+        val compactHostPrefix = stripPublicSuffix(asciiHost).replace("-", "").replace(".", "")
 
-        // 1. Check direct Levenshtein typosquat against full registrable domain or main label
+        // 1. Check label-level Damerau-Levenshtein typosquat against canonical brand primary labels.
+        //    Comparing primary labels (rather than full registrable domains including TLD) prevents
+        //    TLD-only differences (e.g. solana.fm vs solana.com) and unrelated short domains
+        //    (gm.ai, gen.ai, ora.so, cup.ag, jump.fun) from firing false positives.
         for (brand in BRAND_SIGNATURES) {
             val canonical = brand.canonicalDomain
             if (asciiHost == canonical || asciiHost.endsWith(".$canonical")) {
@@ -692,32 +738,60 @@ object LocalDomainAnalyzer {
             }
             val canonicalReg = extractRegistrableDomain(canonical)
             val canonicalLabel = brand.primaryLabel
+            val canonicalTld = canonicalReg.substringAfter('.', missingDelimiterValue = "")
+            val sameTld = registrableTld.isNotEmpty() && registrableTld == canonicalTld
 
-            // Full registrable domain typosquat (e.g. jupp.ag vs jup.ag, rayduim.io vs raydium.io, solscam.io vs solscan.io)
-            val fullDist = levenshteinDistance(leetNormalizedRegistrable, canonicalReg)
-            val maxFullDist = if (canonicalReg.length <= 6) 1 else 2
-            if (fullDist in 1..maxFullDist && asciiHost != canonical) {
-                // Guard against unrelated short 3-letter words like cup.ag vs jup.ag when TLD also differs
-                val sameTld = registrableDomain.substringAfter('.') == canonicalReg.substringAfter('.')
-                if (sameTld || canonicalLabel.length >= 5) {
-                    return BrandMatch(
-                        canonicalDomain = canonical,
-                        code = "TYPOSQUAT_DOMAIN",
-                        scoreImpact = 55,
-                    )
-                }
+            // Exact same primary label on another TLD is handled in step 2 (brand token check)
+            if (leetNormalizedLabel == canonicalLabel) {
+                continue
             }
 
-            // Label-level typosquat on distinctive brand names (length >= 5, e.g. rayduim, dexscrenner, solscam, kamnio)
-            if (canonicalLabel.length >= 5 && !brand.requiresContextForShortAlias) {
-                val labelDist = levenshteinDistance(leetNormalizedLabel, canonicalLabel)
-                val maxLabelDist = if (canonicalLabel.length >= 7) 2 else 1
-                if (labelDist in 1..maxLabelDist) {
-                    return BrandMatch(
-                        canonicalDomain = canonical,
-                        code = "TYPOSQUAT_LABEL",
-                        scoreImpact = 55,
-                    )
+            val labelDist = damerauLevenshteinDistance(leetNormalizedLabel, canonicalLabel)
+            when {
+                // Short labels (<= 4 chars: jup, pump, orca, gmgn)
+                canonicalLabel.length <= 4 -> {
+                    if (labelDist == 1 && sameTld && registrableLabel.length >= 3) {
+                        val isHighConfidenceTypo = isAdjacentTransposition(leetNormalizedLabel, canonicalLabel) ||
+                            isDoubledCharTypo(leetNormalizedLabel, canonicalLabel)
+                        if (isHighConfidenceTypo) {
+                            return BrandMatch(
+                                canonicalDomain = canonical,
+                                code = "TYPOSQUAT_DOMAIN",
+                                scoreImpact = 55,
+                            )
+                        } else if (hasDeceptiveContext) {
+                            return BrandMatch(
+                                canonicalDomain = canonical,
+                                code = "TYPOSQUAT_DOMAIN",
+                                scoreImpact = 35,
+                            )
+                        }
+                    }
+                }
+
+                // Medium distinctive labels (5..8 chars: raydium, solscan, birdeye, meteora, kamino, phantom, rugcheck, solflare)
+                canonicalLabel.length in 5..8 -> {
+                    if (!brand.requiresContextForShortAlias && labelDist == 1) {
+                        val isTransposition = isAdjacentTransposition(leetNormalizedLabel, canonicalLabel)
+                        val score = if (sameTld || hasDeceptiveContext || isTransposition) 55 else 35
+                        return BrandMatch(
+                            canonicalDomain = canonical,
+                            code = if (sameTld) "TYPOSQUAT_DOMAIN" else "TYPOSQUAT_LABEL",
+                            scoreImpact = score,
+                        )
+                    }
+                }
+
+                // Long distinctive labels (>= 9 chars: dexscreener, geckoterminal, tinyastro, magiceden, solanamobile)
+                else -> {
+                    if (!brand.requiresContextForShortAlias && labelDist in 1..2) {
+                        val score = if (labelDist == 1 || sameTld || hasDeceptiveContext) 55 else 35
+                        return BrandMatch(
+                            canonicalDomain = canonical,
+                            code = if (sameTld) "TYPOSQUAT_DOMAIN" else "TYPOSQUAT_LABEL",
+                            scoreImpact = score,
+                        )
+                    }
                 }
             }
         }
@@ -998,9 +1072,15 @@ object LocalDomainAnalyzer {
         val trimmed = rawInput?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
 
-        val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+        val candidate = when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            SCHEME_HIERARCHICAL_REGEX.containsMatchIn(trimmed) -> trimmed
+            RFC3986_SCHEME_REGEX.containsMatchIn(trimmed) && !HOST_PORT_PREFIX_REGEX.containsMatchIn(trimmed) ->
+                return null
+            else -> "https://$trimmed"
+        }
         val scheme = candidate.substringBefore("://").lowercase()
-        if (scheme != "http" && scheme != "https") return null
+        if (scheme !in NETWORK_HOST_SCHEMES) return null
 
         val withoutScheme = candidate.substringAfter("://")
         val withoutFragment = withoutScheme.substringBefore('#')
@@ -1008,30 +1088,51 @@ object LocalDomainAnalyzer {
         val authorityAndPath = if (queryIdx >= 0) withoutFragment.substring(0, queryIdx) else withoutFragment
         val rawQuery = if (queryIdx >= 0) withoutFragment.substring(queryIdx + 1) else null
 
-        val slashIdx = authorityAndPath.indexOf('/')
+        // Treat both '/' and '\' as authority/path delimiters per WHATWG URL / Chromium WebView rules
+        val slashIdx = authorityAndPath.indexOfFirst { it == '/' || it == '\\' }
         val rawAuthority = if (slashIdx >= 0) authorityAndPath.substring(0, slashIdx) else authorityAndPath
-        val rawPath = if (slashIdx >= 0) authorityAndPath.substring(slashIdx) else ""
+        val rawPath = if (slashIdx >= 0) {
+            authorityAndPath.substring(slashIdx).replace('\\', '/')
+        } else {
+            ""
+        }
 
         val atIdx = rawAuthority.lastIndexOf('@')
         val userInfo = if (atIdx >= 0) rawAuthority.substring(0, atIdx).takeIf { it.isNotEmpty() } else null
         val hostPort = if (atIdx >= 0) rawAuthority.substring(atIdx + 1) else rawAuthority
 
-        val rawHost = hostPort
-            .removePrefix("[")
-            .substringBefore(']')
-            .substringBefore(':')
-            .trim()
-            .trimEnd('.')
-            .lowercase()
+        val rawHost = if (hostPort.startsWith("[")) {
+            val closingIdx = hostPort.indexOf(']')
+            if (closingIdx > 1) {
+                hostPort.substring(1, closingIdx).trim().lowercase()
+            } else {
+                ""
+            }
+        } else {
+            hostPort
+                .substringBefore(':')
+                .trim()
+                .trimEnd('.')
+                .lowercase()
+        }
 
         if (rawHost.isEmpty() || rawHost.any { it.isWhitespace() }) return null
 
-        val asciiHost = runCatching { IDN.toASCII(rawHost, IDN.ALLOW_UNASSIGNED).lowercase() }
-            .getOrDefault(rawHost)
-            .trimEnd('.')
-        val unicodeHost = runCatching { IDN.toUnicode(asciiHost).lowercase() }
-            .getOrDefault(rawHost)
-            .trimEnd('.')
+        val isIpv6Literal = hostPort.startsWith("[") && rawHost.contains(':')
+        val asciiHost = if (isIpv6Literal) {
+            rawHost
+        } else {
+            runCatching { IDN.toASCII(rawHost, IDN.ALLOW_UNASSIGNED).lowercase() }
+                .getOrDefault(rawHost)
+                .trimEnd('.')
+        }
+        val unicodeHost = if (isIpv6Literal) {
+            rawHost
+        } else {
+            runCatching { IDN.toUnicode(asciiHost).lowercase() }
+                .getOrDefault(rawHost)
+                .trimEnd('.')
+        }
 
         val uriPathSegments = runCatching { URI(candidate).rawPath }
             .getOrNull()
@@ -1055,8 +1156,20 @@ object LocalDomainAnalyzer {
 
     private fun normalizeHostToken(host: String): String {
         val cleaned = host.trim().lowercase().removePrefix("https://").removePrefix("http://")
-            .substringBefore('/').substringBefore(':').trimEnd('.')
+            .substringBefore('/').substringBefore('\\').substringBefore(':').trimEnd('.')
         return runCatching { IDN.toASCII(cleaned, IDN.ALLOW_UNASSIGNED).lowercase() }.getOrDefault(cleaned)
+    }
+
+    private fun stripPublicSuffix(asciiHost: String): String {
+        val labels = asciiHost.split('.').filter { it.isNotBlank() }
+        if (labels.size <= 1) return asciiHost
+        if (labels.size >= 3) {
+            val lastTwo = "${labels[labels.size - 2]}.${labels[labels.size - 1]}"
+            if (lastTwo in MULTIPART_PUBLIC_SUFFIXES) {
+                return labels.dropLast(2).joinToString(".")
+            }
+        }
+        return labels.dropLast(1).joinToString(".")
     }
 
     private fun extractRegistrableDomain(asciiHost: String): String {
@@ -1071,8 +1184,8 @@ object LocalDomainAnalyzer {
     }
 
     private fun extractHostTokens(asciiHost: String): List<String> {
-        val withoutTld = if (asciiHost.contains('.')) asciiHost.substringBeforeLast('.') else asciiHost
-        return withoutTld
+        val withoutPublicSuffix = stripPublicSuffix(asciiHost)
+        return withoutPublicSuffix
             .split('.', '-', '_')
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
@@ -1112,6 +1225,71 @@ object LocalDomainAnalyzer {
             }
         }
         return result
+    }
+
+    private fun isAdjacentTransposition(a: String, b: String): Boolean {
+        if (a.length != b.length || a.length < 2) return false
+        var firstDiff = -1
+        for (i in a.indices) {
+            if (a[i] != b[i]) {
+                if (firstDiff == -1) {
+                    firstDiff = i
+                } else if (i == firstDiff + 1 && a[firstDiff] == b[i] && a[i] == b[firstDiff]) {
+                    // Check remaining characters all match
+                    return a.substring(i + 1) == b.substring(i + 1)
+                } else {
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isDoubledCharTypo(candidate: String, canonical: String): Boolean {
+        if (candidate.length != canonical.length + 1) return false
+        var i = 0
+        var j = 0
+        var inserted = false
+        while (i < candidate.length && j < canonical.length) {
+            if (candidate[i] == canonical[j]) {
+                i++
+                j++
+            } else if (!inserted && i > 0 && candidate[i] == candidate[i - 1]) {
+                inserted = true
+                i++
+            } else {
+                return false
+            }
+        }
+        if (j == canonical.length && i == candidate.length - 1 && !inserted) {
+            return candidate[i] == candidate[i - 1]
+        }
+        return inserted && i == candidate.length && j == canonical.length
+    }
+
+    internal fun damerauLevenshteinDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+
+        val d = Array(a.length + 1) { IntArray(b.length + 1) }
+        for (i in 0..a.length) d[i][0] = i
+        for (j in 0..b.length) d[0][j] = j
+
+        for (i in 1..a.length) {
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                var best = min(
+                    min(d[i - 1][j] + 1, d[i][j - 1] + 1),
+                    d[i - 1][j - 1] + cost,
+                )
+                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                    best = min(best, d[i - 2][j - 2] + cost)
+                }
+                d[i][j] = best
+            }
+        }
+        return d[a.length][b.length]
     }
 
     internal fun levenshteinDistance(a: String, b: String): Int {

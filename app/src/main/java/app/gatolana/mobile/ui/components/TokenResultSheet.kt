@@ -1,6 +1,5 @@
 package app.gatolana.mobile.ui.components
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -16,12 +15,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,11 +47,14 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +72,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.SecureFlagPolicy
 import app.gatolana.mobile.browser.TokenIdentityMismatchCard
 import app.gatolana.mobile.browser.TokenIdentityMismatchInfo
 import app.gatolana.mobile.data.GatolanaContract
@@ -76,6 +82,7 @@ import app.gatolana.mobile.data.TokenReviewResponse
 import app.gatolana.mobile.security.FakeTokenDetector
 import app.gatolana.mobile.ui.theme.SunlitMonoStyle
 import app.gatolana.mobile.ui.theme.SunlitPalette
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private val SecondaryButtonContainer = Color(0xFFF3F4F6)
@@ -157,17 +164,63 @@ fun TokenResultSheet(
     val hasContinueAction = onContinueToWebsite != null || (hasOriginalUrl && onScanAgain == null)
     val isLinkMode = hasContinueAction || (onGoBack != null && onScanAgain == null)
 
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentOnBack by rememberUpdatedState(onGoBack ?: onDismiss)
-    val handleBack = remember { { currentOnBack() } }
+    val currentOnContinue by rememberUpdatedState(onContinueToWebsite)
+    val currentOnScanAgain by rememberUpdatedState(onScanAgain)
+    val currentOnRetry by rememberUpdatedState(onRetry)
+    val currentOnOpenUrl by rememberUpdatedState(onOpenUrl)
+
+    var actionDispatched by remember { mutableStateOf(false) }
+    var hasEverShown by remember { mutableStateOf(false) }
+
+    val dispatchOnce: (() -> Unit) -> Unit = { action ->
+        if (!actionDispatched) {
+            actionDispatched = true
+            action()
+        }
+    }
+    val handleBack: () -> Unit = {
+        dispatchOnce { currentOnBack() }
+    }
+
+    // Track initial presentation so we only recover if the sheet is reused while Hidden
+    LaunchedEffect(sheetState.isVisible) {
+        if (sheetState.isVisible) {
+            hasEverShown = true
+        }
+    }
+
+    // Recover from same-frame sheet replacement or Retry while sheetState was Hidden
+    LaunchedEffect(originalUrl, isLoading) {
+        if (isLoading) {
+            actionDispatched = false
+        }
+        if (hasEverShown && !actionDispatched && !sheetState.isVisible && sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
+
+    // Safety release if a caller unexpectedly keeps the sheet mounted after an exit callback
+    LaunchedEffect(actionDispatched) {
+        if (actionDispatched) {
+            delay(600L)
+            actionDispatched = false
+        }
+    }
 
     var copiedAddress by remember(effectiveAddress) { mutableStateOf(false) }
     var technicalExpanded by remember(effectiveAddress) { mutableStateOf(false) }
 
-    BackHandler(enabled = true, onBack = handleBack)
-
     ModalBottomSheet(
         onDismissRequest = handleBack,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
+        properties = ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.Inherit,
+            shouldDismissOnBackPress = true,
+            shouldDismissOnClickOutside = true,
+        ),
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -179,12 +232,11 @@ fun TokenResultSheet(
             )
         },
     ) {
-        BackHandler(enabled = true, onBack = handleBack)
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -288,7 +340,7 @@ fun TokenResultSheet(
                                         context,
                                         uriHandler,
                                         solanaExplorerAddressUrl(effectiveAddress, effectiveCluster),
-                                        onOpenUrl,
+                                        currentOnOpenUrl,
                                     )
                                 }
                             },
@@ -313,14 +365,14 @@ fun TokenResultSheet(
                                 val targetUrl = tokenReview.attribution.url.ifBlank {
                                     GatolanaContract.COINGECKO_ATTRIBUTION_URL
                                 }
-                                openExternalUrlSafely(context, uriHandler, targetUrl, onOpenUrl)
+                                openExternalUrlSafely(context, uriHandler, targetUrl, currentOnOpenUrl)
                             },
                             onOpenExplorer = {
                                 openExternalUrlSafely(
                                     context,
                                     uriHandler,
                                     solanaExplorerAddressUrl(tokenReview.mint, tokenReview.cluster),
-                                    onOpenUrl,
+                                    currentOnOpenUrl,
                                 )
                             },
                         )
@@ -358,7 +410,10 @@ fun TokenResultSheet(
                         }
                         if (onRetry != null) {
                             OutlinedButton(
-                                onClick = onRetry,
+                                onClick = {
+                                    actionDispatched = false
+                                    currentOnRetry?.invoke()
+                                },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
@@ -387,7 +442,10 @@ fun TokenResultSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            openExternalUrlSafely(context, uriHandler, originalUrl, onOpenUrl)
+                            dispatchOnce {
+                                openExternalUrlSafely(context, uriHandler, originalUrl, currentOnOpenUrl)
+                                currentOnDismiss()
+                            }
                         }
                         .padding(vertical = 2.dp),
                     horizontalArrangement = Arrangement.End,
@@ -440,11 +498,14 @@ fun TokenResultSheet(
                     if (hasContinueAction) {
                         Button(
                             onClick = {
-                                if (onContinueToWebsite != null) {
-                                    onContinueToWebsite()
-                                } else if (!originalUrl.isNullOrBlank()) {
-                                    openExternalUrlSafely(context, uriHandler, originalUrl, onOpenUrl)
-                                    onDismiss()
+                                dispatchOnce {
+                                    val continueCb = currentOnContinue
+                                    if (continueCb != null) {
+                                        continueCb()
+                                    } else if (!originalUrl.isNullOrBlank()) {
+                                        openExternalUrlSafely(context, uriHandler, originalUrl, currentOnOpenUrl)
+                                        currentOnDismiss()
+                                    }
                                 }
                             },
                             enabled = true,
@@ -474,7 +535,8 @@ fun TokenResultSheet(
                 ) {
                     if (onScanAgain != null) {
                         Button(
-                            onClick = onScanAgain,
+                            onClick = { dispatchOnce { currentOnScanAgain?.invoke() } },
+                            enabled = true,
                             modifier = Modifier.weight(1.2f),
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(vertical = 12.dp),
@@ -500,7 +562,8 @@ fun TokenResultSheet(
                     }
 
                     OutlinedButton(
-                        onClick = onDismiss,
+                        onClick = handleBack,
+                        enabled = true,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(vertical = 12.dp),
@@ -697,7 +760,12 @@ private fun TokenSheetSkeleton() {
     )
     val alphaProvider = remember(shimmerAlpha) { { shimmerAlpha.value } }
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 220.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Text(
             text = "Loading on-chain details…",
             style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),

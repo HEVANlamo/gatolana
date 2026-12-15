@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.verify.domain.DomainVerificationManager
 import android.content.pm.verify.domain.DomainVerificationUserState
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -54,6 +56,7 @@ import app.gatolana.mobile.wallet.WalletRegistry
 import app.gatolana.mobile.wallet.WalletSessionState
 import com.funkatronics.encoders.Base58
 import com.solanamobile.seekerconnect.compose.SeekerConnectDialogState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,11 +70,12 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.math.BigDecimal
 import java.math.RoundingMode
-import java.net.URI
 import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 enum class AppDestination {
@@ -134,6 +138,7 @@ data class AppUiState(
     val saveBrowsingHistory: Boolean = true,
     val recentBrowsingUrls: List<String> = emptyList(),
     val browserState: ProtectedBrowserUiState = ProtectedBrowserUiState(),
+    val browserNavigationNonce: Long = 0L,
     val walletExposure: WalletExposureUiState = WalletExposureUiState(),
     val isQrScannerOpen: Boolean = false,
     val inputBannerMessage: String? = null,
@@ -205,17 +210,49 @@ class AppViewModel(
     )
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
+    private data class BrowserNavTracker(
+        val navigationEpoch: Long = 0L,
+        val navigationEpochAtMs: Long = 0L,
+        val pendingOutgoingUrl: String? = null,
+        val pendingTargetUrl: String? = null,
+        val pendingTargetConfirmedStarted: Boolean = false,
+        val hasCommittedCurrentPage: Boolean = false,
+        val returnedHomeFromBrowser: Boolean = false,
+        val allowedSuspiciousHost: String? = null,
+        val pendingProceedSuspiciousUrl: String? = null,
+        val pendingProceedScanSuspiciousUrl: String? = null,
+        val pendingTokenContinueUrl: String? = null,
+        val approvedTokenDecisionKeys: Set<String> = emptySet(),
+        val approvedDecisionCommitted: Boolean = false,
+        val lastDismissedDecisionKey: String? = null,
+        val lastDismissedAtMs: Long = 0L,
+        val lastRecordedHistoryUrl: String? = null,
+    )
+
     private var demoPollJob: Job? = null
     private var tokenInspectJob: Job? = null
     private val tokenInspectGeneration = AtomicLong(0L)
+    private val tokenSheetSessionCounter = AtomicLong(0L)
     private var exposureScanJob: Job? = null
+    private val exposureScanGeneration = AtomicLong(0L)
+    private var sgtVerifyJob: Job? = null
+    private val sgtVerifyGeneration = AtomicLong(0L)
     private var browserImpactJob: Job? = null
+    private val browserNavLock = Any()
+    private var navTracker = BrowserNavTracker()
+    @Volatile
     private var lastExposureScanKey: Pair<String, SolanaCluster>? = null
-    private var pendingProceedSuspiciousUrl: String? = null
-    private var pendingProceedScanSuspiciousUrl: String? = null
-    private var allowedSuspiciousUrlOnce: String? = null
-    private var approvedTokenDecisionKey: String? = null
-    private var pendingTokenContinueUrl: String? = null
+    @Volatile
+    private var pendingExposureScanKey: Pair<String, SolanaCluster>? = null
+    private val lastExposureNetworkFailureAtMs = ConcurrentHashMap<Pair<String, SolanaCluster>, Long>()
+    @Volatile
+    private var lastSgtWalletAddress: String? = null
+    @Volatile
+    private var dismissedWalletErrorMessage: String? = null
+    @Volatile
+    private var dismissedControllerErrorMessage: String? = null
+    @Volatile
+    private var dismissedControllerEventMessage: String? = null
     private var lastRequestedVoteAction: Pair<VoteAction, Boolean>? = null
 
     init {
@@ -223,36 +260,66 @@ class AppViewModel(
         walletManager.walletState
             .onEach { wallet ->
                 browserFirewallController.syncWalletSession()
-                val connectedAddr = wallet.connectedAddress?.takeIf { it.isNotBlank() }
+                if (wallet.isConnecting || wallet.lastError.isNullOrBlank()) {
+                    dismissedWalletErrorMessage = null
+                }
+                val effectiveWallet = if (!wallet.lastError.isNullOrBlank() &&
+                    wallet.lastError == dismissedWalletErrorMessage
+                ) {
+                    wallet.copy(lastError = null)
+                } else {
+                    wallet
+                }
+                val connectedAddr = effectiveWallet.connectedAddress?.takeIf { it.isNotBlank() }
                 _uiState.update { current ->
+                    val prevAddr = current.wallet.connectedAddress?.takeIf { it.isNotBlank() }
+                    val prevCluster = current.wallet.activeCluster
+                    val walletIdentityChanged = prevAddr != connectedAddr ||
+                        prevCluster != effectiveWallet.activeCluster
+                    val nextExposure = when {
+                        connectedAddr == null -> WalletExposureUiState(
+                            isWalletConnected = false,
+                            cluster = effectiveWallet.activeCluster,
+                        )
+                        walletIdentityChanged -> WalletExposureUiState(
+                            isWalletConnected = true,
+                            cluster = effectiveWallet.activeCluster,
+                        )
+                        else -> current.walletExposure.copy(
+                            isWalletConnected = true,
+                            cluster = effectiveWallet.activeCluster,
+                        )
+                    }
                     current.copy(
-                        wallet = wallet,
-                        walletSummary = buildWalletSummary(wallet, current.walletSummary.installedWallets),
+                        wallet = effectiveWallet,
+                        walletSummary = buildWalletSummary(effectiveWallet, current.walletSummary.installedWallets),
                         browserState = current.browserState.copy(
                             connectedWalletAddress = connectedAddr,
-                            activeCluster = wallet.activeCluster,
+                            activeCluster = effectiveWallet.activeCluster,
                         ),
-                        walletExposure = if (connectedAddr == null) {
-                            WalletExposureUiState(
-                                isWalletConnected = false,
-                                cluster = wallet.activeCluster,
-                            )
-                        } else {
-                            current.walletExposure.copy(
-                                isWalletConnected = true,
-                                cluster = wallet.activeCluster,
-                            )
-                        },
+                        walletExposure = nextExposure,
                     )
                 }
                 if (connectedAddr == null) {
+                    exposureScanGeneration.incrementAndGet()
                     exposureScanJob?.cancel()
+                    exposureScanJob = null
                     lastExposureScanKey = null
+                    pendingExposureScanKey = null
+                    lastSgtWalletAddress = null
                 } else {
-                    val scanKey = connectedAddr to wallet.activeCluster
-                    if (lastExposureScanKey != scanKey) {
-                        lastExposureScanKey = scanKey
-                        refreshWalletExposure()
+                    val scanKey = connectedAddr to effectiveWallet.activeCluster
+                    if (_uiState.value.currentDestination == AppDestination.WALLET) {
+                        if (lastExposureScanKey != scanKey) {
+                            pendingExposureScanKey = scanKey
+                            refreshWalletExposureInternal(userInitiated = false)
+                        }
+                        if (lastSgtWalletAddress != connectedAddr) {
+                            launchSgtVerification(connectedAddr)
+                        }
+                    } else if (lastExposureScanKey != scanKey) {
+                        // Defer automatic RPC scans while off the Wallet tab to prevent background RPC error spam
+                        pendingExposureScanKey = scanKey
                     }
                 }
             }
@@ -306,10 +373,6 @@ class AppViewModel(
             }
             .launchIn(scope)
 
-        browserFirewallController.setSpaRouteCandidateListener { url ->
-            onBrowserSpaRouteCandidate(url)
-        }
-
         browserFirewallController.uiState
             .onEach { ctrl ->
                 handleBrowserControllerState(ctrl)
@@ -324,10 +387,12 @@ class AppViewModel(
 
         scope.launch(workDispatcher) {
             walletManager.restoreSession(SolanaCluster.DEVNET)
-            refreshWorkerHealth()
-            walletManager.walletState.value.connectedAddress?.let { addr ->
-                refreshSeekerIdentity(addr)
-                resumeSavedDemoSessionIfAny(addr)
+            launch(workDispatcher) { refreshWorkerHealth() }
+            walletManager.walletState.value.connectedAddress?.takeIf { it.isNotBlank() }?.let { addr ->
+                launch(workDispatcher) { resumeSavedDemoSessionIfAny(addr) }
+                if (_uiState.value.currentDestination == AppDestination.WALLET) {
+                    launchSgtVerification(addr)
+                }
             }
         }
     }
@@ -340,90 +405,173 @@ class AppViewModel(
         val current = _uiState.value.currentDestination
         if (current != destination) {
             backStack.addLast(current)
+            val hidesTokenSheet = destination != AppDestination.HOME_SCAN &&
+                destination != AppDestination.SCAN &&
+                destination != AppDestination.BROWSER
+            if (hidesTokenSheet) {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+            }
+            val leavingReviewFlow = (current == AppDestination.TRANSACTION_REVIEW ||
+                current == AppDestination.TECHNICAL_DETAILS) &&
+                destination != AppDestination.TRANSACTION_REVIEW &&
+                destination != AppDestination.TECHNICAL_DETAILS
             _uiState.update {
                 it.copy(
                     currentDestination = destination,
                     isQrScannerOpen = false,
                     scanSuspiciousSiteSheet = null,
                     scanUnsupportedInputError = null,
-                    tokenSheet = if (
-                        destination != AppDestination.HOME_SCAN &&
-                        destination != AppDestination.SCAN &&
-                        destination != AppDestination.BROWSER
-                    ) {
-                        it.tokenSheet.copy(isVisible = false)
-                    } else {
-                        it.tokenSheet
-                    },
+                    inputBannerMessage = null,
+                    reviewError = if (leavingReviewFlow) null else it.reviewError,
+                    isLoadingTokenReview = if (hidesTokenSheet) false else it.isLoadingTokenReview,
+                    tokenSheet = if (hidesTokenSheet) InstantTokenSheetState() else it.tokenSheet,
                 )
+            }
+            if (destination == AppDestination.WALLET) {
+                triggerDeferredWalletDataRefreshIfNeeded()
             }
         }
     }
 
     fun navigateBack(): Boolean {
-        if (_uiState.value.isQrScannerOpen) {
+        val snapshot = _uiState.value
+        if (snapshot.isQrScannerOpen) {
             _uiState.update { it.copy(isQrScannerOpen = false) }
             return true
         }
-        if (_uiState.value.tokenSheet.isVisible) {
+        if (snapshot.tokenSheet.isVisible) {
             dismissTokenSheet()
             return true
         }
-        if (_uiState.value.scanSuspiciousSiteSheet != null) {
+        if (snapshot.currentDestination == AppDestination.BROWSER &&
+            snapshot.browserState.suspiciousSiteSheet != null
+        ) {
+            dismissSuspiciousSiteSheet()
+            return true
+        }
+        if (snapshot.scanSuspiciousSiteSheet != null) {
             dismissScanSuspiciousSite()
             return true
         }
-        if (!_uiState.value.scanUnsupportedInputError.isNullOrBlank()) {
+        if (!snapshot.scanUnsupportedInputError.isNullOrBlank()) {
             dismissScanUnsupportedError()
             return true
         }
-        if (_uiState.value.currentDestination == AppDestination.BROWSER &&
-            !_uiState.value.browserState.currentUrl.isNullOrBlank()
+        if (snapshot.currentDestination == AppDestination.BROWSER &&
+            !snapshot.browserState.currentUrl.isNullOrBlank()
         ) {
             goBrowserHome()
             return true
         }
         val previous = backStack.removeLastOrNull() ?: return false
-        _uiState.update { it.copy(currentDestination = previous) }
+        val current = snapshot.currentDestination
+        val hidesTokenSheet = previous != AppDestination.HOME_SCAN &&
+            previous != AppDestination.SCAN &&
+            previous != AppDestination.BROWSER
+        if (hidesTokenSheet) {
+            cancelActiveTokenInspection()
+            updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+        }
+        val leavingReviewFlow = (current == AppDestination.TRANSACTION_REVIEW ||
+            current == AppDestination.TECHNICAL_DETAILS) &&
+            previous != AppDestination.TRANSACTION_REVIEW &&
+            previous != AppDestination.TECHNICAL_DETAILS
+        _uiState.update {
+            it.copy(
+                currentDestination = previous,
+                inputBannerMessage = null,
+                reviewError = if (leavingReviewFlow) null else it.reviewError,
+                isLoadingTokenReview = if (hidesTokenSheet) false else it.isLoadingTokenReview,
+                tokenSheet = if (hidesTokenSheet) InstantTokenSheetState() else it.tokenSheet,
+            )
+        }
+        if (previous == AppDestination.WALLET) {
+            triggerDeferredWalletDataRefreshIfNeeded()
+        }
         return true
     }
 
     fun setQrScannerOpen(open: Boolean) {
+        if (open) {
+            cancelActiveTokenInspection()
+            updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+        }
         _uiState.update {
             it.copy(
                 isQrScannerOpen = open,
                 scanSuspiciousSiteSheet = if (open) null else it.scanSuspiciousSiteSheet,
                 scanUnsupportedInputError = if (open) null else it.scanUnsupportedInputError,
-                tokenSheet = if (open) it.tokenSheet.copy(isVisible = false) else it.tokenSheet,
+                isLoadingTokenReview = if (open) false else it.isLoadingTokenReview,
+                tokenSheet = if (open) InstantTokenSheetState() else it.tokenSheet,
             )
         }
     }
 
     fun dismissTokenSheet() {
         cancelActiveTokenInspection()
-        val dismissedUrl = pendingTokenContinueUrl ?: _uiState.value.tokenSheet.originalUrl
-        pendingTokenContinueUrl = null
+        val snapshot = _uiState.value
+        val trackerSnapshot = readNavTracker()
+        val sheet = snapshot.tokenSheet
+        val dismissedUrl = trackerSnapshot.pendingTokenContinueUrl ?: sheet.originalUrl
+        val dismissedDecisionKey = sheet.decisionKey
+            ?: dismissedUrl?.let { UnifiedUrlRouter.route(it, GateInvocationSource.LINK_CLICK).decisionKey }
+        val currentBrowserUrl = snapshot.browserState.currentUrl
+        val shouldResetStaleBlankUrl = if (!currentBrowserUrl.isNullOrBlank() && !trackerSnapshot.hasCommittedCurrentPage) {
+            val currentBrowserDecision = UnifiedUrlRouter.route(currentBrowserUrl, GateInvocationSource.LINK_CLICK)
+            val matchesDismissed = matchesDecisionKey(currentBrowserDecision.decisionKey, dismissedDecisionKey) ||
+                sameCanonicalBrowserUrl(currentBrowserUrl, dismissedUrl)
+            val isUncommittedLoadingRedirect = snapshot.browserState.isLoadingPage &&
+                snapshot.approvedTokenDecisionKey == null
+            matchesDismissed || isUncommittedLoadingRedirect
+        } else {
+            false
+        }
+        val nowMs = System.currentTimeMillis()
+        val updatedTracker = updateNavTracker { prev ->
+            val nextBase = prev.copy(
+                pendingTokenContinueUrl = null,
+                lastDismissedDecisionKey = dismissedDecisionKey ?: prev.lastDismissedDecisionKey,
+                lastDismissedAtMs = if (!dismissedDecisionKey.isNullOrBlank()) nowMs else prev.lastDismissedAtMs,
+            )
+            if (shouldResetStaleBlankUrl) {
+                nextBase.copy(
+                    navigationEpoch = prev.navigationEpoch + 1L,
+                    navigationEpochAtMs = nowMs,
+                    pendingOutgoingUrl = null,
+                    pendingTargetUrl = null,
+                    pendingTargetConfirmedStarted = false,
+                    hasCommittedCurrentPage = false,
+                    returnedHomeFromBrowser = true,
+                    allowedSuspiciousHost = null,
+                    approvedTokenDecisionKeys = emptySet(),
+                    approvedDecisionCommitted = false,
+                )
+            } else {
+                nextBase
+            }
+        }
         _uiState.update { current ->
-            val currentBrowserUrl = current.browserState.currentUrl
-            val shouldResetStaleBlankUrl = !currentBrowserUrl.isNullOrBlank() &&
-                !dismissedUrl.isNullOrBlank() &&
-                currentBrowserUrl.trim().trimEnd('/').equals(dismissedUrl.trim().trimEnd('/'), ignoreCase = true) &&
-                approvedTokenDecisionKey == null
             current.copy(
+                browserNavigationNonce = if (shouldResetStaleBlankUrl) {
+                    updatedTracker.navigationEpoch
+                } else {
+                    current.browserNavigationNonce
+                },
+                approvedTokenDecisionKey = if (shouldResetStaleBlankUrl) null else current.approvedTokenDecisionKey,
                 isLoadingTokenReview = false,
-                tokenSheet = current.tokenSheet.copy(
-                    isVisible = false,
-                    isLoading = false,
-                ),
+                tokenSheet = InstantTokenSheetState(),
                 browserState = if (shouldResetStaleBlankUrl) {
                     current.browserState.copy(
                         currentUrl = null,
                         currentHost = "",
                         domainLabel = DomainRiskLabel.UNKNOWN,
                         isLoadingPage = false,
+                        approvedTokenDecisionKey = null,
+                        navigationNonce = updatedTracker.navigationEpoch,
                     )
                 } else {
-                    current.browserState
+                    current.browserState.copy(isLoadingPage = false)
                 },
             )
         }
@@ -431,14 +579,11 @@ class AppViewModel(
 
     fun scanAgainFromTokenSheet() {
         cancelActiveTokenInspection()
-        pendingTokenContinueUrl = null
+        updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
         _uiState.update {
             it.copy(
                 isLoadingTokenReview = false,
-                tokenSheet = it.tokenSheet.copy(
-                    isVisible = false,
-                    isLoading = false,
-                ),
+                tokenSheet = InstantTokenSheetState(),
                 scanSuspiciousSiteSheet = null,
                 scanUnsupportedInputError = null,
                 isQrScannerOpen = true,
@@ -447,25 +592,72 @@ class AppViewModel(
     }
 
     fun dismissScanSuspiciousSite() {
-        pendingProceedScanSuspiciousUrl = null
+        updateNavTracker { it.copy(pendingProceedScanSuspiciousUrl = null) }
         _uiState.update { it.copy(scanSuspiciousSiteSheet = null) }
     }
 
     fun proceedScanSuspiciousSite() {
-        val targetUrl = pendingProceedScanSuspiciousUrl ?: return
-        pendingProceedScanSuspiciousUrl = null
-        allowedSuspiciousUrlOnce = targetUrl
-        val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        val targetUrl = synchronized(browserNavLock) {
+            val url = navTracker.pendingProceedScanSuspiciousUrl
+            navTracker = navTracker.copy(pendingProceedScanSuspiciousUrl = null)
+            url
+        } ?: return
+        val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
+        if (decision.classification == UrlClassification.BLOCKLISTED ||
+            !DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)
+        ) {
+            _uiState.update { it.copy(scanSuspiciousSiteSheet = null) }
+            return
+        }
+        cancelActiveTokenInspection()
+        cancelPendingBrowserWalletInteraction(rejectPending = true)
+        val analysis = decision.domainAnalysis
+        val resolvedHost = analysis.normalizedHost.ifBlank { decision.normalizedHost }
+        val canonicalHost = canonicalHostKey(resolvedHost)
+        val priorUrl = _uiState.value.browserState.currentUrl
+        val nowMs = System.currentTimeMillis()
+        val updatedTracker = updateNavTracker { prev ->
+            prev.copy(
+                navigationEpoch = prev.navigationEpoch + 1L,
+                navigationEpochAtMs = nowMs,
+                pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                pendingTargetUrl = decision.normalizedUrl,
+                pendingTargetConfirmedStarted = false,
+                hasCommittedCurrentPage = false,
+                returnedHomeFromBrowser = false,
+                allowedSuspiciousHost = canonicalHost.ifEmpty { null },
+                pendingProceedSuspiciousUrl = null,
+                pendingTokenContinueUrl = null,
+                approvedTokenDecisionKeys = emptySet(),
+                approvedDecisionCommitted = false,
+                lastDismissedDecisionKey = null,
+            )
+        }
         _uiState.update { current ->
             current.copy(
                 scanSuspiciousSiteSheet = null,
+                scanUnsupportedInputError = null,
+                isQrScannerOpen = false,
+                inputBannerMessage = null,
                 currentDestination = AppDestination.BROWSER,
+                browserNavigationNonce = updatedTracker.navigationEpoch,
+                approvedTokenDecisionKey = null,
+                isLoadingTokenReview = false,
+                tokenSheet = InstantTokenSheetState(),
                 browserState = current.browserState.copy(
-                    currentUrl = targetUrl,
-                    currentHost = analysis.normalizedHost,
+                    currentUrl = decision.normalizedUrl,
+                    currentHost = resolvedHost,
                     domainLabel = analysis.trustLabel.toBrowserLabel(),
                     suspiciousSiteSheet = null,
+                    pendingConnectReview = null,
+                    pendingMessageReview = null,
+                    pendingTransactionImpact = null,
+                    statusMessage = null,
                     errorMessage = null,
+                    isLoadingPage = true,
+                    isProcessingWallet = false,
+                    approvedTokenDecisionKey = null,
+                    navigationNonce = updatedTracker.navigationEpoch,
                 ),
             )
         }
@@ -476,15 +668,36 @@ class AppViewModel(
     }
 
     fun clearBanner() {
+        val walletErr = walletManager.walletState.value.lastError ?: _uiState.value.wallet.lastError
+        if (!walletErr.isNullOrBlank()) {
+            dismissedWalletErrorMessage = walletErr
+        }
+        walletManager.clearLastError()
+        val ctrlState = browserFirewallController.uiState.value
+        if (!ctrlState.lastErrorMessage.isNullOrBlank()) {
+            dismissedControllerErrorMessage = ctrlState.lastErrorMessage
+        }
+        if (!ctrlState.lastEventMessage.isNullOrBlank()) {
+            dismissedControllerEventMessage = ctrlState.lastEventMessage
+        }
         browserFirewallController.clearMessages()
         _uiState.update {
             it.copy(
                 inputBannerMessage = null,
+                demoError = null,
+                wallet = it.wallet.copy(lastError = null),
+                walletExposure = it.walletExposure.copy(errorMessage = null),
                 browserState = it.browserState.copy(
                     statusMessage = null,
                     errorMessage = null,
                 ),
             )
+        }
+    }
+
+    fun clearWalletExposureError() {
+        _uiState.update {
+            it.copy(walletExposure = it.walletExposure.copy(errorMessage = null))
         }
     }
 
@@ -524,59 +737,270 @@ class AppViewModel(
         url: String,
         approvedDecisionKey: String? = null,
     ) {
-        cancelActiveTokenInspection()
         val clean = url.trim()
         if (clean.isEmpty()) return
+        cancelActiveTokenInspection()
         val cleanDecisionKey = approvedDecisionKey?.trim()?.takeIf { it.isNotEmpty() }
         val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
-        if (decision.destination == RouteDestination.SECURITY_WARNING &&
-            decision.classification == UrlClassification.SUSPICIOUS &&
-            UnifiedUrlRouter.isSameDecision(cleanDecisionKey, decision.decisionKey)
-        ) {
-            val analysis = decision.domainAnalysis
-            clearApprovedTokenDecision()
-            pendingProceedSuspiciousUrl = null
-            allowedSuspiciousUrlOnce = decision.normalizedUrl
-            _uiState.update { current ->
-                current.copy(
-                    currentDestination = AppDestination.BROWSER,
-                    approvedTokenDecisionKey = null,
-                    isQrScannerOpen = false,
-                    scanSuspiciousSiteSheet = null,
-                    scanUnsupportedInputError = null,
-                    isLoadingTokenReview = false,
-                    tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
-                    browserState = current.browserState.copy(
-                        currentUrl = decision.normalizedUrl,
-                        currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
-                        domainLabel = analysis.trustLabel.toBrowserLabel(),
-                        suspiciousSiteSheet = null,
-                        errorMessage = null,
+        val analysis = decision.domainAnalysis
+        val resolvedHost = analysis.normalizedHost.ifBlank { decision.normalizedHost }
+        val canonicalHost = canonicalHostKey(resolvedHost)
+        val priorUrl = _uiState.value.browserState.currentUrl
+        val nowMs = System.currentTimeMillis()
+
+        cancelPendingBrowserWalletInteraction(rejectPending = true)
+
+        when (decision.destination) {
+            RouteDestination.SECURITY_WARNING -> {
+                val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
+                if (!isBlocklisted &&
+                    decision.classification == UrlClassification.SUSPICIOUS &&
+                    isApprovedSuspiciousDecision(cleanDecisionKey, decision) &&
+                    DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)
+                ) {
+                    val updatedTracker = updateNavTracker { prev ->
+                        prev.copy(
+                            navigationEpoch = prev.navigationEpoch + 1L,
+                            navigationEpochAtMs = nowMs,
+                            pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                            pendingTargetUrl = decision.normalizedUrl,
+                            pendingTargetConfirmedStarted = false,
+                            hasCommittedCurrentPage = false,
+                            returnedHomeFromBrowser = false,
+                            allowedSuspiciousHost = canonicalHost.ifEmpty { null },
+                            pendingProceedSuspiciousUrl = null,
+                            pendingTokenContinueUrl = null,
+                            approvedTokenDecisionKeys = emptySet(),
+                            approvedDecisionCommitted = false,
+                            lastDismissedDecisionKey = null,
+                        )
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            currentDestination = AppDestination.BROWSER,
+                            browserNavigationNonce = updatedTracker.navigationEpoch,
+                            approvedTokenDecisionKey = null,
+                            isQrScannerOpen = false,
+                            scanSuspiciousSiteSheet = null,
+                            scanUnsupportedInputError = null,
+                            inputBannerMessage = null,
+                            isLoadingTokenReview = false,
+                            tokenSheet = InstantTokenSheetState(),
+                            browserState = current.browserState.copy(
+                                currentUrl = decision.normalizedUrl,
+                                currentHost = resolvedHost,
+                                domainLabel = analysis.trustLabel.toBrowserLabel(),
+                                suspiciousSiteSheet = null,
+                                pendingConnectReview = null,
+                                pendingMessageReview = null,
+                                pendingTransactionImpact = null,
+                                statusMessage = null,
+                                errorMessage = null,
+                                isLoadingPage = true,
+                                isProcessingWallet = false,
+                                approvedTokenDecisionKey = null,
+                                navigationNonce = updatedTracker.navigationEpoch,
+                            ),
+                        )
+                    }
+                    return
+                }
+
+                updateNavTracker { prev ->
+                    prev.copy(
+                        allowedSuspiciousHost = null,
+                        pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl,
+                        pendingTokenContinueUrl = null,
+                        approvedTokenDecisionKeys = emptySet(),
+                        approvedDecisionCommitted = false,
+                        lastDismissedDecisionKey = null,
+                    )
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        currentDestination = AppDestination.BROWSER,
                         approvedTokenDecisionKey = null,
-                    ),
-                )
+                        isQrScannerOpen = false,
+                        scanSuspiciousSiteSheet = null,
+                        scanUnsupportedInputError = null,
+                        inputBannerMessage = null,
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = buildSuspiciousWebsiteInfo(
+                                decision = decision,
+                                fallbackHost = clean,
+                            ),
+                            pendingConnectReview = null,
+                            pendingMessageReview = null,
+                            pendingTransactionImpact = null,
+                            statusMessage = null,
+                            errorMessage = null,
+                            isLoadingPage = false,
+                            isProcessingWallet = false,
+                            approvedTokenDecisionKey = null,
+                        ),
+                    )
+                }
             }
-            return
+
+            RouteDestination.TOKEN_OR_TX_REVIEW -> {
+                val isApproved = cleanDecisionKey != null &&
+                    matchesDecisionKey(cleanDecisionKey, decision.decisionKey)
+                if (isApproved && DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)) {
+                    val approvedKey = decision.decisionKey ?: cleanDecisionKey
+                    val approvedKeys = buildApprovedDecisionKeySet(approvedKey, cleanDecisionKey)
+                    val updatedTracker = updateNavTracker { prev ->
+                        prev.copy(
+                            navigationEpoch = prev.navigationEpoch + 1L,
+                            navigationEpochAtMs = nowMs,
+                            pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                            pendingTargetUrl = decision.normalizedUrl,
+                            pendingTargetConfirmedStarted = false,
+                            hasCommittedCurrentPage = false,
+                            returnedHomeFromBrowser = false,
+                            allowedSuspiciousHost = null,
+                            pendingProceedSuspiciousUrl = null,
+                            pendingTokenContinueUrl = null,
+                            approvedTokenDecisionKeys = approvedKeys,
+                            approvedDecisionCommitted = false,
+                            lastDismissedDecisionKey = null,
+                        )
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            currentDestination = AppDestination.BROWSER,
+                            browserNavigationNonce = updatedTracker.navigationEpoch,
+                            approvedTokenDecisionKey = approvedKey,
+                            isQrScannerOpen = false,
+                            scanSuspiciousSiteSheet = null,
+                            scanUnsupportedInputError = null,
+                            inputBannerMessage = null,
+                            isLoadingTokenReview = false,
+                            tokenSheet = InstantTokenSheetState(),
+                            browserState = current.browserState.copy(
+                                currentUrl = decision.normalizedUrl,
+                                currentHost = resolvedHost,
+                                domainLabel = analysis.trustLabel.toBrowserLabel(),
+                                suspiciousSiteSheet = null,
+                                pendingConnectReview = null,
+                                pendingMessageReview = null,
+                                pendingTransactionImpact = null,
+                                statusMessage = null,
+                                errorMessage = null,
+                                isLoadingPage = true,
+                                isProcessingWallet = false,
+                                approvedTokenDecisionKey = approvedKey,
+                                navigationNonce = updatedTracker.navigationEpoch,
+                            ),
+                        )
+                    }
+                } else {
+                    updateNavTracker { prev ->
+                        prev.copy(
+                            allowedSuspiciousHost = null,
+                            pendingProceedSuspiciousUrl = null,
+                            pendingTokenContinueUrl = null,
+                            approvedTokenDecisionKeys = emptySet(),
+                            approvedDecisionCommitted = false,
+                            lastDismissedDecisionKey = null,
+                        )
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            currentDestination = AppDestination.BROWSER,
+                            approvedTokenDecisionKey = null,
+                            isQrScannerOpen = false,
+                            scanSuspiciousSiteSheet = null,
+                            scanUnsupportedInputError = null,
+                            inputBannerMessage = null,
+                            browserState = current.browserState.copy(
+                                suspiciousSiteSheet = null,
+                                pendingConnectReview = null,
+                                pendingMessageReview = null,
+                                pendingTransactionImpact = null,
+                                statusMessage = null,
+                                errorMessage = null,
+                                isLoadingPage = false,
+                                isProcessingWallet = false,
+                                approvedTokenDecisionKey = null,
+                            ),
+                        )
+                    }
+                    handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = false)
+                }
+            }
+
+            RouteDestination.INTERNAL_DAPP_BROWSER,
+            RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
+                if (!DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)) {
+                    _uiState.update { current ->
+                        current.copy(
+                            currentDestination = AppDestination.BROWSER,
+                            approvedTokenDecisionKey = null,
+                            isQrScannerOpen = false,
+                            scanSuspiciousSiteSheet = null,
+                            scanUnsupportedInputError = null,
+                            isLoadingTokenReview = false,
+                            tokenSheet = InstantTokenSheetState(),
+                            browserState = current.browserState.copy(
+                                suspiciousSiteSheet = null,
+                                statusMessage = null,
+                                errorMessage = null,
+                                isLoadingPage = false,
+                                approvedTokenDecisionKey = null,
+                            ),
+                        )
+                    }
+                    return
+                }
+                val updatedTracker = updateNavTracker { prev ->
+                    prev.copy(
+                        navigationEpoch = prev.navigationEpoch + 1L,
+                        navigationEpochAtMs = nowMs,
+                        pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                        pendingTargetUrl = decision.normalizedUrl,
+                        pendingTargetConfirmedStarted = false,
+                        hasCommittedCurrentPage = false,
+                        returnedHomeFromBrowser = false,
+                        allowedSuspiciousHost = null,
+                        pendingProceedSuspiciousUrl = null,
+                        pendingTokenContinueUrl = null,
+                        approvedTokenDecisionKeys = emptySet(),
+                        approvedDecisionCommitted = false,
+                        lastDismissedDecisionKey = null,
+                    )
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        currentDestination = AppDestination.BROWSER,
+                        browserNavigationNonce = updatedTracker.navigationEpoch,
+                        approvedTokenDecisionKey = null,
+                        isQrScannerOpen = false,
+                        scanSuspiciousSiteSheet = null,
+                        scanUnsupportedInputError = null,
+                        inputBannerMessage = null,
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
+                        browserState = current.browserState.copy(
+                            currentUrl = decision.normalizedUrl,
+                            currentHost = resolvedHost,
+                            domainLabel = analysis.trustLabel.toBrowserLabel(),
+                            suspiciousSiteSheet = null,
+                            pendingConnectReview = null,
+                            pendingMessageReview = null,
+                            pendingTransactionImpact = null,
+                            statusMessage = null,
+                            errorMessage = null,
+                            isLoadingPage = true,
+                            isProcessingWallet = false,
+                            approvedTokenDecisionKey = null,
+                            navigationNonce = updatedTracker.navigationEpoch,
+                        ),
+                    )
+                }
+            }
         }
-        if (cleanDecisionKey != null) {
-            approvedTokenDecisionKey = cleanDecisionKey
-        }
-        _uiState.update { current ->
-            val effectiveKey = cleanDecisionKey ?: current.approvedTokenDecisionKey
-            current.copy(
-                currentDestination = AppDestination.BROWSER,
-                approvedTokenDecisionKey = effectiveKey,
-                isQrScannerOpen = false,
-                scanSuspiciousSiteSheet = null,
-                scanUnsupportedInputError = null,
-                isLoadingTokenReview = false,
-                tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
-                browserState = current.browserState.copy(
-                    approvedTokenDecisionKey = effectiveKey,
-                ),
-            )
-        }
-        navigateBrowserUrl(clean)
     }
 
     // -------------------------------------------------------------------------
@@ -628,13 +1052,16 @@ class AppViewModel(
     }
 
     fun connectWallet(host: ComponentActivity, cluster: SolanaCluster = _uiState.value.wallet.activeCluster) {
+        if (_uiState.value.wallet.isConnecting) return
+        dismissedWalletErrorMessage = null
+        val hostRef = WeakReference(host)
         scope.launch {
-            val connected = walletManager.connect(host, cluster)
-            refreshInstalledWallets(host)
+            val connected = walletManager.connect(hostRef.get(), cluster)
+            (applicationContext ?: hostRef.get())?.let { refreshInstalledWallets(it) }
             if (connected) {
-                walletManager.walletState.value.connectedAddress?.let { addr ->
+                walletManager.walletState.value.connectedAddress?.takeIf { it.isNotBlank() }?.let { addr ->
+                    launchSgtVerification(addr)
                     launch(workDispatcher) {
-                        refreshSeekerIdentity(addr)
                         resumeSavedDemoSessionIfAny(addr)
                     }
                 }
@@ -648,7 +1075,13 @@ class AppViewModel(
      * FakeWallet, or any compatible MWA wallet.
      */
     fun switchWallet(host: ComponentActivity, cluster: SolanaCluster = _uiState.value.wallet.activeCluster) {
+        if (_uiState.value.wallet.isConnecting) return
+        dismissedWalletErrorMessage = null
         demoPollJob?.cancel()
+        sgtVerifyJob?.cancel()
+        sgtVerifyJob = null
+        lastSgtWalletAddress = null
+        val hostRef = WeakReference(host)
         scope.launch {
             _uiState.update {
                 it.copy(
@@ -662,12 +1095,12 @@ class AppViewModel(
                     demoError = null,
                 )
             }
-            val connected = walletManager.switchWallet(host, cluster)
-            refreshInstalledWallets(host)
+            val connected = walletManager.switchWallet(hostRef.get(), cluster)
+            (applicationContext ?: hostRef.get())?.let { refreshInstalledWallets(it) }
             if (connected) {
-                walletManager.walletState.value.connectedAddress?.let { addr ->
+                walletManager.walletState.value.connectedAddress?.takeIf { it.isNotBlank() }?.let { addr ->
+                    launchSgtVerification(addr)
                     launch(workDispatcher) {
-                        refreshSeekerIdentity(addr)
                         resumeSavedDemoSessionIfAny(addr)
                     }
                 }
@@ -676,7 +1109,17 @@ class AppViewModel(
     }
 
     fun disconnectWallet() {
+        dismissedWalletErrorMessage = null
         demoPollJob?.cancel()
+        sgtVerifyJob?.cancel()
+        sgtVerifyJob = null
+        sgtVerifyGeneration.incrementAndGet()
+        lastSgtWalletAddress = null
+        exposureScanGeneration.incrementAndGet()
+        exposureScanJob?.cancel()
+        exposureScanJob = null
+        lastExposureScanKey = null
+        pendingExposureScanKey = null
         scope.launch {
             walletManager.disconnect()
             _uiState.update {
@@ -695,6 +1138,8 @@ class AppViewModel(
     }
 
     fun switchCluster(cluster: SolanaCluster) {
+        if (_uiState.value.wallet.activeCluster == cluster) return
+        dismissedWalletErrorMessage = null
         scope.launch(workDispatcher) {
             walletManager.switchCluster(cluster)
         }
@@ -713,15 +1158,36 @@ class AppViewModel(
 
     fun refreshSgtVerification() {
         val walletAddress = _uiState.value.wallet.connectedAddress?.takeIf { it.isNotBlank() } ?: return
-        scope.launch(workDispatcher) {
-            refreshSeekerIdentity(walletAddress)
+        launchSgtVerification(walletAddress)
+    }
+
+    private fun launchSgtVerification(walletAddress: String) {
+        val cleanAddress = walletAddress.trim()
+        if (cleanAddress.isEmpty()) return
+        sgtVerifyJob?.cancel()
+        val gen = sgtVerifyGeneration.incrementAndGet()
+        sgtVerifyJob = scope.launch(workDispatcher) {
+            refreshSeekerIdentityForGeneration(cleanAddress, gen)
         }
     }
 
     suspend fun refreshSeekerIdentity(walletAddress: String) {
-        _uiState.update { it.copy(isLoadingSgt = true, sgtErrorMessage = null) }
+        val cleanAddress = walletAddress.trim()
+        if (cleanAddress.isEmpty()) return
+        val gen = sgtVerifyGeneration.incrementAndGet()
+        refreshSeekerIdentityForGeneration(cleanAddress, gen)
+    }
+
+    private suspend fun refreshSeekerIdentityForGeneration(walletAddress: String, generation: Long) {
+        if (sgtVerifyGeneration.get() != generation) return
+        _uiState.update { current ->
+            if (sgtVerifyGeneration.get() != generation) return@update current
+            current.copy(isLoadingSgt = true, sgtErrorMessage = null)
+        }
         when (val res = proxyApiClient.verifySeeker(walletAddress)) {
             is ApiResult.Success -> {
+                if (sgtVerifyGeneration.get() != generation) return
+                lastSgtWalletAddress = walletAddress
                 val enriched = res.data.copy(
                     walletConnectedViaMwa = _uiState.value.wallet.connectedAddress == walletAddress,
                     deviceRunningAppLabel = _uiState.value.wallet.deviceRunningAppLabel,
@@ -732,6 +1198,11 @@ class AppViewModel(
                     SgtVerificationStatus.NO_SGT_FOUND
                 }
                 _uiState.update { current ->
+                    if (sgtVerifyGeneration.get() != generation ||
+                        current.wallet.connectedAddress != walletAddress
+                    ) {
+                        return@update current
+                    }
                     current.copy(
                         seekerVerification = enriched,
                         sgtStatus = status,
@@ -742,6 +1213,7 @@ class AppViewModel(
                 }
             }
             is ApiResult.Failure -> {
+                if (sgtVerifyGeneration.get() != generation) return
                 val errMsg = res.error.message
                 val isMainnetDataUnavailable = res.error.kind in setOf(
                     ProxyErrorKind.RPC_UNAVAILABLE,
@@ -757,6 +1229,11 @@ class AppViewModel(
                     SgtVerificationStatus.UNABLE_TO_VERIFY
                 }
                 _uiState.update { current ->
+                    if (sgtVerifyGeneration.get() != generation ||
+                        current.wallet.connectedAddress != walletAddress
+                    ) {
+                        return@update current
+                    }
                     current.copy(
                         seekerVerification = null,
                         sgtStatus = status,
@@ -996,7 +1473,15 @@ class AppViewModel(
             )
         }
         if (trimmed.isEmpty()) {
-            _uiState.update { it.copy(inputBannerMessage = "Enter a token address, link, or transaction URI.") }
+            cancelActiveTokenInspection()
+            updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+            _uiState.update {
+                it.copy(
+                    isLoadingTokenReview = false,
+                    tokenSheet = InstantTokenSheetState(),
+                    inputBannerMessage = "Enter a token address, link, or transaction URI.",
+                )
+            }
             return
         }
 
@@ -1009,35 +1494,48 @@ class AppViewModel(
 
         // 1. Security warnings (BLOCKLISTED / SUSPICIOUS) always win
         if (routed.destination == RouteDestination.SECURITY_WARNING) {
-            val analysis = routed.domainAnalysis
+            cancelActiveTokenInspection()
+            clearApprovedTokenDecision()
             val isBlocklisted = routed.classification == UrlClassification.BLOCKLISTED
-            val warningInfo = SuspiciousWebsiteInfo(
-                host = analysis.normalizedHost.ifBlank { routed.normalizedHost.ifBlank { trimmed } },
-                url = routed.normalizedUrl,
-                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
-                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
-                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
-                matchedKnownDomain = analysis.resemblesKnownDomain,
+            val warningInfo = buildSuspiciousWebsiteInfo(
+                decision = routed,
+                fallbackHost = trimmed,
             )
             if (onScanSurface) {
-                pendingProceedScanSuspiciousUrl = if (isBlocklisted) null else routed.normalizedUrl
+                updateNavTracker { prev ->
+                    prev.copy(
+                        pendingProceedScanSuspiciousUrl = if (isBlocklisted) null else routed.normalizedUrl,
+                        pendingTokenContinueUrl = null,
+                    )
+                }
                 _uiState.update {
                     it.copy(
                         inputBannerMessage = null,
-                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                         scanSuspiciousSiteSheet = warningInfo,
                     )
                 }
             } else {
-                pendingProceedSuspiciousUrl = if (isBlocklisted) null else routed.normalizedUrl
+                browserFirewallController.clearMessages()
+                updateNavTracker { prev ->
+                    prev.copy(
+                        pendingProceedSuspiciousUrl = if (isBlocklisted) null else routed.normalizedUrl,
+                        pendingTokenContinueUrl = null,
+                        allowedSuspiciousHost = null,
+                    )
+                }
                 navigateTo(AppDestination.BROWSER)
                 _uiState.update { current ->
                     current.copy(
                         inputBannerMessage = null,
-                        tokenSheet = current.tokenSheet.copy(isVisible = false),
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                         browserState = current.browserState.copy(
                             suspiciousSiteSheet = warningInfo,
+                            statusMessage = null,
                             errorMessage = null,
+                            isLoadingPage = false,
                         ),
                     )
                 }
@@ -1048,11 +1546,14 @@ class AppViewModel(
         // 2. Delegate directly to the unified GateTarget produced by UnifiedUrlRouter / GateIntentParser
         when (target) {
             is GateTarget.SquadsProposal -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
                 _uiState.update {
                     it.copy(
                         inputBannerMessage = null,
                         activeSolanaPayRequest = null,
-                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                     )
                 }
                 openSquadsProposal(
@@ -1072,11 +1573,14 @@ class AppViewModel(
                 )
             }
             is GateTarget.RawTransactionReview -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
                 _uiState.update {
                     it.copy(
                         inputBannerMessage = null,
                         activeSolanaPayRequest = null,
-                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                     )
                 }
                 reviewRawTransaction(
@@ -1097,29 +1601,39 @@ class AppViewModel(
                 )
             }
             is GateTarget.SolanaPayRequest -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
                 _uiState.update {
                     it.copy(
                         inputBannerMessage = null,
                         activeSolanaPayRequest = target,
-                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                     )
                 }
                 reviewSolanaUri(trimmed)
             }
             is GateTarget.WebsiteCheck -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
                 _uiState.update {
                     it.copy(
                         inputBannerMessage = null,
                         activeSolanaPayRequest = null,
-                        tokenSheet = it.tokenSheet.copy(isVisible = false),
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                     )
                 }
                 navigateTo(AppDestination.BROWSER)
                 navigateBrowserUrl(target.url)
             }
             is GateTarget.Unsupported -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
                 _uiState.update {
                     it.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                         inputBannerMessage = if (onScanSurface) null else target.reason,
                         scanUnsupportedInputError = if (onScanSurface) target.reason else null,
                     )
@@ -1136,9 +1650,13 @@ class AppViewModel(
                         source = source,
                     )
                 } else {
+                    cancelActiveTokenInspection()
+                    updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
                     val msg = "Unsupported input. Paste a Solana address, token link, or transaction URI."
                     _uiState.update {
                         it.copy(
+                            isLoadingTokenReview = false,
+                            tokenSheet = InstantTokenSheetState(),
                             inputBannerMessage = if (onScanSurface) null else msg,
                             scanUnsupportedInputError = if (onScanSurface) msg else null,
                         )
@@ -1152,9 +1670,49 @@ class AppViewModel(
     // Token Inspection & Pool URL Resolution (Sheet + Inline State Synced)
     // -------------------------------------------------------------------------
 
-    fun inspectToken(mint: String, cluster: SolanaCluster = SolanaCluster.MAINNET_BETA) {
+    fun retryActiveTokenSheet() {
+        val sheet = _uiState.value.tokenSheet
+        val poolDex = sheet.poolDex?.takeIf { it.isNotBlank() }
+        val poolAddress = sheet.poolAddress?.takeIf { it.isNotBlank() }
+        val originalUrl = sheet.originalUrl?.takeIf { it.isNotBlank() }
+        if (poolDex != null && poolAddress != null && originalUrl != null) {
+            inspectPoolUrl(
+                dex = poolDex,
+                pool = poolAddress,
+                originalUrl = originalUrl,
+                source = sheet.source ?: "BROWSER_LINK",
+                decisionKey = sheet.decisionKey,
+                triggeredFromBrowserSpa = sheet.triggeredFromBrowserSpa,
+            )
+            return
+        }
+        val retryMint = (sheet.mint ?: sheet.tokenReview?.mint)?.takeIf { it.isNotBlank() } ?: return
         inspectToken(
-            mint = mint,
+            mint = retryMint,
+            cluster = sheet.cluster,
+            openSheet = true,
+            originalUrl = sheet.originalUrl,
+            source = sheet.source ?: "MANUAL_INPUT",
+            verifyAccountType = sheet.verifyAccountType,
+            decisionKey = sheet.decisionKey,
+            triggeredFromBrowserSpa = sheet.triggeredFromBrowserSpa,
+        )
+    }
+
+    fun inspectToken(mint: String, cluster: SolanaCluster = SolanaCluster.MAINNET_BETA) {
+        val cleanMint = mint.trim()
+        val activeSheet = _uiState.value.tokenSheet
+        // Preserve originalUrl, decisionKey, and pool/account metadata when retrying a visible failed sheet
+        if (activeSheet.isVisible &&
+            activeSheet.error != null &&
+            activeSheet.mint == cleanMint &&
+            activeSheet.cluster == cluster
+        ) {
+            retryActiveTokenSheet()
+            return
+        }
+        inspectToken(
+            mint = cleanMint,
             cluster = cluster,
             openSheet = true,
             originalUrl = null,
@@ -1174,9 +1732,19 @@ class AppViewModel(
     ) {
         val cleanMint = mint.trim()
         if (!GateIntentParser.isValidSolanaPublicKey(cleanMint)) {
-            _uiState.update {
-                it.copy(
+            cancelActiveTokenInspection()
+            updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+            val sessionId = tokenSheetSessionCounter.incrementAndGet()
+            _uiState.update { current ->
+                current.copy(
+                    isLoadingTokenReview = false,
                     tokenReviewError = "Invalid Solana mint address.",
+                    scanSuspiciousSiteSheet = if (openSheet) null else current.scanSuspiciousSiteSheet,
+                    browserState = if (openSheet) {
+                        current.browserState.copy(suspiciousSiteSheet = null, isLoadingPage = false)
+                    } else {
+                        current.browserState
+                    },
                     tokenSheet = if (openSheet) {
                         InstantTokenSheetState(
                             isVisible = true,
@@ -1189,16 +1757,19 @@ class AppViewModel(
                             cluster = cluster,
                             decisionKey = decisionKey,
                             triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                            verifyAccountType = verifyAccountType,
+                            sessionId = sessionId,
                         )
                     } else {
-                        it.tokenSheet
+                        current.tokenSheet
                     },
                 )
             }
             return
         }
 
-        pendingTokenContinueUrl = originalUrl
+        updateNavTracker { it.copy(pendingTokenContinueUrl = originalUrl) }
+        val sessionId = tokenSheetSessionCounter.incrementAndGet()
 
         // Open sheet synchronously BEFORE dispatching IO work so QR scans & browser links show immediately
         _uiState.update { current ->
@@ -1206,6 +1777,12 @@ class AppViewModel(
                 isLoadingTokenReview = true,
                 tokenReviewError = null,
                 activeTokenReview = null,
+                scanSuspiciousSiteSheet = if (openSheet) null else current.scanSuspiciousSiteSheet,
+                browserState = if (openSheet) {
+                    current.browserState.copy(suspiciousSiteSheet = null)
+                } else {
+                    current.browserState
+                },
                 tokenSheet = if (openSheet) {
                     InstantTokenSheetState(
                         isVisible = true,
@@ -1224,6 +1801,8 @@ class AppViewModel(
                         accountDataLengthBytes = null,
                         decisionKey = decisionKey,
                         triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                        verifyAccountType = verifyAccountType,
+                        sessionId = sessionId,
                     )
                 } else {
                     current.tokenSheet
@@ -1234,72 +1813,143 @@ class AppViewModel(
         tokenInspectJob?.cancel()
         val requestGeneration = tokenInspectGeneration.incrementAndGet()
         tokenInspectJob = scope.launch(workDispatcher) {
-            if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
-            // Honest on-chain account-type check for ambiguous explorer/account routes
-            // (e.g., solscan.io/account/<ADDR>, explorer.solana.com/address/<ADDR>).
-            if (verifyAccountType) {
-                val accountResult = runCatching { rpcClient.getAccountInfo(cluster, cleanMint) }
-                if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
-                if (accountResult.isSuccess) {
-                    val account = accountResult.getOrNull()
-                    val isMint = account != null && isVerifiedTokenMintAccount(account)
-                    if (!isMint) {
-                        val ownerProgram = account?.owner ?: LocalSolanaPrimitives.SYSTEM_PROGRAM_ID
-                        val kindLabel = classifyNonMintAccountLabel(account)
-                        val solBalanceUi = account?.let {
-                            IndependentVerificationGate.formatUnits(it.lamports.coerceAtLeast(0L).toULong(), 9)
-                        } ?: "0"
-                        _uiState.update { current ->
-                            if (tokenInspectGeneration.get() != requestGeneration) return@update current
-                            current.copy(
-                                activeTokenReview = null,
-                                isLoadingTokenReview = false,
-                                tokenReviewError = null,
-                                tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
-                                    current.tokenSheet.copy(
-                                        isVisible = true,
-                                        isLoading = false,
-                                        mint = cleanMint,
-                                        tokenReview = null,
-                                        error = null,
-                                        cluster = cluster,
-                                        isNonMintAccount = true,
-                                        accountOwnerProgram = ownerProgram,
-                                        accountKindLabel = kindLabel,
-                                        accountSolBalanceUi = solBalanceUi,
-                                        accountExecutable = account?.executable ?: false,
-                                        accountDataLengthBytes = account?.data?.size ?: 0,
-                                        decisionKey = decisionKey,
-                                        triggeredFromBrowserSpa = triggeredFromBrowserSpa,
-                                    )
-                                } else {
-                                    current.tokenSheet
-                                },
-                            )
-                        }
-                        return@launch
-                    }
-                }
-            }
+            executeTokenReviewForGeneration(
+                cleanMint = cleanMint,
+                cluster = cluster,
+                openSheet = openSheet,
+                verifyAccountType = verifyAccountType,
+                decisionKey = decisionKey,
+                triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                requestGeneration = requestGeneration,
+            )
+        }
+    }
 
-            val workerResult = proxyApiClient.reviewToken(cleanMint, cluster)
-            if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
-            when (workerResult) {
-                is ApiResult.Success -> {
+    private suspend fun executeTokenReviewForGeneration(
+        cleanMint: String,
+        cluster: SolanaCluster,
+        openSheet: Boolean,
+        verifyAccountType: Boolean,
+        decisionKey: String?,
+        triggeredFromBrowserSpa: Boolean,
+        requestGeneration: Long,
+    ) {
+        if (tokenInspectGeneration.get() != requestGeneration) return
+
+        var prefetchedAccount: SolanaAccountInfo? = null
+        var rpcAccountNetworkFailed = false
+
+        // Honest on-chain account-type check for ambiguous explorer/account routes
+        // (e.g., solscan.io/account/<ADDR>, explorer.solana.com/address/<ADDR>).
+        if (verifyAccountType) {
+            val accountResult = try {
+                Result.success(rpcClient.getAccountInfo(cluster, cleanMint))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SolanaRpcException) {
+                rpcAccountNetworkFailed = e.isNetworkError
+                Result.failure(e)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (tokenInspectGeneration.get() != requestGeneration) return
+            if (accountResult.isSuccess) {
+                val account = accountResult.getOrNull()
+                prefetchedAccount = account
+                val isMint = account != null && isVerifiedTokenMintAccount(account)
+                if (!isMint) {
+                    val ownerProgram = account?.owner ?: LocalSolanaPrimitives.SYSTEM_PROGRAM_ID
+                    val kindLabel = classifyNonMintAccountLabel(account)
+                    val solBalanceUi = account?.let {
+                        IndependentVerificationGate.formatUnits(it.lamports.coerceAtLeast(0L).toULong(), 9)
+                    } ?: "0"
                     _uiState.update { current ->
                         if (tokenInspectGeneration.get() != requestGeneration) return@update current
                         current.copy(
-                            activeTokenReview = workerResult.data,
+                            activeTokenReview = null,
                             isLoadingTokenReview = false,
                             tokenReviewError = null,
                             tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
                                 current.tokenSheet.copy(
                                     isVisible = true,
                                     isLoading = false,
-                                    mint = workerResult.data.mint,
-                                    tokenReview = workerResult.data,
+                                    mint = cleanMint,
+                                    tokenReview = null,
                                     error = null,
-                                    cluster = workerResult.data.cluster,
+                                    cluster = cluster,
+                                    isNonMintAccount = true,
+                                    accountOwnerProgram = ownerProgram,
+                                    accountKindLabel = kindLabel,
+                                    accountSolBalanceUi = solBalanceUi,
+                                    accountExecutable = account?.executable ?: false,
+                                    accountDataLengthBytes = account?.data?.size ?: 0,
+                                    decisionKey = decisionKey,
+                                    triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                                )
+                            } else {
+                                current.tokenSheet
+                            },
+                        )
+                    }
+                    return
+                }
+            }
+        }
+
+        val workerResult = proxyApiClient.reviewToken(cleanMint, cluster)
+        if (tokenInspectGeneration.get() != requestGeneration) return
+        when (workerResult) {
+            is ApiResult.Success -> {
+                _uiState.update { current ->
+                    if (tokenInspectGeneration.get() != requestGeneration) return@update current
+                    current.copy(
+                        activeTokenReview = workerResult.data,
+                        isLoadingTokenReview = false,
+                        tokenReviewError = null,
+                        tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
+                            current.tokenSheet.copy(
+                                isVisible = true,
+                                isLoading = false,
+                                mint = workerResult.data.mint,
+                                tokenReview = workerResult.data,
+                                error = null,
+                                cluster = workerResult.data.cluster,
+                                isNonMintAccount = false,
+                            )
+                        } else {
+                            current.tokenSheet
+                        },
+                    )
+                }
+                if (tokenInspectGeneration.get() == requestGeneration) {
+                    recordTokenInspection(workerResult.data)
+                }
+            }
+            is ApiResult.Failure -> {
+                // Honest local on-chain fallback if Worker is unreachable: NEVER fake $0.00!
+                val fallback = buildOfflineOnChainTokenReview(
+                    mint = cleanMint,
+                    cluster = cluster,
+                    workerErr = workerResult.error.message,
+                    prefetchedAccount = prefetchedAccount,
+                    skipRpcFetch = rpcAccountNetworkFailed || prefetchedAccount != null,
+                )
+                if (tokenInspectGeneration.get() != requestGeneration) return
+                if (fallback != null) {
+                    _uiState.update { current ->
+                        if (tokenInspectGeneration.get() != requestGeneration) return@update current
+                        current.copy(
+                            activeTokenReview = fallback,
+                            isLoadingTokenReview = false,
+                            tokenReviewError = null,
+                            tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
+                                current.tokenSheet.copy(
+                                    isVisible = true,
+                                    isLoading = false,
+                                    mint = fallback.mint,
+                                    tokenReview = fallback,
+                                    error = null,
+                                    cluster = fallback.cluster,
                                     isNonMintAccount = false,
                                 )
                             } else {
@@ -1307,57 +1957,26 @@ class AppViewModel(
                             },
                         )
                     }
-                    if (isActive && tokenInspectGeneration.get() == requestGeneration) {
-                        recordTokenInspection(workerResult.data)
+                    if (tokenInspectGeneration.get() == requestGeneration) {
+                        recordTokenInspection(fallback)
                     }
-                }
-                is ApiResult.Failure -> {
-                    // Honest local on-chain fallback if Worker is unreachable: NEVER fake $0.00!
-                    val fallback = buildOfflineOnChainTokenReview(cleanMint, cluster, workerResult.error.message)
-                    if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
-                    if (fallback != null) {
-                        _uiState.update { current ->
-                            if (tokenInspectGeneration.get() != requestGeneration) return@update current
-                            current.copy(
-                                activeTokenReview = fallback,
-                                isLoadingTokenReview = false,
-                                tokenReviewError = null,
-                                tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
-                                    current.tokenSheet.copy(
-                                        isVisible = true,
-                                        isLoading = false,
-                                        mint = fallback.mint,
-                                        tokenReview = fallback,
-                                        error = null,
-                                        cluster = fallback.cluster,
-                                        isNonMintAccount = false,
-                                    )
-                                } else {
-                                    current.tokenSheet
-                                },
-                            )
-                        }
-                        if (isActive && tokenInspectGeneration.get() == requestGeneration) {
-                            recordTokenInspection(fallback)
-                        }
-                    } else {
-                        _uiState.update { current ->
-                            if (tokenInspectGeneration.get() != requestGeneration) return@update current
-                            current.copy(
-                                isLoadingTokenReview = false,
-                                tokenReviewError = workerResult.error.message,
-                                tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
-                                    current.tokenSheet.copy(
-                                        isVisible = true,
-                                        isLoading = false,
-                                        tokenReview = null,
-                                        error = workerResult.error.message,
-                                    )
-                                } else {
-                                    current.tokenSheet
-                                },
-                            )
-                        }
+                } else {
+                    _uiState.update { current ->
+                        if (tokenInspectGeneration.get() != requestGeneration) return@update current
+                        current.copy(
+                            isLoadingTokenReview = false,
+                            tokenReviewError = workerResult.error.message,
+                            tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
+                                current.tokenSheet.copy(
+                                    isVisible = true,
+                                    isLoading = false,
+                                    tokenReview = null,
+                                    error = workerResult.error.message,
+                                )
+                            } else {
+                                current.tokenSheet
+                            },
+                        )
                     }
                 }
             }
@@ -1372,13 +1991,16 @@ class AppViewModel(
         decisionKey: String? = null,
         triggeredFromBrowserSpa: Boolean = false,
     ) {
-        pendingTokenContinueUrl = originalUrl
+        updateNavTracker { it.copy(pendingTokenContinueUrl = originalUrl) }
+        val sessionId = tokenSheetSessionCounter.incrementAndGet()
         // Open bottom sheet immediately with loading state before network roundtrip
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            current.copy(
                 isLoadingTokenReview = true,
                 tokenReviewError = null,
                 activeTokenReview = null,
+                scanSuspiciousSiteSheet = null,
+                browserState = current.browserState.copy(suspiciousSiteSheet = null),
                 tokenSheet = InstantTokenSheetState(
                     isVisible = true,
                     isLoading = true,
@@ -1390,6 +2012,9 @@ class AppViewModel(
                     cluster = SolanaCluster.MAINNET_BETA,
                     decisionKey = decisionKey,
                     triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                    poolDex = dex,
+                    poolAddress = pool,
+                    sessionId = sessionId,
                 ),
             )
         }
@@ -1432,25 +2057,28 @@ class AppViewModel(
                             }
                         }
                         resolvedMint != null && GateIntentParser.isValidSolanaPublicKey(resolvedMint) -> {
+                            var shouldContinue = false
                             _uiState.update { current ->
                                 if (tokenInspectGeneration.get() != requestGeneration) return@update current
-                                current.copy(
-                                    tokenSheet = if (current.tokenSheet.isVisible) {
-                                        current.tokenSheet.copy(mint = resolvedMint)
-                                    } else {
-                                        current.tokenSheet
-                                    },
-                                )
+                                if (current.tokenSheet.isVisible) {
+                                    shouldContinue = true
+                                    current.copy(
+                                        tokenSheet = current.tokenSheet.copy(mint = resolvedMint),
+                                    )
+                                } else {
+                                    // Sheet was dismissed while resolving pool: clear loading flag cleanly
+                                    current.copy(isLoadingTokenReview = false)
+                                }
                             }
-                            if (isActive && tokenInspectGeneration.get() == requestGeneration && _uiState.value.tokenSheet.isVisible) {
-                                inspectToken(
-                                    mint = resolvedMint,
+                            if (shouldContinue && isActive && tokenInspectGeneration.get() == requestGeneration) {
+                                executeTokenReviewForGeneration(
+                                    cleanMint = resolvedMint,
                                     cluster = SolanaCluster.MAINNET_BETA,
                                     openSheet = true,
-                                    originalUrl = originalUrl,
-                                    source = source,
+                                    verifyAccountType = false,
                                     decisionKey = decisionKey,
                                     triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                                    requestGeneration = requestGeneration,
                                 )
                             }
                         }
@@ -2019,6 +2647,8 @@ class AppViewModel(
                         reviewError = null,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -2035,8 +2665,22 @@ class AppViewModel(
         mint: String,
         cluster: SolanaCluster,
         workerErr: String,
+        prefetchedAccount: SolanaAccountInfo? = null,
+        skipRpcFetch: Boolean = false,
     ): TokenReviewResponse? {
-        val account = runCatching { rpcClient.getAccountInfo(cluster, mint) }.getOrNull() ?: return null
+        val account = prefetchedAccount
+            ?: if (skipRpcFetch) {
+                null
+            } else {
+                try {
+                    rpcClient.getAccountInfo(cluster, mint)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            ?: return null
         val decoded = runCatching { LocalSolanaPrimitives.decodeTokenMint(account.data) }.getOrNull() ?: return null
         val tokenProgram = when (account.owner) {
             LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> "token-2022"
@@ -2258,6 +2902,8 @@ class AppViewModel(
                         reviewError = null,
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // If on-chain RPC is completely unreachable, show honest error (NEVER fake local verification!)
                 _uiState.update {
@@ -2501,7 +3147,7 @@ class AppViewModel(
                 navigateTo(AppDestination.CONFIRMATION_HISTORY)
             }
             if (outcome.submissionState == SubmissionState.CONFIRMED) {
-                refreshWalletExposure()
+                markWalletExposureStaleOrRefreshIfVisible()
             }
         }
     }
@@ -2584,16 +3230,57 @@ class AppViewModel(
         if (_uiState.value.wallet.activeCluster != SolanaCluster.DEVNET) {
             switchCluster(SolanaCluster.DEVNET)
         }
-        navigateTo(AppDestination.BROWSER)
+        cancelActiveTokenInspection()
+        cancelPendingBrowserWalletInteraction(rejectPending = true)
         val analysis = LocalDomainAnalyzer.analyze(targetUrl)
+        val priorDestination = _uiState.value.currentDestination
+        if (priorDestination != AppDestination.BROWSER) {
+            backStack.addLast(priorDestination)
+        }
+        val priorUrl = _uiState.value.browserState.currentUrl
+        val nowMs = System.currentTimeMillis()
+        val updatedTracker = updateNavTracker { prev ->
+            prev.copy(
+                navigationEpoch = prev.navigationEpoch + 1L,
+                navigationEpochAtMs = nowMs,
+                pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, targetUrl),
+                pendingTargetUrl = targetUrl,
+                pendingTargetConfirmedStarted = false,
+                hasCommittedCurrentPage = false,
+                returnedHomeFromBrowser = false,
+                allowedSuspiciousHost = null,
+                pendingProceedSuspiciousUrl = null,
+                pendingTokenContinueUrl = null,
+                approvedTokenDecisionKeys = emptySet(),
+                approvedDecisionCommitted = false,
+                lastDismissedDecisionKey = null,
+            )
+        }
         _uiState.update { current ->
             current.copy(
+                currentDestination = AppDestination.BROWSER,
+                browserNavigationNonce = updatedTracker.navigationEpoch,
+                approvedTokenDecisionKey = null,
+                isQrScannerOpen = false,
+                scanSuspiciousSiteSheet = null,
+                scanUnsupportedInputError = null,
+                inputBannerMessage = null,
+                isLoadingTokenReview = false,
+                tokenSheet = InstantTokenSheetState(),
                 browserState = current.browserState.copy(
                     currentUrl = targetUrl,
                     currentHost = analysis.normalizedHost.ifBlank { BrowserFirewallBridge.APP_ASSETS_DOMAIN },
                     domainLabel = DomainRiskLabel.KNOWN_DOMAIN,
                     suspiciousSiteSheet = null,
+                    pendingConnectReview = null,
+                    pendingMessageReview = null,
+                    pendingTransactionImpact = null,
+                    statusMessage = null,
                     errorMessage = null,
+                    isLoadingPage = true,
+                    isProcessingWallet = false,
+                    approvedTokenDecisionKey = null,
+                    navigationNonce = updatedTracker.navigationEpoch,
                 ),
             )
         }
@@ -2605,73 +3292,197 @@ class AppViewModel(
         val decision = UnifiedUrlRouter.route(trimmed, GateInvocationSource.LINK_CLICK)
         val analysis = decision.domainAnalysis
         val label = analysis.trustLabel.toBrowserLabel()
+        val resolvedHost = analysis.normalizedHost.ifBlank { decision.normalizedHost }
+        val targetCanonicalHost = canonicalHostKey(resolvedHost)
+        val currentCanonicalHost = canonicalHostKey(_uiState.value.browserState.currentHost)
+        val isCrossOrigin = currentCanonicalHost.isNotEmpty() &&
+            targetCanonicalHost.isNotEmpty() &&
+            currentCanonicalHost != targetCanonicalHost
+        cancelPendingBrowserWalletInteraction(rejectPending = isCrossOrigin)
+
+        val priorUrl = _uiState.value.browserState.currentUrl
+        val nowMs = System.currentTimeMillis()
+        val trackerSnapshot = readNavTracker()
 
         when (decision.destination) {
             RouteDestination.SECURITY_WARNING -> {
-                cancelActiveTokenInspection()
-                clearApprovedTokenDecision()
                 val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
-                pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
+                if (!isBlocklisted &&
+                    decision.classification == UrlClassification.SUSPICIOUS &&
+                    isAllowedSuspiciousHost(targetCanonicalHost, trackerSnapshot.allowedSuspiciousHost) &&
+                    DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)
+                ) {
+                    cancelActiveTokenInspection()
+                    val updatedTracker = updateNavTracker { prev ->
+                        prev.copy(
+                            navigationEpoch = prev.navigationEpoch + 1L,
+                            navigationEpochAtMs = nowMs,
+                            pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                            pendingTargetUrl = decision.normalizedUrl,
+                            pendingTargetConfirmedStarted = false,
+                            hasCommittedCurrentPage = false,
+                            returnedHomeFromBrowser = false,
+                            pendingProceedSuspiciousUrl = null,
+                            pendingTokenContinueUrl = null,
+                            approvedTokenDecisionKeys = emptySet(),
+                            approvedDecisionCommitted = false,
+                            lastDismissedDecisionKey = null,
+                        )
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            browserNavigationNonce = updatedTracker.navigationEpoch,
+                            approvedTokenDecisionKey = null,
+                            isLoadingTokenReview = false,
+                            tokenSheet = InstantTokenSheetState(),
+                            browserState = current.browserState.copy(
+                                currentUrl = decision.normalizedUrl,
+                                currentHost = resolvedHost,
+                                domainLabel = label,
+                                suspiciousSiteSheet = null,
+                                statusMessage = null,
+                                errorMessage = null,
+                                isLoadingPage = true,
+                                approvedTokenDecisionKey = null,
+                                navigationNonce = updatedTracker.navigationEpoch,
+                            ),
+                        )
+                    }
+                    return
+                }
+
+                cancelActiveTokenInspection()
+                updateNavTracker { prev ->
+                    prev.copy(
+                        allowedSuspiciousHost = null,
+                        pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl,
+                        pendingTokenContinueUrl = null,
+                        approvedTokenDecisionKeys = emptySet(),
+                        approvedDecisionCommitted = false,
+                        lastDismissedDecisionKey = null,
+                    )
+                }
                 _uiState.update { current ->
                     current.copy(
+                        approvedTokenDecisionKey = null,
                         isLoadingTokenReview = false,
-                        tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
+                        tokenSheet = InstantTokenSheetState(),
                         browserState = current.browserState.copy(
-                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { trimmed } },
-                                url = decision.normalizedUrl,
-                                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
-                                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
-                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
-                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            suspiciousSiteSheet = buildSuspiciousWebsiteInfo(
+                                decision = decision,
+                                fallbackHost = trimmed,
                             ),
+                            statusMessage = null,
                             errorMessage = null,
+                            isLoadingPage = false,
+                            approvedTokenDecisionKey = null,
                         ),
                     )
                 }
             }
             RouteDestination.TOKEN_OR_TX_REVIEW -> {
-                if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                if (matchesApprovedTokenDecision(decision.decisionKey) &&
+                    DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)
+                ) {
                     cancelActiveTokenInspection()
-                    pendingProceedSuspiciousUrl = null
-                    val activeKey = approvedTokenDecisionKey
+                    val activeKey = _uiState.value.approvedTokenDecisionKey ?: decision.decisionKey
+                    val updatedTracker = updateNavTracker { prev ->
+                        prev.copy(
+                            navigationEpoch = prev.navigationEpoch + 1L,
+                            navigationEpochAtMs = nowMs,
+                            pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                            pendingTargetUrl = decision.normalizedUrl,
+                            pendingTargetConfirmedStarted = false,
+                            hasCommittedCurrentPage = false,
+                            returnedHomeFromBrowser = false,
+                            allowedSuspiciousHost = null,
+                            pendingProceedSuspiciousUrl = null,
+                            pendingTokenContinueUrl = null,
+                            lastDismissedDecisionKey = null,
+                        )
+                    }
                     _uiState.update { current ->
                         current.copy(
+                            browserNavigationNonce = updatedTracker.navigationEpoch,
                             approvedTokenDecisionKey = activeKey,
                             isLoadingTokenReview = false,
-                            tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
+                            tokenSheet = InstantTokenSheetState(),
                             browserState = current.browserState.copy(
                                 currentUrl = decision.normalizedUrl,
-                                currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                                currentHost = resolvedHost,
                                 domainLabel = label,
                                 suspiciousSiteSheet = null,
+                                statusMessage = null,
                                 errorMessage = null,
+                                isLoadingPage = true,
                                 approvedTokenDecisionKey = activeKey,
+                                navigationNonce = updatedTracker.navigationEpoch,
                             ),
                         )
                     }
                 } else {
                     clearApprovedTokenDecision()
-                    pendingProceedSuspiciousUrl = null
+                    updateNavTracker { prev ->
+                        prev.copy(
+                            allowedSuspiciousHost = null,
+                            pendingProceedSuspiciousUrl = null,
+                            lastDismissedDecisionKey = null,
+                        )
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            browserState = current.browserState.copy(
+                                suspiciousSiteSheet = null,
+                                statusMessage = null,
+                                errorMessage = null,
+                                isLoadingPage = false,
+                            ),
+                        )
+                    }
                     handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = false)
                 }
             }
             RouteDestination.INTERNAL_DAPP_BROWSER,
             RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
+                if (!DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)) return
                 cancelActiveTokenInspection()
-                clearApprovedTokenDecision()
-                pendingProceedSuspiciousUrl = null
+                val keepSuspiciousHost = isAllowedSuspiciousHost(
+                    targetCanonicalHost,
+                    trackerSnapshot.allowedSuspiciousHost,
+                )
+                val updatedTracker = updateNavTracker { prev ->
+                    prev.copy(
+                        navigationEpoch = prev.navigationEpoch + 1L,
+                        navigationEpochAtMs = nowMs,
+                        pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                        pendingTargetUrl = decision.normalizedUrl,
+                        pendingTargetConfirmedStarted = false,
+                        hasCommittedCurrentPage = false,
+                        returnedHomeFromBrowser = false,
+                        allowedSuspiciousHost = if (keepSuspiciousHost) prev.allowedSuspiciousHost else null,
+                        pendingProceedSuspiciousUrl = null,
+                        pendingTokenContinueUrl = null,
+                        approvedTokenDecisionKeys = emptySet(),
+                        approvedDecisionCommitted = false,
+                        lastDismissedDecisionKey = null,
+                    )
+                }
                 _uiState.update { current ->
                     current.copy(
+                        browserNavigationNonce = updatedTracker.navigationEpoch,
+                        approvedTokenDecisionKey = null,
                         isLoadingTokenReview = false,
-                        tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
+                        tokenSheet = InstantTokenSheetState(),
                         browserState = current.browserState.copy(
                             currentUrl = decision.normalizedUrl,
-                            currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                            currentHost = resolvedHost,
                             domainLabel = label,
                             suspiciousSiteSheet = null,
+                            statusMessage = null,
                             errorMessage = null,
+                            isLoadingPage = true,
                             approvedTokenDecisionKey = null,
+                            navigationNonce = updatedTracker.navigationEpoch,
                         ),
                     )
                 }
@@ -2680,106 +3491,244 @@ class AppViewModel(
     }
 
     fun onBrowserPageUrlChanged(url: String?) {
-        if (url.isNullOrBlank()) return
-        val decision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
+        val clean = url?.trim().orEmpty()
+        if (clean.isEmpty() || !DefaultBrowserManager.isHttpOrHttpsUrl(clean)) return
+        // Never resurrect WebView after returning to Browser Home
+        if (_uiState.value.browserState.currentUrl.isNullOrBlank()) return
+        val trackerSnapshot = readNavTracker()
+        // Drop delayed callbacks from the outgoing page right after starting a new navigation
+        if (isStaleOutgoingCallback(clean, trackerSnapshot)) return
+
+        val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
         val analysis = decision.domainAnalysis
-        val label = if (url == BrowserFirewallBridge.DEMO_DAPP_URL) {
+        val label = if (clean == BrowserFirewallBridge.DEMO_DAPP_URL) {
             DomainRiskLabel.KNOWN_DOMAIN
         } else {
             analysis.trustLabel.toBrowserLabel()
         }
+        val targetHost = canonicalHostKey(analysis.normalizedHost.ifBlank { decision.normalizedHost })
+
+        updateNavTracker { prev ->
+            val clearSuspicious = prev.allowedSuspiciousHost != null &&
+                targetHost.isNotEmpty() &&
+                !isAllowedSuspiciousHost(targetHost, prev.allowedSuspiciousHost) &&
+                !isChallengeRedirectUrl(clean, targetHost)
+            val isApprovedTarget = decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
+                matchesApprovedTokenDecision(decision.decisionKey)
+            prev.copy(
+                pendingTargetConfirmedStarted = true,
+                pendingOutgoingUrl = null,
+                allowedSuspiciousHost = if (clearSuspicious) null else prev.allowedSuspiciousHost,
+                approvedDecisionCommitted = prev.approvedDecisionCommitted || isApprovedTarget,
+            )
+        }
+
         // Preserve approvedTokenDecisionKey across same-host redirects (http->https, www., ?tab=,
-        // Cloudflare challenges) until onBrowserPageFinished or navigation to a different destination.
-        val activeApprovedKey = approvedTokenDecisionKey
+        // Cloudflare challenges) until navigating to a different destination or bare homepage.
+        val activeApprovedKey = _uiState.value.approvedTokenDecisionKey
         if (activeApprovedKey != null &&
-            !shouldPreserveApprovedTokenDecisionOnRedirect(url, decision, activeApprovedKey)
+            !shouldPreserveApprovedTokenDecisionOnRedirect(clean, decision, activeApprovedKey)
         ) {
             clearApprovedTokenDecision()
         }
         _uiState.update { current ->
+            if (current.browserState.currentUrl.isNullOrBlank()) return@update current
             current.copy(
                 browserState = current.browserState.copy(
-                    currentUrl = url,
+                    currentUrl = clean,
                     currentHost = analysis.normalizedHost.ifBlank { current.browserState.currentHost },
                     domainLabel = label,
                 ),
             )
         }
-        if (url != BrowserFirewallBridge.DEMO_DAPP_URL) {
-            historyStore.recordVisitedUrl(url)
+        if (clean != BrowserFirewallBridge.DEMO_DAPP_URL) {
+            recordBrowserHistoryIfChanged(clean)
         }
     }
 
     fun onBrowserPageFinished(url: String?) {
-        if (url.isNullOrBlank()) return
-        val decision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
-        val activeApprovedKey = approvedTokenDecisionKey
-        val shouldClearApproved = activeApprovedKey != null && (
-            (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-                UnifiedUrlRouter.isSameDecision(activeApprovedKey, decision.decisionKey)) ||
-                !shouldPreserveApprovedTokenDecisionOnRedirect(url, decision, activeApprovedKey)
-            )
-        if (shouldClearApproved) {
-            // Exact-once token approval consumed cleanly on page load completion
-            approvedTokenDecisionKey = null
-            pendingTokenContinueUrl = null
+        val clean = url?.trim().orEmpty()
+        if (clean.isEmpty() || !DefaultBrowserManager.isHttpOrHttpsUrl(clean)) {
+            _uiState.update { current ->
+                if (current.browserState.isLoadingPage) {
+                    current.copy(browserState = current.browserState.copy(isLoadingPage = false))
+                } else {
+                    current
+                }
+            }
+            return
         }
+        if (_uiState.value.browserState.currentUrl.isNullOrBlank()) {
+            _uiState.update { current ->
+                if (current.browserState.isLoadingPage) {
+                    current.copy(browserState = current.browserState.copy(isLoadingPage = false))
+                } else {
+                    current
+                }
+            }
+            return
+        }
+        val trackerSnapshot = readNavTracker()
+        if (isStaleOutgoingCallback(clean, trackerSnapshot)) return
+
+        val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
+        val activeApprovedKey = _uiState.value.approvedTokenDecisionKey
+        val finishedOnApprovedToken = activeApprovedKey != null &&
+            decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
+            matchesApprovedTokenDecision(decision.decisionKey)
+        val shouldClearApproved = activeApprovedKey != null &&
+            !finishedOnApprovedToken &&
+            !shouldPreserveApprovedTokenDecisionOnRedirect(clean, decision, activeApprovedKey)
+
+        updateNavTracker { prev ->
+            prev.copy(
+                hasCommittedCurrentPage = true,
+                pendingTargetConfirmedStarted = true,
+                pendingOutgoingUrl = null,
+                approvedDecisionCommitted = when {
+                    shouldClearApproved -> false
+                    finishedOnApprovedToken -> true
+                    else -> prev.approvedDecisionCommitted
+                },
+                approvedTokenDecisionKeys = if (shouldClearApproved) emptySet() else prev.approvedTokenDecisionKeys,
+                pendingTokenContinueUrl = if (!_uiState.value.tokenSheet.isVisible &&
+                    (finishedOnApprovedToken || shouldClearApproved)
+                ) {
+                    null
+                } else {
+                    prev.pendingTokenContinueUrl
+                },
+            )
+        }
+
         _uiState.update { current ->
-            val clearKey = shouldClearApproved ||
-                (approvedTokenDecisionKey == null &&
-                    (current.approvedTokenDecisionKey != null || current.browserState.approvedTokenDecisionKey != null))
             current.copy(
-                approvedTokenDecisionKey = if (clearKey) null else current.approvedTokenDecisionKey,
+                approvedTokenDecisionKey = if (shouldClearApproved) null else current.approvedTokenDecisionKey,
                 browserState = current.browserState.copy(
                     isLoadingPage = false,
-                    approvedTokenDecisionKey = if (clearKey) null else current.browserState.approvedTokenDecisionKey,
+                    approvedTokenDecisionKey = if (shouldClearApproved) {
+                        null
+                    } else {
+                        current.browserState.approvedTokenDecisionKey
+                    },
                 ),
             )
         }
     }
 
     fun shouldAllowBrowserNavigation(targetUrl: String): Boolean {
-        if (targetUrl == allowedSuspiciousUrlOnce) {
-            allowedSuspiciousUrlOnce = null
-            return true
-        }
-        val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
+        val clean = targetUrl.trim()
+        if (clean.isEmpty()) return false
+        val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
         val analysis = decision.domainAnalysis
+        val targetHost = canonicalHostKey(analysis.normalizedHost.ifBlank { decision.normalizedHost })
+        val trackerSnapshot = readNavTracker()
+
         return when (decision.destination) {
             RouteDestination.SECURITY_WARNING -> {
-                clearApprovedTokenDecision()
                 val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
-                pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
+                if (!isBlocklisted &&
+                    decision.classification == UrlClassification.SUSPICIOUS &&
+                    isAllowedSuspiciousHost(targetHost, trackerSnapshot.allowedSuspiciousHost)
+                ) {
+                    if (!sameCanonicalBrowserUrl(clean, trackerSnapshot.pendingOutgoingUrl)) {
+                        updateNavTracker { prev ->
+                            prev.copy(
+                                pendingTargetConfirmedStarted = true,
+                                pendingOutgoingUrl = null,
+                            )
+                        }
+                    }
+                    return true
+                }
+                cancelActiveTokenInspection()
+                updateNavTracker { prev ->
+                    prev.copy(
+                        allowedSuspiciousHost = null,
+                        pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl,
+                        pendingTokenContinueUrl = null,
+                        approvedTokenDecisionKeys = emptySet(),
+                        approvedDecisionCommitted = false,
+                    )
+                }
                 _uiState.update { current ->
                     current.copy(
+                        approvedTokenDecisionKey = null,
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                         browserState = current.browserState.copy(
-                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { targetUrl } },
-                                url = decision.normalizedUrl,
-                                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
-                                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
-                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
-                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            suspiciousSiteSheet = buildSuspiciousWebsiteInfo(
+                                decision = decision,
+                                fallbackHost = clean,
                             ),
+                            isLoadingPage = false,
+                            approvedTokenDecisionKey = null,
                         ),
                     )
                 }
                 false
             }
             RouteDestination.TOKEN_OR_TX_REVIEW -> {
-                if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                if (matchesApprovedTokenDecision(decision.decisionKey)) {
+                    updateNavTracker { prev ->
+                        prev.copy(
+                            pendingTargetConfirmedStarted = true,
+                            pendingOutgoingUrl = null,
+                        )
+                    }
                     true
                 } else {
                     clearApprovedTokenDecision()
+                    updateNavTracker { prev ->
+                        prev.copy(
+                            allowedSuspiciousHost = null,
+                            pendingProceedSuspiciousUrl = null,
+                        )
+                    }
+                    val currentSheet = _uiState.value.tokenSheet
+                    if (currentSheet.isVisible &&
+                        matchesDecisionKey(currentSheet.decisionKey, decision.decisionKey)
+                    ) {
+                        _uiState.update { current ->
+                            current.copy(
+                                browserState = current.browserState.copy(
+                                    suspiciousSiteSheet = null,
+                                    isLoadingPage = false,
+                                ),
+                            )
+                        }
+                        return false
+                    }
+                    _uiState.update { current ->
+                        current.copy(
+                            browserState = current.browserState.copy(
+                                suspiciousSiteSheet = null,
+                                isLoadingPage = false,
+                            ),
+                        )
+                    }
                     handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = false)
                     false
                 }
             }
             RouteDestination.INTERNAL_DAPP_BROWSER,
             RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
-                // Do not clear approvedTokenDecisionKey on intermediate redirects (http->https,
-                // www., ?tab=, Cloudflare challenges); consume in onBrowserPageFinished() or
-                // clear on brand-new navigateBrowserUrl() / goBrowserHome().
+                updateNavTracker { prev ->
+                    val clearSuspicious = prev.allowedSuspiciousHost != null &&
+                        targetHost.isNotEmpty() &&
+                        !isAllowedSuspiciousHost(targetHost, prev.allowedSuspiciousHost) &&
+                        !isChallengeRedirectUrl(clean, targetHost)
+                    val confirmsStart = prev.pendingTargetUrl != null &&
+                        !sameCanonicalBrowserUrl(clean, prev.pendingOutgoingUrl)
+                    prev.copy(
+                        allowedSuspiciousHost = if (clearSuspicious) null else prev.allowedSuspiciousHost,
+                        pendingTargetConfirmedStarted = prev.pendingTargetConfirmedStarted || confirmsStart,
+                        pendingOutgoingUrl = if (confirmsStart) null else prev.pendingOutgoingUrl,
+                    )
+                }
+                // Preserve approvedTokenDecisionKey across intermediate redirects (http->https,
+                // www., ?tab=, Cloudflare challenges); cleared when committed to a different page
+                // or on brand-new navigateBrowserUrl() / goBrowserHome().
                 true
             }
         }
@@ -2788,43 +3737,77 @@ class AppViewModel(
     fun onBrowserSpaRouteCandidate(targetUrl: String) {
         val clean = targetUrl.trim()
         if (clean.isEmpty()) return
+        val stateSnapshot = _uiState.value
+        if (stateSnapshot.currentDestination != AppDestination.BROWSER) return
+        val trackerSnapshot = readNavTracker()
+        if (trackerSnapshot.returnedHomeFromBrowser && stateSnapshot.browserState.currentUrl.isNullOrBlank()) {
+            return
+        }
+        if (isStaleOutgoingCallback(clean, trackerSnapshot)) return
+
         val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
+        val targetHost = canonicalHostKey(decision.domainAnalysis.normalizedHost.ifBlank { decision.normalizedHost })
         when (decision.destination) {
             RouteDestination.SECURITY_WARNING -> {
-                clearApprovedTokenDecision()
-                val analysis = decision.domainAnalysis
                 val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
-                pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
+                if (!isBlocklisted &&
+                    decision.classification == UrlClassification.SUSPICIOUS &&
+                    isAllowedSuspiciousHost(targetHost, trackerSnapshot.allowedSuspiciousHost)
+                ) {
+                    return
+                }
+                cancelActiveTokenInspection()
+                updateNavTracker { prev ->
+                    prev.copy(
+                        allowedSuspiciousHost = null,
+                        pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl,
+                        pendingTokenContinueUrl = null,
+                        approvedTokenDecisionKeys = emptySet(),
+                        approvedDecisionCommitted = false,
+                    )
+                }
                 _uiState.update { current ->
                     current.copy(
+                        approvedTokenDecisionKey = null,
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
                         browserState = current.browserState.copy(
-                            suspiciousSiteSheet = SuspiciousWebsiteInfo(
-                                host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { clean } },
-                                url = decision.normalizedUrl,
-                                domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
-                                headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
-                                reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
-                                matchedKnownDomain = analysis.resemblesKnownDomain,
+                            suspiciousSiteSheet = buildSuspiciousWebsiteInfo(
+                                decision = decision,
+                                fallbackHost = clean,
                             ),
+                            isLoadingPage = false,
+                            approvedTokenDecisionKey = null,
                         ),
                     )
                 }
             }
             RouteDestination.TOKEN_OR_TX_REVIEW -> {
-                if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                if (matchesApprovedTokenDecision(decision.decisionKey)) {
                     return
                 }
-                val currentSheet = _uiState.value.tokenSheet
+                val currentSheet = stateSnapshot.tokenSheet
                 if (currentSheet.isVisible &&
-                    UnifiedUrlRouter.isSameDecision(currentSheet.decisionKey, decision.decisionKey)
+                    matchesDecisionKey(currentSheet.decisionKey, decision.decisionKey)
                 ) {
                     return
+                }
+                if (isRecentlyDismissedSpaDecision(decision.decisionKey, trackerSnapshot)) {
+                    return
+                }
+                _uiState.update { current ->
+                    current.copy(
+                        browserState = current.browserState.copy(
+                            suspiciousSiteSheet = null,
+                            isLoadingPage = false,
+                        ),
+                    )
                 }
                 handleBrowserTokenOrTxDecision(decision, triggeredFromSpa = true)
             }
             RouteDestination.INTERNAL_DAPP_BROWSER,
             RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
-                val activeApprovedKey = approvedTokenDecisionKey
+                val activeApprovedKey = stateSnapshot.approvedTokenDecisionKey
                 if (activeApprovedKey != null &&
                     !shouldPreserveApprovedTokenDecisionOnRedirect(clean, decision, activeApprovedKey)
                 ) {
@@ -2835,35 +3818,125 @@ class AppViewModel(
     }
 
     fun continueTokenToBrowserWebsite(urlOverride: String? = null) {
-        cancelActiveTokenInspection()
-        val sheet = _uiState.value.tokenSheet
+        val stateSnapshot = _uiState.value
+        val sheet = stateSnapshot.tokenSheet
+        val trackerSnapshot = readNavTracker()
         val targetUrl = urlOverride?.trim()?.takeIf { it.isNotEmpty() }
             ?: sheet.originalUrl?.trim()?.takeIf { it.isNotEmpty() }
-            ?: pendingTokenContinueUrl?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return
+            ?: trackerSnapshot.pendingTokenContinueUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (targetUrl == null) {
+            dismissTokenSheet()
+            return
+        }
 
+        cancelActiveTokenInspection()
         val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
-        val decisionKey = decision.decisionKey ?: sheet.decisionKey
-        approvedTokenDecisionKey = decisionKey
-        pendingTokenContinueUrl = null
-
         val analysis = decision.domainAnalysis
+        val resolvedHost = analysis.normalizedHost.ifBlank { decision.normalizedHost }
+        val targetCanonicalHost = canonicalHostKey(resolvedHost)
+        val currentCanonicalHost = canonicalHostKey(stateSnapshot.browserState.currentHost)
+        val isCrossOrigin = currentCanonicalHost.isNotEmpty() &&
+            targetCanonicalHost.isNotEmpty() &&
+            currentCanonicalHost != targetCanonicalHost
+
+        if (decision.destination == RouteDestination.SECURITY_WARNING) {
+            val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
+            cancelPendingBrowserWalletInteraction(rejectPending = true)
+            updateNavTracker { prev ->
+                prev.copy(
+                    allowedSuspiciousHost = null,
+                    pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl,
+                    pendingTokenContinueUrl = null,
+                    approvedTokenDecisionKeys = emptySet(),
+                    approvedDecisionCommitted = false,
+                    lastDismissedDecisionKey = null,
+                )
+            }
+            if (stateSnapshot.currentDestination != AppDestination.BROWSER) {
+                backStack.addLast(stateSnapshot.currentDestination)
+            }
+            _uiState.update { current ->
+                current.copy(
+                    currentDestination = AppDestination.BROWSER,
+                    approvedTokenDecisionKey = null,
+                    isQrScannerOpen = false,
+                    scanSuspiciousSiteSheet = null,
+                    scanUnsupportedInputError = null,
+                    inputBannerMessage = null,
+                    isLoadingTokenReview = false,
+                    tokenSheet = InstantTokenSheetState(),
+                    browserState = current.browserState.copy(
+                        suspiciousSiteSheet = buildSuspiciousWebsiteInfo(
+                            decision = decision,
+                            fallbackHost = targetUrl,
+                        ),
+                        statusMessage = null,
+                        errorMessage = null,
+                        isLoadingPage = false,
+                        approvedTokenDecisionKey = null,
+                    ),
+                )
+            }
+            return
+        }
+
+        if (!DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)) {
+            dismissTokenSheet()
+            return
+        }
+
+        cancelPendingBrowserWalletInteraction(rejectPending = isCrossOrigin)
+
+        val decisionKey = decision.decisionKey ?: sheet.decisionKey
+        val resolvedMintKey = sheet.mint?.takeIf { it.isNotBlank() }?.let { resolvedMint ->
+            targetCanonicalHost.takeIf { it.isNotEmpty() }?.let { host ->
+                "$host:token:$resolvedMint:${sheet.cluster.name}"
+            }
+        }
+        val approvedKeys = buildApprovedDecisionKeySet(decisionKey, sheet.decisionKey, resolvedMintKey)
+        val priorUrl = stateSnapshot.browserState.currentUrl
+        val nowMs = System.currentTimeMillis()
+        if (stateSnapshot.currentDestination != AppDestination.BROWSER) {
+            backStack.addLast(stateSnapshot.currentDestination)
+        }
+        val updatedTracker = updateNavTracker { prev ->
+            prev.copy(
+                navigationEpoch = prev.navigationEpoch + 1L,
+                navigationEpochAtMs = nowMs,
+                pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                pendingTargetUrl = decision.normalizedUrl,
+                pendingTargetConfirmedStarted = false,
+                hasCommittedCurrentPage = false,
+                returnedHomeFromBrowser = false,
+                allowedSuspiciousHost = null,
+                pendingProceedSuspiciousUrl = null,
+                pendingTokenContinueUrl = null,
+                approvedTokenDecisionKeys = approvedKeys,
+                approvedDecisionCommitted = false,
+                lastDismissedDecisionKey = null,
+            )
+        }
         _uiState.update { current ->
             current.copy(
                 currentDestination = AppDestination.BROWSER,
+                browserNavigationNonce = updatedTracker.navigationEpoch,
                 approvedTokenDecisionKey = decisionKey,
+                isQrScannerOpen = false,
+                scanSuspiciousSiteSheet = null,
+                scanUnsupportedInputError = null,
+                inputBannerMessage = null,
                 isLoadingTokenReview = false,
-                tokenSheet = current.tokenSheet.copy(
-                    isVisible = false,
-                    isLoading = false,
-                ),
+                tokenSheet = InstantTokenSheetState(),
                 browserState = current.browserState.copy(
                     currentUrl = decision.normalizedUrl,
-                    currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                    currentHost = resolvedHost,
                     domainLabel = analysis.trustLabel.toBrowserLabel(),
                     suspiciousSiteSheet = null,
+                    statusMessage = null,
                     errorMessage = null,
+                    isLoadingPage = true,
                     approvedTokenDecisionKey = decisionKey,
+                    navigationNonce = updatedTracker.navigationEpoch,
                 ),
             )
         }
@@ -2897,6 +3970,14 @@ class AppViewModel(
                 )
             }
             is GateTarget.SquadsProposal -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+                _uiState.update {
+                    it.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
+                    )
+                }
                 openSquadsProposal(
                     multisigPda = target.multisigPda,
                     transactionIndex = target.transactionIndex,
@@ -2904,15 +3985,40 @@ class AppViewModel(
                 )
             }
             is GateTarget.SolanaPayRequest -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+                _uiState.update {
+                    it.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
+                    )
+                }
                 reviewSolanaUri(target.rawInput)
             }
             is GateTarget.RawTransactionReview -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+                _uiState.update {
+                    it.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
+                    )
+                }
                 reviewRawTransaction(
                     base64Tx = target.transactionBase64,
                     cluster = target.cluster,
                 )
             }
-            else -> Unit
+            else -> {
+                cancelActiveTokenInspection()
+                updateNavTracker { it.copy(pendingTokenContinueUrl = null) }
+                _uiState.update {
+                    it.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = InstantTokenSheetState(),
+                    )
+                }
+            }
         }
     }
 
@@ -2931,40 +4037,40 @@ class AppViewModel(
             return false
         }
         if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) {
-            return UnifiedUrlRouter.isSameDecision(activeApprovedKey, decision.decisionKey)
+            return matchesApprovedTokenDecision(decision.decisionKey)
         }
         val trimmed = url.trim()
         if (trimmed.equals("about:blank", ignoreCase = true)) {
             return true
         }
-        val lowerUrl = trimmed.lowercase()
-        val host = decision.normalizedHost.lowercase().removePrefix("www.")
-        val isChallengeRedirect = host.endsWith("cloudflare.com") ||
-            lowerUrl.contains("/cdn-cgi/") ||
-            lowerUrl.contains("__cf_chl") ||
-            lowerUrl.contains("cf_chl_") ||
-            lowerUrl.contains("cf_clearance") ||
-            lowerUrl.contains("turnstile")
-        if (isChallengeRedirect) {
+        val host = canonicalHostKey(decision.normalizedHost)
+        if (isChallengeRedirectUrl(trimmed, host)) {
             return true
         }
-        val approvedHost = activeApprovedKey.substringBefore(':').lowercase().removePrefix("www.")
+        val rawApprovedHost = canonicalHostKey(activeApprovedKey.substringBefore(':'))
+        val fallbackTargetHost = readNavTracker().pendingTargetUrl?.let { target ->
+            canonicalHostKey(LocalDomainAnalyzer.extractHostnameOnly(target))
+        }.orEmpty()
+        val approvedHost = if (rawApprovedHost.contains('.')) rawApprovedHost else fallbackTargetHost
         val isSameHost = approvedHost.isNotEmpty() &&
             host.isNotEmpty() &&
             (host == approvedHost || host.endsWith(".$approvedHost") || approvedHost.endsWith(".$host"))
         if (!isSameHost) {
             return false
         }
-        val parsedUri = runCatching { URI(trimmed) }.getOrNull()
-        val path = parsedUri?.rawPath.orEmpty()
-        val query = parsedUri?.rawQuery.orEmpty()
+        val (path, query) = extractRawPathAndQuery(trimmed)
         val isBareRootHomepage = (path.isEmpty() || path == "/") && query.isEmpty()
         return !isBareRootHomepage
     }
 
     private fun clearApprovedTokenDecision() {
-        approvedTokenDecisionKey = null
-        pendingTokenContinueUrl = null
+        updateNavTracker { prev ->
+            prev.copy(
+                pendingTokenContinueUrl = null,
+                approvedTokenDecisionKeys = emptySet(),
+                approvedDecisionCommitted = false,
+            )
+        }
         _uiState.update { current ->
             if (current.approvedTokenDecisionKey != null || current.browserState.approvedTokenDecisionKey != null) {
                 current.copy(
@@ -2981,60 +4087,139 @@ class AppViewModel(
 
     fun goBrowserHome() {
         cancelActiveTokenInspection()
-        browserFirewallController.clearMessages()
-        pendingProceedSuspiciousUrl = null
-        approvedTokenDecisionKey = null
-        pendingTokenContinueUrl = null
+        cancelPendingBrowserWalletInteraction(rejectPending = true)
+        val nowMs = System.currentTimeMillis()
+        val updatedTracker = updateNavTracker { prev ->
+            prev.copy(
+                navigationEpoch = prev.navigationEpoch + 1L,
+                navigationEpochAtMs = nowMs,
+                pendingOutgoingUrl = null,
+                pendingTargetUrl = null,
+                pendingTargetConfirmedStarted = false,
+                hasCommittedCurrentPage = false,
+                returnedHomeFromBrowser = true,
+                allowedSuspiciousHost = null,
+                pendingProceedSuspiciousUrl = null,
+                pendingTokenContinueUrl = null,
+                approvedTokenDecisionKeys = emptySet(),
+                approvedDecisionCommitted = false,
+                lastDismissedDecisionKey = null,
+            )
+        }
         _uiState.update { current ->
             current.copy(
+                browserNavigationNonce = updatedTracker.navigationEpoch,
                 approvedTokenDecisionKey = null,
                 isLoadingTokenReview = false,
-                tokenSheet = current.tokenSheet.copy(
-                    isVisible = false,
-                    isLoading = false,
-                ),
+                tokenSheet = InstantTokenSheetState(),
                 browserState = current.browserState.copy(
                     currentUrl = null,
                     currentHost = "",
                     domainLabel = DomainRiskLabel.UNKNOWN,
                     suspiciousSiteSheet = null,
+                    pendingConnectReview = null,
+                    pendingMessageReview = null,
+                    pendingTransactionImpact = null,
                     statusMessage = null,
                     errorMessage = null,
                     isLoadingPage = false,
+                    isProcessingWallet = false,
                     approvedTokenDecisionKey = null,
+                    navigationNonce = updatedTracker.navigationEpoch,
                 ),
             )
         }
     }
 
     fun dismissSuspiciousSiteSheet() {
-        pendingProceedSuspiciousUrl = null
+        updateNavTracker { it.copy(pendingProceedSuspiciousUrl = null) }
         _uiState.update { current ->
             current.copy(
-                browserState = current.browserState.copy(suspiciousSiteSheet = null),
+                browserState = current.browserState.copy(
+                    suspiciousSiteSheet = null,
+                    isLoadingPage = false,
+                ),
             )
         }
     }
 
     fun proceedSuspiciousBrowserUrl() {
-        val targetUrl = pendingProceedSuspiciousUrl ?: return
-        pendingProceedSuspiciousUrl = null
-        allowedSuspiciousUrlOnce = targetUrl
+        val targetUrl = synchronized(browserNavLock) {
+            val url = navTracker.pendingProceedSuspiciousUrl
+            navTracker = navTracker.copy(pendingProceedSuspiciousUrl = null)
+            url
+        } ?: return
         val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
+        if (decision.classification == UrlClassification.BLOCKLISTED ||
+            !DefaultBrowserManager.isHttpOrHttpsUrl(decision.normalizedUrl)
+        ) {
+            _uiState.update { current ->
+                current.copy(
+                    browserState = current.browserState.copy(
+                        suspiciousSiteSheet = null,
+                        isLoadingPage = false,
+                    ),
+                )
+            }
+            return
+        }
+        cancelActiveTokenInspection()
         val analysis = decision.domainAnalysis
+        val resolvedHost = analysis.normalizedHost.ifBlank { decision.normalizedHost }
+        val canonicalHost = canonicalHostKey(resolvedHost)
+        val currentCanonicalHost = canonicalHostKey(_uiState.value.browserState.currentHost)
+        val isCrossOrigin = currentCanonicalHost.isNotEmpty() &&
+            canonicalHost.isNotEmpty() &&
+            currentCanonicalHost != canonicalHost
+        cancelPendingBrowserWalletInteraction(rejectPending = isCrossOrigin)
+
+        val priorUrl = _uiState.value.browserState.currentUrl
+        val nowMs = System.currentTimeMillis()
+        val updatedTracker = updateNavTracker { prev ->
+            prev.copy(
+                navigationEpoch = prev.navigationEpoch + 1L,
+                navigationEpochAtMs = nowMs,
+                pendingOutgoingUrl = outgoingUrlIfDifferent(priorUrl, decision.normalizedUrl),
+                pendingTargetUrl = decision.normalizedUrl,
+                pendingTargetConfirmedStarted = false,
+                hasCommittedCurrentPage = false,
+                returnedHomeFromBrowser = false,
+                allowedSuspiciousHost = canonicalHost.ifEmpty { null },
+                pendingTokenContinueUrl = null,
+                approvedTokenDecisionKeys = emptySet(),
+                approvedDecisionCommitted = false,
+                lastDismissedDecisionKey = null,
+            )
+        }
         _uiState.update { current ->
             current.copy(
+                browserNavigationNonce = updatedTracker.navigationEpoch,
+                approvedTokenDecisionKey = null,
+                isLoadingTokenReview = false,
+                tokenSheet = InstantTokenSheetState(),
                 browserState = current.browserState.copy(
                     currentUrl = decision.normalizedUrl,
-                    currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                    currentHost = resolvedHost,
                     domainLabel = analysis.trustLabel.toBrowserLabel(),
                     suspiciousSiteSheet = null,
+                    statusMessage = null,
+                    errorMessage = null,
+                    isLoadingPage = true,
+                    approvedTokenDecisionKey = null,
+                    navigationNonce = updatedTracker.navigationEpoch,
                 ),
             )
         }
     }
 
     fun clearBrowserBanner() {
+        val ctrlState = browserFirewallController.uiState.value
+        if (!ctrlState.lastErrorMessage.isNullOrBlank()) {
+            dismissedControllerErrorMessage = ctrlState.lastErrorMessage
+        }
+        if (!ctrlState.lastEventMessage.isNullOrBlank()) {
+            dismissedControllerEventMessage = ctrlState.lastEventMessage
+        }
         browserFirewallController.clearMessages()
         _uiState.update { current ->
             current.copy(
@@ -3054,6 +4239,8 @@ class AppViewModel(
         }
 
     fun approvePendingBrowserRequest(host: ComponentActivity) {
+        dismissedControllerErrorMessage = null
+        dismissedControllerEventMessage = null
         scope.launch {
             val activeCluster = _uiState.value.wallet.activeCluster
             val result = browserFirewallController.approvePendingRequest(host)
@@ -3071,7 +4258,7 @@ class AppViewModel(
                         verifiedLocallyOnDevice = true,
                     ),
                 )
-                refreshWalletExposure()
+                markWalletExposureStaleOrRefreshIfVisible()
             }
         }
     }
@@ -3085,6 +4272,21 @@ class AppViewModel(
         val cluster = ctrl.activeCluster
         val connectedWallet = ctrl.connectedAddress ?: _uiState.value.wallet.connectedAddress
 
+        val rawError = ctrl.lastErrorMessage?.takeIf { it.isNotBlank() }
+        val rawEvent = ctrl.lastEventMessage?.takeIf { it.isNotBlank() }
+        if (rawError == null) {
+            dismissedControllerErrorMessage = null
+        }
+        if (rawEvent == null) {
+            dismissedControllerEventMessage = null
+        }
+        val effectiveError = rawError?.takeUnless { it == dismissedControllerErrorMessage }
+        val effectiveStatus = if (effectiveError != null) {
+            null
+        } else {
+            rawEvent?.takeUnless { it == dismissedControllerEventMessage }
+        }
+
         if (pending == null) {
             browserImpactJob?.cancel()
             _uiState.update { current ->
@@ -3094,8 +4296,8 @@ class AppViewModel(
                         connectedWalletAddress = connectedWallet,
                         activeCluster = cluster,
                         isProcessingWallet = ctrl.isProcessingWallet,
-                        statusMessage = ctrl.lastEventMessage,
-                        errorMessage = ctrl.lastErrorMessage,
+                        statusMessage = effectiveStatus,
+                        errorMessage = effectiveError,
                         pendingConnectReview = null,
                         pendingMessageReview = null,
                         pendingTransactionImpact = null,
@@ -3130,6 +4332,8 @@ class AppViewModel(
                     current.copy(
                         browserState = current.browserState.copy(
                             isProcessingWallet = ctrl.isProcessingWallet,
+                            statusMessage = effectiveStatus,
+                            errorMessage = effectiveError,
                             pendingConnectReview = connectInfo,
                             pendingMessageReview = null,
                             pendingTransactionImpact = null,
@@ -3168,6 +4372,8 @@ class AppViewModel(
                     current.copy(
                         browserState = current.browserState.copy(
                             isProcessingWallet = ctrl.isProcessingWallet,
+                            statusMessage = effectiveStatus,
+                            errorMessage = effectiveError,
                             pendingConnectReview = null,
                             pendingMessageReview = msgInfo,
                             pendingTransactionImpact = null,
@@ -3208,6 +4414,8 @@ class AppViewModel(
                     current.copy(
                         browserState = current.browserState.copy(
                             isProcessingWallet = ctrl.isProcessingWallet,
+                            statusMessage = effectiveStatus,
+                            errorMessage = effectiveError,
                             pendingConnectReview = null,
                             pendingMessageReview = msgInfo,
                             pendingTransactionImpact = null,
@@ -3228,6 +4436,8 @@ class AppViewModel(
                     current.copy(
                         browserState = current.browserState.copy(
                             isProcessingWallet = ctrl.isProcessingWallet,
+                            statusMessage = effectiveStatus,
+                            errorMessage = effectiveError,
                             pendingConnectReview = null,
                             pendingMessageReview = null,
                             pendingTransactionImpact = initial,
@@ -3462,9 +4672,43 @@ class AppViewModel(
     // -------------------------------------------------------------------------
 
     fun refreshWalletExposure() {
+        refreshWalletExposureInternal(userInitiated = true)
+    }
+
+    private fun triggerDeferredWalletDataRefreshIfNeeded() {
+        val wallet = _uiState.value.wallet
+        val connectedAddr = wallet.connectedAddress?.takeIf { it.isNotBlank() } ?: return
+        val scanKey = connectedAddr to wallet.activeCluster
+        if (lastExposureScanKey != scanKey || pendingExposureScanKey == scanKey) {
+            refreshWalletExposureInternal(userInitiated = false)
+        }
+        if (lastSgtWalletAddress != connectedAddr ||
+            (_uiState.value.sgtStatus == null && !_uiState.value.isLoadingSgt)
+        ) {
+            launchSgtVerification(connectedAddr)
+        }
+    }
+
+    private fun markWalletExposureStaleOrRefreshIfVisible() {
+        val wallet = _uiState.value.wallet
+        val connectedAddr = wallet.connectedAddress?.takeIf { it.isNotBlank() } ?: return
+        val scanKey = connectedAddr to wallet.activeCluster
+        lastExposureScanKey = null
+        pendingExposureScanKey = scanKey
+        if (_uiState.value.currentDestination == AppDestination.WALLET) {
+            refreshWalletExposureInternal(userInitiated = false)
+        }
+    }
+
+    private fun refreshWalletExposureInternal(userInitiated: Boolean) {
         val walletAddress = _uiState.value.wallet.connectedAddress?.takeIf { it.isNotBlank() }
         val cluster = _uiState.value.wallet.activeCluster
         if (walletAddress == null) {
+            exposureScanGeneration.incrementAndGet()
+            exposureScanJob?.cancel()
+            exposureScanJob = null
+            lastExposureScanKey = null
+            pendingExposureScanKey = null
             _uiState.update {
                 it.copy(
                     walletExposure = WalletExposureUiState(
@@ -3476,9 +4720,36 @@ class AppViewModel(
             return
         }
 
+        val scanKey = walletAddress to cluster
+        if (!userInitiated) {
+            val lastFailureAt = lastExposureNetworkFailureAtMs[scanKey]
+            if (lastFailureAt != null &&
+                (System.currentTimeMillis() - lastFailureAt) < EXPOSURE_NETWORK_FAILURE_COOLDOWN_MS
+            ) {
+                return
+            }
+            if (isNetworkLikelyUnavailable(applicationContext)) {
+                pendingExposureScanKey = scanKey
+                return
+            }
+        } else {
+            lastExposureNetworkFailureAtMs.remove(scanKey)
+        }
+
         exposureScanJob?.cancel()
+        val generation = exposureScanGeneration.incrementAndGet()
+        lastExposureScanKey = scanKey
+        pendingExposureScanKey = null
+
         exposureScanJob = scope.launch(workDispatcher) {
+            if (!isActive || exposureScanGeneration.get() != generation) return@launch
             _uiState.update { current ->
+                if (exposureScanGeneration.get() != generation ||
+                    current.wallet.connectedAddress != walletAddress ||
+                    current.wallet.activeCluster != cluster
+                ) {
+                    return@update current
+                }
                 current.copy(
                     walletExposure = current.walletExposure.copy(
                         isWalletConnected = true,
@@ -3491,6 +4762,8 @@ class AppViewModel(
 
             try {
                 val summary = walletExposureScanner.scanWallet(cluster, walletAddress)
+                if (!isActive || exposureScanGeneration.get() != generation) return@launch
+                lastExposureNetworkFailureAtMs.remove(scanKey)
                 val rows = summary.holdings.map { holding ->
                     ExposedTokenRowUi(
                         tokenAccount = holding.tokenAccountAddress,
@@ -3510,6 +4783,12 @@ class AppViewModel(
                 }
 
                 _uiState.update { current ->
+                    if (exposureScanGeneration.get() != generation ||
+                        current.wallet.connectedAddress != walletAddress ||
+                        current.wallet.activeCluster != cluster
+                    ) {
+                        return@update current
+                    }
                     current.copy(
                         skrBalanceUi = summary.skrBalanceUi ?: current.skrBalanceUi,
                         skrUsdValue = summary.skrUsdValue ?: current.skrUsdValue,
@@ -3529,13 +4808,34 @@ class AppViewModel(
                         ),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (exposureScanGeneration.get() != generation) return@launch
+                val isNetworkFailure = e is SolanaRpcException && e.isNetworkError
+                if (isNetworkFailure) {
+                    lastExposureNetworkFailureAtMs[scanKey] = System.currentTimeMillis()
+                    lastExposureScanKey = null
+                    pendingExposureScanKey = scanKey
+                }
+                val showErrorOnWallet = userInitiated || _uiState.value.currentDestination == AppDestination.WALLET
+                val formattedError = if (showErrorOnWallet) {
+                    formatWalletRpcError("Wallet scan unavailable", e)
+                } else {
+                    null
+                }
                 _uiState.update { current ->
+                    if (exposureScanGeneration.get() != generation ||
+                        current.wallet.connectedAddress != walletAddress ||
+                        current.wallet.activeCluster != cluster
+                    ) {
+                        return@update current
+                    }
                     current.copy(
                         walletExposure = current.walletExposure.copy(
                             isWalletConnected = true,
                             isLoading = false,
-                            errorMessage = "Wallet scan unavailable: ${e.message ?: "RPC error"}",
+                            errorMessage = formattedError,
                         ),
                     )
                 }
@@ -3610,10 +4910,21 @@ class AppViewModel(
                     )
                 }
                 navigateTo(AppDestination.TRANSACTION_REVIEW)
+            } catch (e: CancellationException) {
+                _uiState.update { current ->
+                    current.copy(
+                        walletExposure = current.walletExposure.copy(
+                            tokenRows = current.walletExposure.tokenRows.map {
+                                if (it.tokenAccount == row.tokenAccount) it.copy(isRevoking = false) else it
+                            },
+                        ),
+                    )
+                }
+                throw e
             } catch (e: Exception) {
                 _uiState.update { current ->
                     current.copy(
-                        inputBannerMessage = "Could not build revoke transaction: ${e.message ?: "RPC error"}",
+                        inputBannerMessage = formatWalletRpcError("Could not build revoke transaction", e),
                         walletExposure = current.walletExposure.copy(
                             tokenRows = current.walletExposure.tokenRows.map {
                                 if (it.tokenAccount == row.tokenAccount) it.copy(isRevoking = false) else it
@@ -3622,6 +4933,217 @@ class AppViewModel(
                     )
                 }
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Browser State-Machine & Connectivity Helpers
+    // -------------------------------------------------------------------------
+
+    private fun readNavTracker(): BrowserNavTracker = synchronized(browserNavLock) { navTracker }
+
+    private fun updateNavTracker(transform: (BrowserNavTracker) -> BrowserNavTracker): BrowserNavTracker =
+        synchronized(browserNavLock) {
+            val updated = transform(navTracker)
+            navTracker = updated
+            updated
+        }
+
+    private fun cancelPendingBrowserWalletInteraction(rejectPending: Boolean) {
+        if (rejectPending) {
+            browserImpactJob?.cancel()
+            browserImpactJob = null
+            if (browserFirewallController.uiState.value.pendingRequest != null) {
+                browserFirewallController.rejectPendingRequest("Navigation cancelled pending wallet request.")
+            }
+        }
+        dismissedControllerErrorMessage = null
+        dismissedControllerEventMessage = null
+        browserFirewallController.clearMessages()
+    }
+
+    private fun buildSuspiciousWebsiteInfo(
+        decision: RoutedUrlDecision,
+        fallbackHost: String,
+    ): SuspiciousWebsiteInfo {
+        val analysis = decision.domainAnalysis
+        val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
+        return SuspiciousWebsiteInfo(
+            host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { fallbackHost } },
+            url = decision.normalizedUrl,
+            domainLabel = if (isBlocklisted) DomainRiskLabel.BLOCKLISTED else DomainRiskLabel.SUSPICIOUS,
+            headline = if (isBlocklisted) "Blocklisted website" else "Suspicious website",
+            reasons = analysis.reasons.ifEmpty { listOf(analysis.summary) },
+            matchedKnownDomain = analysis.resemblesKnownDomain,
+        )
+    }
+
+    private fun isApprovedSuspiciousDecision(
+        cleanDecisionKey: String?,
+        decision: RoutedUrlDecision,
+    ): Boolean {
+        if (decision.classification != UrlClassification.SUSPICIOUS) return false
+        val provided = cleanDecisionKey?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (UnifiedUrlRouter.isSameDecision(provided, decision.decisionKey)) return true
+        val host = canonicalHostKey(decision.domainAnalysis.normalizedHost.ifBlank { decision.normalizedHost })
+        if (host.isEmpty()) return false
+        return provided.equals("suspicious:$host", ignoreCase = true) ||
+            provided.equals("$host:suspicious", ignoreCase = true)
+    }
+
+    private fun canonicalHostKey(host: String?): String =
+        host.orEmpty()
+            .trim()
+            .lowercase()
+            .trimEnd('.')
+            .removePrefix("www.")
+
+    private fun isAllowedSuspiciousHost(candidateHost: String?, allowedHost: String?): Boolean {
+        val allowed = canonicalHostKey(allowedHost)
+        val candidate = canonicalHostKey(candidateHost)
+        if (allowed.isEmpty() || candidate.isEmpty()) return false
+        return candidate == allowed || candidate.endsWith(".$allowed")
+    }
+
+    private fun canonicalizeBrowserUrlForCompare(raw: String?): String? {
+        val trimmed = raw?.trim()?.substringBefore('#')?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val schemeIdx = trimmed.indexOf("://")
+        if (schemeIdx <= 0) return trimmed.trimEnd('/')
+        val scheme = trimmed.substring(0, schemeIdx).lowercase()
+        val afterScheme = trimmed.substring(schemeIdx + 3)
+        val pathStart = afterScheme.indexOfFirst { it == '/' || it == '?' }
+        val authority = if (pathStart >= 0) afterScheme.substring(0, pathStart) else afterScheme
+        val rest = if (pathStart >= 0) afterScheme.substring(pathStart) else ""
+        val normalizedHost = canonicalHostKey(authority)
+        val normalizedRest = when {
+            rest.isEmpty() || rest == "/" -> ""
+            rest.startsWith("/?") -> "?" + rest.substring(2)
+            !rest.contains('?') -> rest.trimEnd('/')
+            else -> rest
+        }
+        return "$scheme://$normalizedHost$normalizedRest"
+    }
+
+    private fun sameCanonicalBrowserUrl(urlA: String?, urlB: String?): Boolean {
+        val a = canonicalizeBrowserUrlForCompare(urlA) ?: return false
+        val b = canonicalizeBrowserUrlForCompare(urlB) ?: return false
+        return a == b
+    }
+
+    private fun outgoingUrlIfDifferent(priorUrl: String?, targetUrl: String?): String? {
+        val cleanPrior = priorUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (sameCanonicalBrowserUrl(cleanPrior, targetUrl)) null else cleanPrior
+    }
+
+    private fun isStaleOutgoingCallback(url: String, tracker: BrowserNavTracker): Boolean {
+        if (tracker.pendingTargetConfirmedStarted) return false
+        val outgoing = tracker.pendingOutgoingUrl ?: return false
+        val elapsedMs = System.currentTimeMillis() - tracker.navigationEpochAtMs
+        if (elapsedMs < 0L || elapsedMs > STALE_OUTGOING_GUARD_MS) return false
+        return sameCanonicalBrowserUrl(url, outgoing)
+    }
+
+    private fun isRecentlyDismissedSpaDecision(decisionKey: String?, tracker: BrowserNavTracker): Boolean {
+        val dismissedKey = tracker.lastDismissedDecisionKey ?: return false
+        if (!matchesDecisionKey(dismissedKey, decisionKey)) return false
+        val elapsedMs = System.currentTimeMillis() - tracker.lastDismissedAtMs
+        return elapsedMs in 0L..SPA_DISMISS_SUPPRESSION_MS
+    }
+
+    private fun matchesDecisionKey(keyA: String?, keyB: String?): Boolean {
+        if (UnifiedUrlRouter.isSameDecision(keyA, keyB)) return true
+        val a = keyA?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val b = keyB?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val partsA = a.split(':')
+        val partsB = b.split(':')
+        if (partsA.size == 4 && partsB.size == 4 &&
+            partsA[0].equals(partsB[0], ignoreCase = true) &&
+            partsA[2] == partsB[2] &&
+            partsA[3].equals(partsB[3], ignoreCase = true)
+        ) {
+            val assetKinds = setOf("token", "account", "asset")
+            if (partsA[1] in assetKinds && partsB[1] in assetKinds) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun matchesApprovedTokenDecision(decisionKey: String?): Boolean {
+        if (decisionKey.isNullOrBlank()) return false
+        val activeKey = _uiState.value.approvedTokenDecisionKey
+        if (matchesDecisionKey(activeKey, decisionKey)) return true
+        val approvedKeys = readNavTracker().approvedTokenDecisionKeys
+        return approvedKeys.any { matchesDecisionKey(it, decisionKey) }
+    }
+
+    private fun buildApprovedDecisionKeySet(vararg keys: String?): Set<String> =
+        keys.mapNotNull { it?.trim()?.takeIf { value -> value.isNotEmpty() } }.toSet()
+
+    private fun isChallengeRedirectUrl(url: String, canonicalHost: String): Boolean {
+        val lowerUrl = url.lowercase()
+        return canonicalHost.endsWith("cloudflare.com") ||
+            lowerUrl.contains("/cdn-cgi/") ||
+            lowerUrl.contains("__cf_chl") ||
+            lowerUrl.contains("cf_chl_") ||
+            lowerUrl.contains("cf_clearance") ||
+            lowerUrl.contains("turnstile")
+    }
+
+    private fun extractRawPathAndQuery(url: String): Pair<String, String> {
+        val withoutFragment = url.trim().substringBefore('#')
+        val schemeIdx = withoutFragment.indexOf("://")
+        val afterScheme = if (schemeIdx >= 0) withoutFragment.substring(schemeIdx + 3) else withoutFragment
+        val pathStart = afterScheme.indexOfFirst { it == '/' || it == '?' }
+        if (pathStart < 0) return "" to ""
+        val pathAndQuery = afterScheme.substring(pathStart)
+        val queryIdx = pathAndQuery.indexOf('?')
+        return if (queryIdx >= 0) {
+            pathAndQuery.substring(0, queryIdx) to pathAndQuery.substring(queryIdx + 1)
+        } else {
+            pathAndQuery to ""
+        }
+    }
+
+    private fun recordBrowserHistoryIfChanged(url: String) {
+        val sanitizedKey = url.substringBefore('#').substringBefore('?').trimEnd('/')
+        if (sanitizedKey.isBlank()) return
+        val shouldPersist = synchronized(browserNavLock) {
+            if (navTracker.lastRecordedHistoryUrl == sanitizedKey) {
+                false
+            } else {
+                navTracker = navTracker.copy(lastRecordedHistoryUrl = sanitizedKey)
+                true
+            }
+        }
+        if (shouldPersist) {
+            scope.launch(workDispatcher) {
+                historyStore.recordVisitedUrl(url)
+            }
+        }
+    }
+
+    private fun isNetworkLikelyUnavailable(context: Context?): Boolean {
+        if (context == null) return false
+        return runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+            val activeNetwork = cm.activeNetwork ?: return true
+            val caps = cm.getNetworkCapabilities(activeNetwork) ?: return true
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(false)
+    }
+
+    private fun formatWalletRpcError(prefix: String, error: Throwable): String {
+        val raw = error.message?.trim().orEmpty()
+        val isConnectivityError = (error is SolanaRpcException && error.isNetworkError) ||
+            raw.contains("No network connectivity", ignoreCase = true) ||
+            raw.contains("Unable to resolve", ignoreCase = true) ||
+            raw.contains("timed out", ignoreCase = true)
+        return if (isConnectivityError) {
+            "$prefix: Solana RPC is temporarily unreachable. Check your connection and retry."
+        } else {
+            "$prefix: ${raw.ifBlank { "RPC error" }}"
         }
     }
 
@@ -3718,6 +5240,10 @@ class AppViewModel(
     }
 
     companion object {
+        private const val STALE_OUTGOING_GUARD_MS = 2_500L
+        private const val SPA_DISMISS_SUPPRESSION_MS = 1_500L
+        private const val EXPOSURE_NETWORK_FAILURE_COOLDOWN_MS = 20_000L
+
         fun queryLinkReviewStatus(context: Context): LinkReviewStatus {
             val supported = GatolanaContract.SUPPORTED_LINK_REVIEW_DOMAINS
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {

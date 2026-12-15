@@ -12,6 +12,7 @@ import app.gatolana.mobile.wallet.SignedTransactionsOutcome
 import app.gatolana.mobile.wallet.SigningOutcome
 import app.gatolana.mobile.wallet.toMwaChainId
 import com.solanamobile.seekerconnect.SeekerSignInPayload
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -269,10 +270,13 @@ class BrowserFirewallController(
     private val simulationReasonPolicy: (BrowserBridgeRequest) -> String? = { null },
     private val onSpaRouteCandidateCallback: ((String) -> Unit)? = null,
 ) {
+    @Volatile
     private var attachedBridge: BrowserFirewallBridge? = null
 
     @Volatile
     private var spaRouteCandidateListener: ((String) -> Unit)? = onSpaRouteCandidateCallback
+
+    private val requestLock = Any()
 
     private val _uiState = MutableStateFlow(
         BrowserFirewallUiState(
@@ -285,6 +289,12 @@ class BrowserFirewallController(
 
     fun attachBridge(bridge: BrowserFirewallBridge?) {
         attachedBridge = bridge
+    }
+
+    fun detachBridge(bridge: BrowserFirewallBridge) {
+        if (attachedBridge === bridge) {
+            attachedBridge = null
+        }
     }
 
     fun setSpaRouteCandidateListener(listener: ((String) -> Unit)?) {
@@ -301,20 +311,37 @@ class BrowserFirewallController(
     }
 
     fun onPageUrlChanged(url: String?) {
-        val origin = BrowserFirewallBridge.extractTrustedOrigin(url)
-        _uiState.update {
-            it.copy(
-                currentUrl = url ?: it.currentUrl,
-                currentHost = origin?.host ?: it.currentHost,
-            )
+        val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val origin = BrowserFirewallBridge.extractTrustedOrigin(cleanUrl)
+        val parsedHost = origin?.host ?: BrowserFirewallBridge.extractHttpOrHttpsHost(cleanUrl)
+        _uiState.update { state ->
+            val nextHost = parsedHost ?: state.currentHost
+            val hostChanged = parsedHost != null && !parsedHost.equals(state.currentHost, ignoreCase = true)
+            if (cleanUrl == state.currentUrl && nextHost == state.currentHost) {
+                state
+            } else {
+                state.copy(
+                    currentUrl = cleanUrl,
+                    currentHost = nextHost,
+                    lastEventMessage = if (hostChanged) null else state.lastEventMessage,
+                    lastErrorMessage = if (hostChanged) null else state.lastErrorMessage,
+                )
+            }
         }
     }
 
     fun syncWalletSession() {
-        _uiState.update {
-            it.copy(
-                connectedAddress = walletSigner.connectedAddress(),
-                activeCluster = walletSigner.activeCluster(),
+        val address = walletSigner.connectedAddress()
+        val cluster = walletSigner.activeCluster()
+        _uiState.update { state ->
+            val sessionChanged = state.connectedAddress != address || state.activeCluster != cluster
+            val disconnected = address.isNullOrBlank()
+            state.copy(
+                connectedAddress = address,
+                activeCluster = cluster,
+                connectedOrigins = if (disconnected) emptySet() else state.connectedOrigins,
+                lastEventMessage = if (sessionChanged) null else state.lastEventMessage,
+                lastErrorMessage = if (sessionChanged) null else state.lastErrorMessage,
             )
         }
     }
@@ -378,6 +405,7 @@ class BrowserFirewallController(
                             simulationOnly = isSimulated,
                             simulationReason = effectiveSimReason,
                         ),
+                        lastEventMessage = null,
                         lastErrorMessage = null,
                     )
                 }
@@ -409,6 +437,7 @@ class BrowserFirewallController(
                             simulationOnly = isSimulated,
                             simulationReason = effectiveSimReason,
                         ),
+                        lastEventMessage = null,
                         lastErrorMessage = null,
                     )
                 }
@@ -441,6 +470,7 @@ class BrowserFirewallController(
                             simulationOnly = isSimulated,
                             simulationReason = effectiveSimReason,
                         ),
+                        lastEventMessage = null,
                         lastErrorMessage = null,
                     )
                 }
@@ -472,6 +502,7 @@ class BrowserFirewallController(
                             simulationOnly = isSimulated,
                             simulationReason = effectiveSimReason,
                         ),
+                        lastEventMessage = null,
                         lastErrorMessage = null,
                     )
                 }
@@ -489,7 +520,8 @@ class BrowserFirewallController(
                 }
                 val decodedList = ArrayList<ByteArray>(txArray.size)
                 for (elem in txArray) {
-                    val bytes = decodeBase64Strict(elem.jsonPrimitive.contentOrNull)
+                    val rawEntry = runCatching { elem.jsonPrimitive.contentOrNull }.getOrNull()
+                    val bytes = decodeBase64Strict(rawEntry)
                     if (bytes == null || bytes.isEmpty()) {
                         attachedBridge?.sendError(
                             requestId = request.requestId,
@@ -514,6 +546,7 @@ class BrowserFirewallController(
                             simulationOnly = isSimulated,
                             simulationReason = effectiveSimReason,
                         ),
+                        lastEventMessage = null,
                         lastErrorMessage = null,
                     )
                 }
@@ -547,7 +580,11 @@ class BrowserFirewallController(
             )
         }
         _uiState.update {
-            it.copy(pendingRequest = forced, lastErrorMessage = null)
+            it.copy(
+                pendingRequest = forced,
+                lastEventMessage = null,
+                lastErrorMessage = null,
+            )
         }
     }
 
@@ -559,27 +596,47 @@ class BrowserFirewallController(
      * [BrowserApprovalResult.BlockedSimulationOnly].
      */
     suspend fun approvePendingRequest(host: ComponentActivity?): BrowserApprovalResult {
-        val pending = _uiState.value.pendingRequest ?: return BrowserApprovalResult.NoPendingRequest
+        var blockedReason: String? = null
+        val pending = synchronized(requestLock) {
+            val state = _uiState.value
+            val current = state.pendingRequest ?: return BrowserApprovalResult.NoPendingRequest
+            if (state.isProcessingWallet) {
+                return BrowserApprovalResult.NoPendingRequest
+            }
+            if (current.simulationOnly || simulationOnlySession) {
+                val reason = normalizeBannerText(current.simulationReason)
+                    ?: "Read-only risk demo mode: signing is locked and cannot reach MWA."
+                blockedReason = reason
+                _uiState.update {
+                    it.copy(
+                        pendingRequest = null,
+                        isProcessingWallet = false,
+                        lastEventMessage = null,
+                        lastErrorMessage = reason,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isProcessingWallet = true,
+                        lastEventMessage = null,
+                        lastErrorMessage = null,
+                    )
+                }
+            }
+            current
+        }
 
-        if (pending.simulationOnly || simulationOnlySession) {
-            val reason = pending.simulationReason
-                ?: "Read-only risk demo mode: signing is locked and cannot reach MWA."
+        val simBlocked = blockedReason
+        if (simBlocked != null) {
             attachedBridge?.sendError(
                 requestId = pending.requestId,
                 code = BrowserFirewallBridge.ERROR_USER_REJECTED,
-                message = reason,
+                message = simBlocked,
             )
-            _uiState.update {
-                it.copy(
-                    pendingRequest = null,
-                    isProcessingWallet = false,
-                    lastErrorMessage = reason,
-                )
-            }
-            return BrowserApprovalResult.BlockedSimulationOnly(reason)
+            return BrowserApprovalResult.BlockedSimulationOnly(simBlocked)
         }
 
-        _uiState.update { it.copy(isProcessingWallet = true, lastErrorMessage = null) }
         val cluster = walletSigner.activeCluster()
 
         return try {
@@ -592,7 +649,12 @@ class BrowserFirewallController(
                         val msg = "Wallet connection was cancelled or failed."
                         attachedBridge?.sendError(pending.requestId, BrowserFirewallBridge.ERROR_USER_REJECTED, msg)
                         _uiState.update {
-                            it.copy(pendingRequest = null, isProcessingWallet = false, lastErrorMessage = msg)
+                            it.copy(
+                                pendingRequest = null,
+                                isProcessingWallet = false,
+                                lastEventMessage = null,
+                                lastErrorMessage = msg,
+                            )
                         }
                         BrowserApprovalResult.Failed(msg)
                     } else {
@@ -608,6 +670,7 @@ class BrowserFirewallController(
                                 pendingRequest = null,
                                 isProcessingWallet = false,
                                 lastEventMessage = "Connected $address to ${pending.trustedHost}.",
+                                lastErrorMessage = null,
                             )
                         }
                         BrowserApprovalResult.Approved(pending.method, "Connected $address")
@@ -631,6 +694,7 @@ class BrowserFirewallController(
                                 pendingRequest = null,
                                 isProcessingWallet = false,
                                 lastEventMessage = "Signed message for ${pending.trustedHost}.",
+                                lastErrorMessage = null,
                             )
                         }
                         BrowserApprovalResult.Approved(
@@ -649,7 +713,8 @@ class BrowserFirewallController(
                             it.copy(
                                 pendingRequest = null,
                                 isProcessingWallet = false,
-                                lastErrorMessage = outcome.message,
+                                lastEventMessage = null,
+                                lastErrorMessage = normalizeBannerText(outcome.message),
                             )
                         }
                         if (outcome.cancelled) BrowserApprovalResult.Rejected(outcome.message)
@@ -690,6 +755,7 @@ class BrowserFirewallController(
                                 pendingRequest = null,
                                 isProcessingWallet = false,
                                 lastEventMessage = "Signed in to ${pending.trustedHost}.",
+                                lastErrorMessage = null,
                             )
                         }
                         BrowserApprovalResult.Approved(
@@ -708,7 +774,8 @@ class BrowserFirewallController(
                             it.copy(
                                 pendingRequest = null,
                                 isProcessingWallet = false,
-                                lastErrorMessage = outcome.message,
+                                lastEventMessage = null,
+                                lastErrorMessage = normalizeBannerText(outcome.message),
                             )
                         }
                         if (outcome.cancelled) BrowserApprovalResult.Rejected(outcome.message)
@@ -733,6 +800,7 @@ class BrowserFirewallController(
                                     pendingRequest = null,
                                     isProcessingWallet = false,
                                     lastEventMessage = "Confirmed tx ${outcome.signature}",
+                                    lastErrorMessage = null,
                                 )
                             }
                             BrowserApprovalResult.Approved(
@@ -752,7 +820,8 @@ class BrowserFirewallController(
                                 it.copy(
                                     pendingRequest = null,
                                     isProcessingWallet = false,
-                                    lastErrorMessage = outcome.message,
+                                    lastEventMessage = null,
+                                    lastErrorMessage = normalizeBannerText(outcome.message),
                                 )
                             }
                             if (cancelled) BrowserApprovalResult.Rejected(outcome.message)
@@ -791,6 +860,7 @@ class BrowserFirewallController(
                                     pendingRequest = null,
                                     isProcessingWallet = false,
                                     lastEventMessage = "Signed transaction(s) for ${pending.trustedHost}.",
+                                    lastErrorMessage = null,
                                 )
                             }
                             BrowserApprovalResult.Approved(
@@ -808,7 +878,8 @@ class BrowserFirewallController(
                                 it.copy(
                                     pendingRequest = null,
                                     isProcessingWallet = false,
-                                    lastErrorMessage = outcome.message,
+                                    lastEventMessage = null,
+                                    lastErrorMessage = normalizeBannerText(outcome.message),
                                 )
                             }
                             if (outcome.cancelled) BrowserApprovalResult.Rejected(outcome.message)
@@ -817,11 +888,31 @@ class BrowserFirewallController(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            attachedBridge?.sendError(
+                pending.requestId,
+                BrowserFirewallBridge.ERROR_USER_REJECTED,
+                "Wallet request was cancelled.",
+            )
+            _uiState.update {
+                it.copy(
+                    pendingRequest = null,
+                    isProcessingWallet = false,
+                    lastEventMessage = null,
+                    lastErrorMessage = null,
+                )
+            }
+            throw e
         } catch (e: Exception) {
-            val msg = e.message ?: "Browser wallet operation failed."
+            val msg = normalizeBannerText(e.message) ?: "Browser wallet operation failed."
             attachedBridge?.sendError(pending.requestId, BrowserFirewallBridge.ERROR_UNTRUSTED_ORIGIN, msg)
             _uiState.update {
-                it.copy(pendingRequest = null, isProcessingWallet = false, lastErrorMessage = msg)
+                it.copy(
+                    pendingRequest = null,
+                    isProcessingWallet = false,
+                    lastEventMessage = null,
+                    lastErrorMessage = msg,
+                )
             }
             BrowserApprovalResult.Failed(msg)
         }
@@ -829,28 +920,43 @@ class BrowserFirewallController(
 
     fun clearMessages() {
         _uiState.update {
-            it.copy(
-                lastEventMessage = null,
-                lastErrorMessage = null,
-            )
+            if (it.lastEventMessage == null && it.lastErrorMessage == null) {
+                it
+            } else {
+                it.copy(
+                    lastEventMessage = null,
+                    lastErrorMessage = null,
+                )
+            }
         }
     }
 
     fun rejectPendingRequest(reason: String = "User rejected the request.") {
-        val pending = _uiState.value.pendingRequest ?: return
-        attachedBridge?.sendError(
-            requestId = pending.requestId,
-            code = BrowserFirewallBridge.ERROR_USER_REJECTED,
-            message = reason,
-        )
-        _uiState.update {
-            it.copy(
-                pendingRequest = null,
-                isProcessingWallet = false,
-                lastEventMessage = reason,
-            )
+        val pendingToReject = synchronized(requestLock) {
+            val state = _uiState.value
+            val pending = state.pendingRequest ?: return
+            if (state.isProcessingWallet) {
+                return
+            }
+            _uiState.update {
+                it.copy(
+                    pendingRequest = null,
+                    isProcessingWallet = false,
+                    lastEventMessage = normalizeBannerText(reason),
+                    lastErrorMessage = null,
+                )
+            }
+            pending
         }
+        attachedBridge?.sendError(
+            requestId = pendingToReject.requestId,
+            code = BrowserFirewallBridge.ERROR_USER_REJECTED,
+            message = reason.ifBlank { "User rejected the request." },
+        )
     }
+
+    private fun normalizeBannerText(raw: String?): String? =
+        raw?.trim()?.takeIf { it.isNotEmpty() }
 
     companion object {
         internal fun decodeBase64Strict(raw: String?): ByteArray? {
