@@ -730,49 +730,53 @@ describe('KV Checkpoint Persistence & Shared Trap Mint v2', () => {
 });
 
 describe('OnFinality Removal & wrangler.toml Devnet RPC Pool Configuration', () => {
-  it('removes the deprecated public RPC host from wrangler.toml and default pool fallbacks', () => {
+  it('removes deprecated OnFinality & Tatum hosts from wrangler.toml and prioritizes secret RPC URLs cleanly', () => {
     const forbiddenHost = ['onfinality', 'io'].join('.');
+    const forbiddenTatum = ['tatum', 'io'].join('.');
     const wranglerToml = readFileSync(WRANGLER_TOML_PATH, 'utf8');
 
     expect(wranglerToml.toLowerCase()).not.toContain(forbiddenHost);
+    expect(wranglerToml.toLowerCase()).not.toContain(forbiddenTatum);
+    expect(wranglerToml).not.toMatch(/^SOLANA_DEVNET_RPC_URL\s*=/m);
+    expect(wranglerToml).not.toMatch(/^SOLANA_MAINNET_RPC_URL\s*=/m);
+    expect(wranglerToml).toContain('SOLANA_DEVNET_RPC_SECRET_URL');
+    expect(wranglerToml).toContain('SOLANA_MAINNET_RPC_SECRET_URL');
     expect(wranglerToml).toContain(
-      'SOLANA_DEVNET_RPC_URL = "https://solana-devnet.gateway.tatum.io"'
-    );
-    expect(wranglerToml).toContain(
-      'SOLANA_DEVNET_RPC_FALLBACK_URLS = "https://api.zan.top/solana-devnet,https://api.devnet.solana.com,https://devnet.rpcpool.com"'
+      'SOLANA_DEVNET_RPC_FALLBACK_URLS = "https://api.devnet.solana.com,https://devnet.rpcpool.com,https://api.zan.top/solana-devnet"'
     );
 
     const resolvedDefaults = resolveDevnetRpcUrls({});
     expect(resolvedDefaults[0]).toBe(DEFAULT_DEVNET_PRIMARY_RPC_URL);
     expect(resolvedDefaults).toEqual([
-      'https://solana-devnet.gateway.tatum.io',
-      'https://api.zan.top/solana-devnet',
       'https://api.devnet.solana.com',
       'https://devnet.rpcpool.com',
+      'https://api.zan.top/solana-devnet',
     ]);
     for (const url of [...DEFAULT_DEVNET_FALLBACK_RPC_URLS, ...resolvedDefaults]) {
       expect(url.toLowerCase()).not.toContain(forbiddenHost);
+      expect(url.toLowerCase()).not.toContain(forbiddenTatum);
     }
   });
 
-  it('orders and deduplicates custom primary + fallback RPC URLs cleanly', () => {
+  it('orders and deduplicates secret primary + public + fallback RPC URLs cleanly', () => {
     const urls = resolveDevnetRpcUrls({
+      SOLANA_DEVNET_RPC_SECRET_URL: 'https://secret-helius.example.com/?api-key=secret123',
       SOLANA_DEVNET_RPC_URL: 'https://custom-primary.example.com/?api-key=abc123',
       SOLANA_DEVNET_RPC_FALLBACK_URLS:
         'https://api.zan.top/solana-devnet, https://api.devnet.solana.com, https://api.zan.top/solana-devnet/',
     });
     expect(urls).toEqual([
+      'https://secret-helius.example.com/?api-key=secret123',
       'https://custom-primary.example.com/?api-key=abc123',
       'https://api.zan.top/solana-devnet',
       'https://api.devnet.solana.com',
-      'https://solana-devnet.gateway.tatum.io',
       'https://devnet.rpcpool.com',
     ]);
   });
 });
 
-describe('ResilientSolanaRpcPool — 429 retry, failover, budget cap, sanitization & wrappers', () => {
-  it('performs bounded 2-retry backoff+jitter (350ms, 900ms) on HTTP 429 then immediately fails over to next healthy RPC', async () => {
+describe('ResilientSolanaRpcPool — 429 immediate failover, retry, budget cap, sanitization & wrappers', () => {
+  it('immediately fails over on HTTP 429 without retrying the rate-limited endpoint', async () => {
     const sleepCalls: number[] = [];
     const hitUrls: string[] = [];
 
@@ -814,24 +818,18 @@ describe('ResilientSolanaRpcPool — 429 retry, failover, budget cap, sanitizati
     expect(bh.blockhash).toBe('11111111111111111111111111111111');
     expect(bh.lastValidBlockHeight).toBe(999999);
 
-    // Primary tried 3 times (initial + 2 bounded retries), then immediately failed over to secondary
+    // Primary tried once on 429, then failed over immediately to secondary with zero retries
     expect(hitUrls).toEqual([
-      'https://rpc-primary.example.com/?api-key=SECRET_PRIMARY_KEY',
-      'https://rpc-primary.example.com/?api-key=SECRET_PRIMARY_KEY',
       'https://rpc-primary.example.com/?api-key=SECRET_PRIMARY_KEY',
       'https://rpc-secondary.example.com/v2/SECRET_PATH_TOKEN',
     ]);
-    expect(sleepCalls).toHaveLength(2);
-    expect(sleepCalls[0]).toBeGreaterThanOrEqual(350);
-    expect(sleepCalls[0]).toBeLessThanOrEqual(438);
-    expect(sleepCalls[1]).toBeGreaterThanOrEqual(900);
-    expect(sleepCalls[1]).toBeLessThanOrEqual(1125);
+    expect(sleepCalls).toHaveLength(0);
 
     const diag = pool.getDiagnostics();
     expect(diag.activeRpcHost).toBe('rpc-secondary.example.com');
-    expect(diag.retryCount).toBe(2);
+    expect(diag.retryCount).toBe(0);
     expect(diag.failoverCount).toBe(1);
-    expect(diag.totalAttempts).toBe(4);
+    expect(diag.totalAttempts).toBe(2);
     expect(JSON.stringify(diag)).not.toContain('SECRET_PRIMARY_KEY');
     expect(JSON.stringify(diag)).not.toContain('SECRET_PATH_TOKEN');
 
@@ -895,8 +893,8 @@ describe('ResilientSolanaRpcPool — 429 retry, failover, budget cap, sanitizati
     const mockFetch: typeof fetch = vi.fn(async () => {
       fakeNow += 400;
       return new Response(
-        'Rate limited at https://user:TOP_SECRET_PW@guarded.example.com/?api-key=TOP_SECRET_API_KEY',
-        { status: 429 }
+        'Overloaded at https://user:TOP_SECRET_PW@guarded.example.com/?api-key=TOP_SECRET_API_KEY',
+        { status: 503 }
       );
     }) as typeof fetch;
 
@@ -925,6 +923,7 @@ describe('ResilientSolanaRpcPool — 429 retry, failover, budget cap, sanitizati
       expect(err).toBeInstanceOf(RpcPoolExhaustedError);
       const exhausted = err as RpcPoolExhaustedError;
       expect(exhausted.budgetExceeded).toBe(true);
+      expect(exhausted.message).toContain('guarded.example.com:');
       expect(exhausted.message).not.toContain('TOP_SECRET_PW');
       expect(exhausted.message).not.toContain('TOP_SECRET_API_KEY');
       expect(exhausted.message).not.toContain('TOP_SECRET_PATH');

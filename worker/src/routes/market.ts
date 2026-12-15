@@ -83,8 +83,12 @@ function defaultCreateRpc(
 ): SolanaRpcAdapter {
   const rpcUrl =
     cluster === 'devnet'
-      ? env.SOLANA_DEVNET_RPC_URL?.trim() || DEFAULT_DEVNET_RPC
-      : env.SOLANA_MAINNET_RPC_URL?.trim() || DEFAULT_MAINNET_RPC;
+      ? env.SOLANA_DEVNET_RPC_SECRET_URL?.trim() ||
+        env.SOLANA_DEVNET_RPC_URL?.trim() ||
+        DEFAULT_DEVNET_RPC
+      : env.SOLANA_MAINNET_RPC_SECRET_URL?.trim() ||
+        env.SOLANA_MAINNET_RPC_URL?.trim() ||
+        DEFAULT_MAINNET_RPC;
   return new Web3SolanaRpcAdapter(rpcUrl);
 }
 

@@ -220,7 +220,7 @@ export interface RateLimitConfig {
 
 export const DEFAULT_RATE_LIMIT_CONFIG: RateLimitConfig = {
   windowSeconds: 3600,
-  maxSessionsPerIp: 5,
+  maxSessionsPerIp: 15,
   maxSessionsPerWallet: 3,
 };
 

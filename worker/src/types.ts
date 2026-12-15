@@ -288,6 +288,8 @@ export interface ApiErrorResponse {
 }
 
 export interface WorkerEnv {
+  SOLANA_DEVNET_RPC_SECRET_URL?: string;
+  SOLANA_MAINNET_RPC_SECRET_URL?: string;
   SOLANA_DEVNET_RPC_URL?: string;
   SOLANA_MAINNET_RPC_URL?: string;
   COINGECKO_API_TIER?: string;

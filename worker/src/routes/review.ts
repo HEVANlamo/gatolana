@@ -71,7 +71,7 @@ import {
 } from '../services/marketDataProvider';
 
 export const DEFAULT_DEVNET_RPC = 'https://api.devnet.solana.com';
-export const DEFAULT_MAINNET_RPC = 'https://api.mainnet-beta.solana.com';
+export const DEFAULT_MAINNET_RPC = 'https://solana-rpc.publicnode.com';
 export const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 export const JUPITER_V6_PROGRAM_ID = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
 export const MAX_SOLANA_TX_BYTES = 1232;
@@ -1814,8 +1814,14 @@ export class SeekerService {
 }
 
 export function createProposalService(env?: ReviewWorkerEnv): ProposalService {
-  const devnetUrl = env?.SOLANA_DEVNET_RPC_URL?.trim() || DEFAULT_DEVNET_RPC;
-  const mainnetUrl = env?.SOLANA_MAINNET_RPC_URL?.trim() || DEFAULT_MAINNET_RPC;
+  const devnetUrl =
+    env?.SOLANA_DEVNET_RPC_SECRET_URL?.trim() ||
+    env?.SOLANA_DEVNET_RPC_URL?.trim() ||
+    DEFAULT_DEVNET_RPC;
+  const mainnetUrl =
+    env?.SOLANA_MAINNET_RPC_SECRET_URL?.trim() ||
+    env?.SOLANA_MAINNET_RPC_URL?.trim() ||
+    DEFAULT_MAINNET_RPC;
   const hasProKey = Boolean(env?.COINGECKO_API_KEY && env.COINGECKO_API_KEY.trim().length > 0);
   return new ProposalService({
     getRpc: (cluster) =>
@@ -1826,7 +1832,10 @@ export function createProposalService(env?: ReviewWorkerEnv): ProposalService {
 }
 
 export function createSeekerService(env?: ReviewWorkerEnv): SeekerService {
-  const mainnetUrl = env?.SOLANA_MAINNET_RPC_URL?.trim() || DEFAULT_MAINNET_RPC;
+  const mainnetUrl =
+    env?.SOLANA_MAINNET_RPC_SECRET_URL?.trim() ||
+    env?.SOLANA_MAINNET_RPC_URL?.trim() ||
+    DEFAULT_MAINNET_RPC;
   return new SeekerService({
     mainnetRpc: new Web3SolanaRpcAdapter(mainnetUrl),
     skrMintAddress: env?.SKR_MINT_ADDRESS,

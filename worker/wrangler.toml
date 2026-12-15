@@ -8,9 +8,7 @@ directory = "./public"
 binding = "ASSETS"
 
 [vars]
-SOLANA_DEVNET_RPC_URL = "https://solana-devnet.gateway.tatum.io"
-SOLANA_DEVNET_RPC_FALLBACK_URLS = "https://api.zan.top/solana-devnet,https://api.devnet.solana.com,https://devnet.rpcpool.com"
-SOLANA_MAINNET_RPC_URL = "https://solana-rpc.publicnode.com"
+SOLANA_DEVNET_RPC_FALLBACK_URLS = "https://api.devnet.solana.com,https://devnet.rpcpool.com,https://api.zan.top/solana-devnet"
 COINGECKO_API_TIER = "keyless"
 ANDROID_APP_SHA256 = "4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66"
 
@@ -19,5 +17,7 @@ binding = "GATOLANA_KV"
 id = "df0ffbedda374c5e880485bede496315"
 
 # Secrets MUST be provisioned strictly via `npx wrangler secret put <KEY>` (never in Git):
+# - SOLANA_DEVNET_RPC_SECRET_URL
+# - SOLANA_MAINNET_RPC_SECRET_URL
 # - COINGECKO_API_KEY
 # - DEMO_PROPOSER_SECRET_KEY

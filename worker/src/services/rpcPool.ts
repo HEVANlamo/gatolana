@@ -19,13 +19,14 @@
 import { Buffer } from 'node:buffer';
 import { PublicKey, type AccountInfo, type Commitment } from '@solana/web3.js';
 
-export const DEFAULT_DEVNET_PRIMARY_RPC_URL = 'https://solana-devnet.gateway.tatum.io';
+export const DEFAULT_DEVNET_PRIMARY_RPC_URL = 'https://api.devnet.solana.com';
 
 export const DEFAULT_DEVNET_FALLBACK_RPC_URLS: readonly string[] = [
-  'https://api.zan.top/solana-devnet',
-  'https://api.devnet.solana.com',
   'https://devnet.rpcpool.com',
+  'https://api.zan.top/solana-devnet',
 ];
+
+export const DEFAULT_MAINNET_PRIMARY_RPC_URL = 'https://solana-rpc.publicnode.com';
 
 export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [350, 900];
 export const DEFAULT_JITTER_RATIO = 0.25;
@@ -37,7 +38,10 @@ export const DEFAULT_CONFIRM_INITIAL_DELAY_MS = 1_000;
 export const DEFAULT_CONFIRM_POLL_INTERVAL_MS = 1_200;
 
 export interface RpcPoolEnv {
+  SOLANA_DEVNET_RPC_SECRET_URL?: string;
+  SOLANA_MAINNET_RPC_SECRET_URL?: string;
   SOLANA_DEVNET_RPC_URL?: string;
+  SOLANA_MAINNET_RPC_URL?: string;
   SOLANA_DEVNET_RPC_FALLBACK_URLS?: string;
 }
 
@@ -196,10 +200,14 @@ export class RpcPoolExhaustedError extends Error {
     diagnostics: RpcPoolDiagnostics;
   }) {
     const cleanLast = sanitizeErrorText(params.lastError);
+    const endpointSummary = params.diagnostics.endpoints
+      .map((e) => `${e.host}: ${sanitizeErrorText(e.lastError ?? 'no error')}`)
+      .join(' | ');
+    const detail = endpointSummary || cleanLast;
     super(
       params.budgetExceeded
-        ? `Solana RPC wall-clock budget exceeded during ${params.method} after ${params.attempts} attempt(s) (active=${params.diagnostics.activeRpcHost}): ${cleanLast}`
-        : `All ${params.diagnostics.poolSize} Solana RPC endpoint(s) failed during ${params.method} after ${params.attempts} attempt(s): ${cleanLast}`
+        ? `Solana RPC wall-clock budget exceeded during ${params.method} after ${params.attempts} attempt(s) (active=${params.diagnostics.activeRpcHost}): ${detail}`
+        : `All ${params.diagnostics.poolSize} Solana RPC endpoint(s) failed during ${params.method} after ${params.attempts} attempt(s): ${detail}`
     );
     this.name = 'RpcPoolExhaustedError';
     this.method = params.method;
@@ -333,12 +341,22 @@ export function dedupeOrderedRpcUrls(urls: readonly string[]): string[] {
  */
 export function resolveDevnetRpcUrls(env?: RpcPoolEnv): string[] {
   const candidates: string[] = [
+    ...parseRpcUrlList(env?.SOLANA_DEVNET_RPC_SECRET_URL),
     ...parseRpcUrlList(env?.SOLANA_DEVNET_RPC_URL),
     ...parseRpcUrlList(env?.SOLANA_DEVNET_RPC_FALLBACK_URLS),
     DEFAULT_DEVNET_PRIMARY_RPC_URL,
     ...DEFAULT_DEVNET_FALLBACK_RPC_URLS,
   ];
   return dedupeOrderedRpcUrls(candidates);
+}
+
+export function resolveMainnetRpcUrl(env?: RpcPoolEnv): string {
+  const urls = dedupeOrderedRpcUrls([
+    ...parseRpcUrlList(env?.SOLANA_MAINNET_RPC_SECRET_URL),
+    ...parseRpcUrlList(env?.SOLANA_MAINNET_RPC_URL),
+    DEFAULT_MAINNET_PRIMARY_RPC_URL,
+  ]);
+  return urls[0] ?? DEFAULT_MAINNET_PRIMARY_RPC_URL;
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 502, 503, 504, 520, 521, 522, 523, 524]);
@@ -355,6 +373,7 @@ const RATE_LIMIT_OR_TRANSIENT_JSONRPC_CODES = new Set([
 const FAILOVER_JSONRPC_CODES = new Set([
   401,
   403,
+  -16401, // Paid plan / feature restriction
   -32601, // Method not found / disabled on provider
   -32052, // Provider access/capability error
 ]);
@@ -366,14 +385,14 @@ const TRANSIENT_MESSAGE_RE =
   /timeout|timed out|node is behind|unhealthy|try again|overloaded|temporarily unavailable|gateway|service unavailable|connection reset|socket hang up|fetch failed/i;
 
 const AUTH_OR_ENDPOINT_REJECT_RE =
-  /api[\s_-]*key|unauthorized|forbidden|not allowed|access denied|method not found|disabled on this endpoint|origin not allowed/i;
+  /api[\s_-]*key|unauthorized|forbidden|not allowed|access denied|method not found|disabled on this endpoint|origin not allowed|paid plans? only|upgrade your subscription/i;
 
 function classifyHttpStatus(status: number): {
   disposition: FailureDisposition;
   isRateLimit: boolean;
 } {
   if (status === 429) {
-    return { disposition: 'retryable_same_endpoint', isRateLimit: true };
+    return { disposition: 'failover_immediately', isRateLimit: true };
   }
   if (RETRYABLE_HTTP_STATUSES.has(status)) {
     return { disposition: 'retryable_same_endpoint', isRateLimit: false };
