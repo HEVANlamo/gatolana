@@ -736,12 +736,6 @@ class BrowserFirewallBridge(
                         }
                     }
                 }
-                // Suppress Android WebView's X-Requested-With package header on third-party sites.
-                runCatching {
-                    if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
-                        WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
-                    }
-                }
             }
             webView.removeJavascriptInterface(SolanaProviderJs.NATIVE_BRIDGE_NAME)
             webView.addJavascriptInterface(bridge, SolanaProviderJs.NATIVE_BRIDGE_NAME)
