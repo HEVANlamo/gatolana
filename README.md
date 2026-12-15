@@ -11,7 +11,7 @@ Gatolana sits between everyday mobile links and your external Solana wallet. Set
 | Resource | URL |
 |---|---|
 | **Submission Web Portal** | https://gatolana.hiehie3829.workers.dev |
-| **3-Minute Demo Video (YouTube)** | https://www.youtube.com/watch?v=zjB37HYNxm8 |
+| **3-Minute Demo Video (YouTube)** | https://www.youtube.com/watch?v=sQRtMpXBKB4 |
 | **Direct Signed Release APK (`v2.2.0`)** | https://github.com/HEVANlamo/gatolana/releases/latest/download/gatolana-release.apk |
 | **GitHub Release & `SHA256SUMS.txt`** | https://github.com/HEVANlamo/gatolana/releases/tag/v2.2.0 |
 | **Live Backend API (`/health`)** | https://gatolana-worker.hiehie3829.workers.dev/health |
