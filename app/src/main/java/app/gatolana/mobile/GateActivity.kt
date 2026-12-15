@@ -519,14 +519,15 @@ class GateActivity : ComponentActivity() {
     private fun installGateContent() {
         setContent {
             SunlitTheme {
-                val gateContext = activeGateContext ?: return@SunlitTheme
-                val invocationSource = gateContext.invocationSource
-                val routedDecision = gateContext.routedDecision
-                val parsedTarget = gateContext.parsedTarget
+                val gateContext = activeGateContext
+                if (gateContext != null) {
+                    val invocationSource = gateContext.invocationSource
+                    val routedDecision = gateContext.routedDecision
+                    val parsedTarget = gateContext.parsedTarget
 
-                key(gateContext.requestToken) {
-                    // 1. Security warnings (BLOCKLISTED / SUSPICIOUS) render SuspiciousWebsiteSheet directly
-                    if (gateContext.isSecurityWarning) {
+                    key(gateContext.requestToken) {
+                        // 1. Security warnings (BLOCKLISTED / SUSPICIOUS) render SuspiciousWebsiteSheet directly
+                        if (gateContext.isSecurityWarning) {
                         val websiteTarget = parsedTarget as GateTarget.WebsiteCheck
                         val analysis = websiteTarget.analysis
                             ?: routedDecision?.domainAnalysis
@@ -555,14 +556,12 @@ class GateActivity : ComponentActivity() {
                             },
                             onDismiss = { dismissAndFinish() },
                         )
-                        return@key
-                    }
+                        } else {
+                            val sheetState = activeSheetState
+                            val signingStatus = activeSigningStatus
 
-                    val sheetState = activeSheetState
-                    val signingStatus = activeSigningStatus
-
-                    // 2. Token, Pool, and Account inspections render shared TokenResultSheet directly
-                    if (parsedTarget is GateTarget.TokenInspection || parsedTarget is GateTarget.PoolUrlTarget) {
+                            // 2. Token, Pool, and Account inspections render shared TokenResultSheet directly
+                            if (parsedTarget is GateTarget.TokenInspection || parsedTarget is GateTarget.PoolUrlTarget) {
                         val httpOriginalUrl = parsedTarget.originalUrl?.takeIf {
                             DefaultBrowserManager.isHttpOrHttpsUrl(it)
                         }
@@ -617,11 +616,9 @@ class GateActivity : ComponentActivity() {
                                 resolvedFromPool = (sheetState as? GateSheetState.TokenReady)?.resolvedFromPool,
                             )
                         }
-                        return@key
-                    }
-
-                    // 3. Squads proposals, Solana Pay, raw transactions, and general checks
-                    GateModalBottomSheet(
+                            } else {
+                                // 3. Squads proposals, Solana Pay, raw transactions, and general checks
+                                GateModalBottomSheet(
                         target = parsedTarget,
                         invocationSource = invocationSource,
                         state = sheetState,
@@ -721,7 +718,10 @@ class GateActivity : ComponentActivity() {
                         onDismiss = { dismissAndFinish() },
                     )
 
-                    SeekerConnectDialogs(walletDialogs)
+                            }
+                        }
+                        SeekerConnectDialogs(walletDialogs)
+                    }
                 }
             }
         }
