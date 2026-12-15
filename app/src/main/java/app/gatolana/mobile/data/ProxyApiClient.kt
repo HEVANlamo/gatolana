@@ -129,9 +129,14 @@ class ProxyApiClient(
     suspend fun createDemoSession(
         judgeWallet: String,
         cluster: SolanaCluster = SolanaCluster.DEVNET,
+        resumeSessionId: String? = null,
     ): ApiResult<DemoSessionStatus> {
         val payload = json.encodeToString(
-            CreateDemoSessionRequest(judgeWallet = judgeWallet, cluster = cluster),
+            CreateDemoSessionRequest(
+                judgeWallet = judgeWallet,
+                cluster = cluster,
+                resumeSessionId = resumeSessionId?.takeIf { it.isNotBlank() },
+            ),
         )
         return execute(
             method = "POST",
@@ -193,6 +198,46 @@ class ProxyApiClient(
             val decoded = json.decodeFromString<MarketTokensResponse>(body)
             decoded.copy(
                 tokens = decoded.tokens.mapValues { (_, info) -> sanitizeMarketQuality(info) },
+                attribution = ensureAttribution(decoded.attribution),
+            )
+        }
+    }
+
+    suspend fun resolvePoolUrl(
+        dex: String,
+        pool: String,
+        originalUrl: String? = null,
+    ): ApiResult<ResolvePoolResponse> {
+        val cleanDex = dex.trim()
+        val cleanPool = pool.trim()
+        if (cleanPool.isEmpty() && originalUrl.isNullOrBlank()) {
+            return ApiResult.Failure(
+                ProxyApiError(
+                    kind = ProxyErrorKind.INVALID_REQUEST,
+                    message = "Pool address or URL is required.",
+                    retryable = false,
+                ),
+            )
+        }
+        val queryParts = buildList {
+            if (cleanDex.isNotEmpty()) {
+                add("dex=${URLEncoder.encode(cleanDex, Charsets.UTF_8.name())}")
+            }
+            if (cleanPool.isNotEmpty()) {
+                add("pool=${URLEncoder.encode(cleanPool, Charsets.UTF_8.name())}")
+            }
+            originalUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { rawUrl ->
+                add("url=${URLEncoder.encode(rawUrl, Charsets.UTF_8.name())}")
+            }
+        }
+        val query = queryParts.joinToString("&")
+        return execute("GET", "$resolvedBaseUrl/v1/market/resolve-pool?$query") { body ->
+            val decoded = json.decodeFromString<ResolvePoolResponse>(body)
+            decoded.copy(
+                originalUrl = decoded.originalUrl ?: originalUrl,
+                tokenReview = decoded.tokenReview?.let(::sanitizeTokenReview),
+                review = decoded.review?.let(::sanitizeTokenReview),
+                marketQuality = decoded.marketQuality?.let(::sanitizeMarketQuality),
                 attribution = ensureAttribution(decoded.attribution),
             )
         }

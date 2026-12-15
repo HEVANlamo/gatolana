@@ -1,7 +1,9 @@
 package app.gatolana.mobile
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -31,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.gatolana.mobile.data.ActiveReviewKind
 import app.gatolana.mobile.data.AppDestination
 import app.gatolana.mobile.data.AppUiState
 import app.gatolana.mobile.data.AppViewModel
@@ -58,14 +61,14 @@ import java.time.format.DateTimeFormatter
 
 /**
  * MainActivity hosting Gatolana's 4 screens:
- * 1. Home / Scan (with CameraX + ZXing QR scanner)
- * 2. Transaction Review
+ * 1. Home / Scan (Mobile Gate, universal MWA wallet switcher, CameraX + ZXing QR scanner)
+ * 2. Transaction Review (Squads v4 proposals, solana: URIs, direct transfers, raw transactions)
  * 3. Technical Details
  * 4. Confirmation & History
  *
  * MWA / Seeker Connect lifecycle note:
- * AppViewModel and ComponentActivity host references are bound at the Activity level
- * (never creating MWA ActivityResultSender inside Composables after STARTED).
+ * AppViewModel and ComponentActivity host references are bound at the Activity level before
+ * STARTED (never creating MWA ActivityResultSender inside Composables after STARTED).
  */
 class MainActivity : ComponentActivity() {
 
@@ -89,6 +92,8 @@ class MainActivity : ComponentActivity() {
             },
         )
 
+        appViewModel.refreshLinkReviewStatus(this)
+        appViewModel.refreshInstalledWallets(this)
         handleIncomingIntent(intent)
 
         setContent {
@@ -99,13 +104,29 @@ class MainActivity : ComponentActivity() {
                     onSelectDestination = appViewModel::navigateTo,
                     onNavigateBack = { appViewModel.navigateBack() },
                     onConnectWallet = { appViewModel.connectWallet(this@MainActivity) },
+                    onSwitchWallet = { appViewModel.switchWallet(this@MainActivity) },
                     onDisconnectWallet = appViewModel::disconnectWallet,
                     onSwitchCluster = appViewModel::switchCluster,
                     onStartDevnetDemo = appViewModel::startDevnetDemoSession,
+                    onResumeDemoSession = appViewModel::resumeDevnetDemoSession,
                     onRefreshDemoStatus = appViewModel::refreshDemoSessionStatus,
                     onSetQrScannerOpen = appViewModel::setQrScannerOpen,
+                    onQrDecoded = appViewModel::onQrDecoded,
+                    onDismissTokenSheet = appViewModel::dismissTokenSheet,
+                    onScanAgainFromTokenSheet = appViewModel::scanAgainFromTokenSheet,
+                    onOpenAndroidLinkSettings = { appViewModel.openAndroidLinkSettings(this@MainActivity) },
                     onClearBanner = appViewModel::clearBanner,
-                    onSubmitGateInput = appViewModel::handleGateInput,
+                    onSubmitGateInput = { raw -> appViewModel.handleGateInput(raw) },
+                    onReviewDirectTransfer = { recipient, mintOrSol, amount, cluster ->
+                        appViewModel.reviewDirectTransfer(
+                            recipient = recipient,
+                            mintOrSol = mintOrSol,
+                            amount = amount,
+                            cluster = cluster,
+                        )
+                    },
+                    onReviewSolanaUri = appViewModel::reviewSolanaUri,
+                    onReviewRawTransaction = appViewModel::reviewRawTransaction,
                     onOpenProposal = { msig, idx, cluster ->
                         appViewModel.openSquadsProposal(msig, idx, cluster)
                     },
@@ -125,6 +146,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        appViewModel.refreshLinkReviewStatus(this)
+        appViewModel.refreshInstalledWallets(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -133,12 +160,53 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(incoming: Intent?) {
         val payload = GateHandoffContract.extractIncomingPayload(incoming) ?: return
-        appViewModel.handleGateInput(payload)
+        val source = GateHandoffContract.extractInvocationSource(incoming).name
+        appViewModel.handleGateInput(payload, source = source)
     }
 
+    /**
+     * Opens an external URL in a real browser, excluding this app's package name for HTTP(S)
+     * links so supported token domains never loop back into GateActivity.
+     */
     private fun openExternalUrl(url: String) {
+        val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme == "http" || scheme == "https") {
+            val browserIntent = buildBrowserIntentExcludingSelf(parsed)
+            if (browserIntent != null) {
+                val opened = runCatching {
+                    startActivity(browserIntent)
+                    true
+                }.getOrDefault(false)
+                if (opened) return
+            }
+        }
         runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            startActivity(Intent(Intent.ACTION_VIEW, parsed))
+        }
+    }
+
+    private fun buildBrowserIntentExcludingSelf(targetUri: Uri): Intent? {
+        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        val candidates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(
+                probe,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+            .mapNotNull { it.activityInfo?.packageName }
+            .distinct()
+            .filter { it != packageName }
+
+        if (candidates.isEmpty()) return null
+        return Intent(Intent.ACTION_VIEW, targetUri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            setPackage(candidates.first())
         }
     }
 }
@@ -163,6 +231,15 @@ fun GatolanaNavigationHost(
     onRetrySubmission: () -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     onClearHistory: () -> Unit,
+    onSwitchWallet: () -> Unit = onConnectWallet,
+    onResumeDemoSession: () -> Unit = onStartDevnetDemo,
+    onQrDecoded: (String) -> Unit = onSubmitGateInput,
+    onDismissTokenSheet: () -> Unit = {},
+    onScanAgainFromTokenSheet: () -> Unit = { onSetQrScannerOpen(true) },
+    onOpenAndroidLinkSettings: () -> Unit = {},
+    onReviewDirectTransfer: (String, String?, String, SolanaCluster) -> Unit = { _, _, _, _ -> },
+    onReviewSolanaUri: (String) -> Unit = onSubmitGateInput,
+    onReviewRawTransaction: (String, SolanaCluster) -> Unit = { _, _ -> },
 ) {
     Scaffold(
         containerColor = SunlitPalette.Canvas,
@@ -186,7 +263,7 @@ fun GatolanaNavigationHost(
                 AppDestination.HOME_SCAN -> {
                     val homeState = HomeScanUiState(
                         connectedWalletAddress = state.wallet.connectedAddress,
-                        walletLabel = state.wallet.accountLabel,
+                        walletLabel = state.walletSummary.walletName ?: state.wallet.accountLabel,
                         isConnectingWallet = state.wallet.isConnecting,
                         selectedCluster = state.wallet.activeCluster,
                         seekerVerification = state.seekerVerification,
@@ -200,6 +277,9 @@ fun GatolanaNavigationHost(
                         workerHealth = state.workerHealth,
                         isQrScannerOpen = state.isQrScannerOpen,
                         statusBannerMessage = state.inputBannerMessage ?: state.wallet.lastError,
+                        linkReviewStatus = state.linkReviewStatus,
+                        installedWallets = state.walletSummary.installedWallets,
+                        tokenSheetState = state.tokenSheet,
                     )
                     HomeScanScreen(
                         state = homeState,
@@ -222,10 +302,17 @@ fun GatolanaNavigationHost(
                         },
                         onOpenQrScanner = { onSetQrScannerOpen(true) },
                         onCloseQrScanner = { onSetQrScannerOpen(false) },
-                        onQrPayloadSubmitted = onSubmitGateInput,
+                        onQrPayloadSubmitted = onQrDecoded,
                         onOpenHistory = { onSelectDestination(AppDestination.CONFIRMATION_HISTORY) },
                         onDismissBanner = onClearBanner,
                         onOpenUrl = onOpenExternalUrl,
+                        onSwitchWallet = onSwitchWallet,
+                        onResumeDemoSession = onResumeDemoSession,
+                        onOpenAndroidLinkSettings = onOpenAndroidLinkSettings,
+                        onSubmitGateInput = onSubmitGateInput,
+                        onReviewDirectTransfer = onReviewDirectTransfer,
+                        onDismissTokenSheet = onDismissTokenSheet,
+                        onScanAgainFromTokenSheet = onScanAgainFromTokenSheet,
                     )
                 }
 
@@ -239,6 +326,7 @@ fun GatolanaNavigationHost(
                         localValidationWarnings = state.reviewDiscrepancies.map {
                             "[${it.code}] ${it.message}"
                         },
+                        isSquadsProposal = state.activeReviewKind == ActiveReviewKind.SQUADS_PROPOSAL,
                     )
                     TransactionReviewScreen(
                         state = reviewState,
@@ -356,26 +444,32 @@ private fun buildTechnicalValidationChecks(state: AppUiState): List<LocalValidat
                 "Showing unverified server snapshot; local on-chain RPC verification required before signing."
             state.reviewDiscrepancies.isNotEmpty() ->
                 "${state.reviewDiscrepancies.size} discrepancy(s) detected against local verification."
-            else ->
+            state.activeReviewKind == ActiveReviewKind.SQUADS_PROPOSAL ->
                 "Squads accounts and inner instructions verified locally on device from Solana RPC."
+            state.activeReviewKind == ActiveReviewKind.RAW_TRANSACTION ->
+                "Wire transaction instructions decoded locally on device."
+            else ->
+                "Transfer parameters and token mint permissions verified locally on device."
         },
     )
-    checks += LocalValidationCheckItem(
-        name = "Squads v4 Proposal Freshness",
-        passed = !review.lifecycle.isStale,
-        detail = if (!review.lifecycle.isStale) {
-            "Proposal #${review.transactionIndex} is above staleTransactionIndex."
-        } else {
-            "Proposal is stale (transactionIndex <= staleTransactionIndex). Approved proposals may still execute."
-        },
-    )
-    checks += LocalValidationCheckItem(
-        name = "Member Voting / Execution Authority",
-        passed = review.lifecycle.memberPermissions.canVote || review.lifecycle.memberPermissions.canExecute,
-        detail = "Initiate=${review.lifecycle.memberPermissions.canInitiate}, " +
-            "Vote=${review.lifecycle.memberPermissions.canVote}, " +
-            "Execute=${review.lifecycle.memberPermissions.canExecute}",
-    )
+    if (state.activeReviewKind == ActiveReviewKind.SQUADS_PROPOSAL) {
+        checks += LocalValidationCheckItem(
+            name = "Squads v4 Proposal Freshness",
+            passed = !review.lifecycle.isStale,
+            detail = if (!review.lifecycle.isStale) {
+                "Proposal #${review.transactionIndex} is above staleTransactionIndex."
+            } else {
+                "Proposal is stale (transactionIndex <= staleTransactionIndex). Approved proposals may still execute."
+            },
+        )
+        checks += LocalValidationCheckItem(
+            name = "Member Voting / Execution Authority",
+            passed = review.lifecycle.memberPermissions.canVote || review.lifecycle.memberPermissions.canExecute,
+            detail = "Initiate=${review.lifecycle.memberPermissions.canInitiate}, " +
+                "Vote=${review.lifecycle.memberPermissions.canVote}, " +
+                "Execute=${review.lifecycle.memberPermissions.canExecute}",
+        )
+    }
     state.reviewDiscrepancies.forEach { d ->
         checks += LocalValidationCheckItem(
             name = "Discrepancy: ${d.code}",

@@ -36,8 +36,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -48,6 +49,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -163,18 +165,28 @@ private fun extractPackedLuma(imageProxy: ImageProxy): ByteArray {
 }
 
 /**
- * Full-featured QR scanner panel powered by CameraX + ZXing with an integrated
- * manual QR payload paste fallback for emulators or devices without camera permission.
+ * QR scanner powered by CameraX + ZXing with manual paste fallback.
+ * Immediately stops frame analysis after the first decoded QR to prevent duplicate triggers.
  */
 @Composable
 fun QrScannerView(
     onQrDecoded: (String) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
-    title: String = "Scan Desktop Proposal QR",
+    title: String = "Scan QR",
     initialManualPayload: String = "",
 ) {
     val context = LocalContext.current
+    val deliveredToCaller = remember { AtomicBoolean(false) }
+    val deliverOnce: (String) -> Unit = remember(onQrDecoded) {
+        { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty() && deliveredToCaller.compareAndSet(false, true)) {
+                onQrDecoded(trimmed)
+            }
+        }
+    }
+
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -187,16 +199,41 @@ fun QrScannerView(
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var manualPayload by rememberSaveable { mutableStateOf(initialManualPayload) }
     var manualError by remember { mutableStateOf<String?>(null) }
+    var showInfoDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            cameraError = "Camera permission not granted. You can still paste a QR payload below."
+            cameraError = "Camera permission not granted. Paste a link or address below."
         } else {
             cameraError = null
         }
+    }
+
+    if (showInfoDialog) {
+        AlertDialog(
+            onDismissRequest = { showInfoDialog = false },
+            containerColor = SunlitPalette.Surface,
+            title = {
+                Text(
+                    text = "QR verification",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Text(
+                    text = "Supported QR payloads: Solana token mints, token platform URLs, solana: payment URIs, and Squads proposal URIs. Gatolana reads on-chain accounts directly before showing review details.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showInfoDialog = false }) {
+                    Text("Close", color = SunlitPalette.Action)
+                }
+            },
+        )
     }
 
     Surface(
@@ -219,6 +256,7 @@ fun QrScannerView(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.QrCodeScanner,
@@ -231,12 +269,21 @@ fun QrScannerView(
                         style = MaterialTheme.typography.titleLarge,
                     )
                 }
-                IconButton(onClick = onClose) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close scanner",
-                        tint = SunlitPalette.TextPrimary,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showInfoDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = "QR info",
+                            tint = SunlitPalette.TextSecondary,
+                        )
+                    }
+                    IconButton(onClick = onClose) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close scanner",
+                            tint = SunlitPalette.TextPrimary,
+                        )
+                    }
                 }
             }
 
@@ -260,11 +307,11 @@ fun QrScannerView(
                                 cameraError = message
                             },
                             onQrDetected = { decoded ->
-                                onQrDecoded(decoded)
+                                deliverOnce(decoded)
                             },
                         )
 
-                        // Clean minimal reticle frame
+                        // Minimal reticle frame
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val side = minOf(size.width, size.height) * 0.64f
                             val left = (size.width - side) / 2f
@@ -314,7 +361,7 @@ fun QrScannerView(
                             border = BorderStroke(1.dp, SunlitPalette.Border),
                         ) {
                             Text(
-                                text = "Point at Desktop QR Companion code",
+                                text = "Align QR code in frame",
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     color = SunlitPalette.TextPrimary,
                                 ),
@@ -339,7 +386,7 @@ fun QrScannerView(
                             modifier = Modifier.size(32.dp),
                         )
                         Text(
-                            text = cameraError ?: "Camera permission is required to scan QR codes",
+                            text = cameraError ?: "Camera permission required",
                             style = MaterialTheme.typography.bodyMedium,
                             color = SunlitPalette.TextPrimary,
                         )
@@ -354,7 +401,7 @@ fun QrScannerView(
                                 ),
                                 shape = RoundedCornerShape(12.dp),
                             ) {
-                                Text("Grant Camera Permission")
+                                Text("Allow camera")
                             }
                         } else {
                             OutlinedButton(
@@ -362,47 +409,18 @@ fun QrScannerView(
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
                             ) {
-                                Text("Retry Camera", color = SunlitPalette.TextPrimary)
+                                Text("Retry camera", color = SunlitPalette.TextPrimary)
                             }
                         }
                     }
                 }
             }
 
-            // Independent verification notice
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = SunlitPalette.PositiveSoft,
-                border = BorderStroke(1.dp, SunlitPalette.Positive.copy(alpha = 0.25f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.VerifiedUser,
-                        contentDescription = null,
-                        tint = SunlitPalette.Positive,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "QR codes carry proposal identifiers only. Gatolana independently fetches and decodes on-chain accounts before showing your review.",
-                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Positive),
-                    )
-                }
-            }
-
-            // Manual QR Payload Paste Fallback
+            // Manual input fallback
             SunlitCard {
                 Text(
-                    text = "Manual QR Payload Fallback",
+                    text = "Enter manually",
                     style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = "Paste a gatolana://proposal URI, solana: URI, or token mint address directly.",
-                    style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
                     value = manualPayload,
@@ -411,10 +429,10 @@ fun QrScannerView(
                         manualError = null
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Proposal URI or Mint Address") },
+                    label = { Text("Mint address, URL, or URI") },
                     placeholder = {
                         Text(
-                            text = "gatolana://proposal?multisig=...&index=1&cluster=devnet",
+                            text = "Mint, token URL, solana:, or gatolana://",
                             style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
                         )
                     },
@@ -467,9 +485,9 @@ fun QrScannerView(
                         onClick = {
                             val trimmed = manualPayload.trim()
                             if (trimmed.isBlank()) {
-                                manualError = "Enter or paste a QR payload first."
+                                manualError = "Enter or paste a value first."
                             } else {
-                                onQrDecoded(trimmed)
+                                deliverOnce(trimmed)
                             }
                         },
                         modifier = Modifier.weight(1.4f),
@@ -479,7 +497,7 @@ fun QrScannerView(
                             contentColor = Color.White,
                         ),
                     ) {
-                        Text("Inspect Payload", fontWeight = FontWeight.SemiBold)
+                        Text("Continue", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -504,11 +522,13 @@ private fun CameraXQrPreview(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val deliveredOnce = remember { AtomicBoolean(false) }
     val cameraProviderHolder = remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val imageAnalysisHolder = remember { mutableStateOf<ImageAnalysis?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { imageAnalysisHolder.value?.clearAnalyzer() }
             runCatching { cameraProviderHolder.value?.unbindAll() }
-            analysisExecutor.shutdown()
+            analysisExecutor.shutdownNow()
         }
     }
 
@@ -536,6 +556,7 @@ private fun CameraXQrPreview(
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
                             .also { analysis ->
+                                imageAnalysisHolder.value = analysis
                                 analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                                     try {
                                         if (!deliveredOnce.get()) {
@@ -549,8 +570,12 @@ private fun CameraXQrPreview(
                                             if (!decoded.isNullOrBlank() &&
                                                 deliveredOnce.compareAndSet(false, true)
                                             ) {
+                                                // Stop analyzing immediately so no duplicate frames fire
+                                                runCatching { analysis.clearAnalyzer() }
+                                                val payload = decoded.trim()
                                                 mainHandler.post {
-                                                    currentOnQrDetected(decoded.trim())
+                                                    runCatching { cameraProvider.unbindAll() }
+                                                    currentOnQrDetected(payload)
                                                 }
                                             }
                                         }

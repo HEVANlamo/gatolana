@@ -1,18 +1,30 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Buffer } from 'node:buffer';
 import { Hono } from 'hono';
+import { PublicKey } from '@solana/web3.js';
+import { MintLayout, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import {
   DEFAULT_COINGECKO_ATTRIBUTION,
   PRICE_UNAVAILABLE_MESSAGE,
+  type MarketQualityInfo,
   type MarketTokensResponse,
+  type PermissionItem,
   type WorkerEnv,
 } from '../src/types';
 import { MarketCache, type CacheableEnv, type MarketKvNamespace } from '../src/services/cache';
 import {
   MarketDataProvider,
+  parsePoolUrl,
   toContractMarketQuality,
   type EnrichedMarketQualityInfo,
 } from '../src/services/marketDataProvider';
 import { createMarketRoutes } from '../src/routes/market';
+import {
+  createWellKnownRoutes,
+  normalizeSha256Fingerprint,
+  type WellKnownEnv,
+} from '../src/routes/wellKnown';
+import type { SolanaRpcAdapter } from '../src/routes/review';
 
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
@@ -1067,5 +1079,629 @@ describe('Hono marketRoutes sub-router (/v1/market/*)', () => {
     expect(pRes[SOL_MINT]?.dataTier).toBe('pro');
     expect(pRes[SOL_MINT]?.referencePriceUsd).toBe(181.25);
     expect(pRes[SOL_MINT]?.top10HolderSharePct).toBe(31.4);
+  });
+});
+
+function createMockSplMintAccount(params: {
+  decimals: number;
+  mintAuthority?: PublicKey | null;
+  freezeAuthority?: PublicKey | null;
+}) {
+  const data = Buffer.alloc(MintLayout.span);
+  MintLayout.encode(
+    {
+      mintAuthorityOption: params.mintAuthority ? 1 : 0,
+      mintAuthority: params.mintAuthority ?? PublicKey.default,
+      supply: 1_000_000_000n,
+      decimals: params.decimals,
+      isInitialized: true,
+      freezeAuthorityOption: params.freezeAuthority ? 1 : 0,
+      freezeAuthority: params.freezeAuthority ?? PublicKey.default,
+    },
+    data
+  );
+  return {
+    data,
+    executable: false,
+    lamports: 1_461_600,
+    owner: TOKEN_PROGRAM_ID,
+    rentEpoch: 0,
+  };
+}
+
+function createGeckoPoolDetailPayload(params: {
+  poolAddress: string;
+  baseMint: string;
+  baseSymbol: string;
+  baseName: string;
+  quoteMint?: string;
+  quoteSymbol?: string;
+  basePriceUsd?: string | null;
+  reserveUsd?: string;
+}) {
+  const quoteMint = params.quoteMint ?? SOL_MINT;
+  const quoteSymbol = params.quoteSymbol ?? 'SOL';
+  return {
+    data: {
+      id: `solana_${params.poolAddress}`,
+      type: 'pool',
+      attributes: {
+        address: params.poolAddress,
+        name: `${params.baseSymbol} / ${quoteSymbol}`,
+        pool_created_at: POOL_CREATED_ISO,
+        reserve_in_usd: params.reserveUsd ?? '2500000',
+        base_token_price_usd: params.basePriceUsd === undefined ? '0.0000315' : params.basePriceUsd,
+        quote_token_price_usd: '182.45',
+        price_change_percentage: { h24: '5.4' },
+        volume_usd: { h24: '1400000' },
+        transactions: { h24: { buys: 850, sells: 650 } },
+      },
+      relationships: {
+        base_token: { data: { id: `solana_${params.baseMint}`, type: 'token' } },
+        quote_token: { data: { id: `solana_${quoteMint}`, type: 'token' } },
+        dex: { data: { id: 'raydium', type: 'dex' } },
+      },
+    },
+    included: [
+      {
+        id: `solana_${params.baseMint}`,
+        type: 'token',
+        attributes: {
+          address: params.baseMint,
+          symbol: params.baseSymbol,
+          name: params.baseName,
+          decimals: 5,
+        },
+      },
+      {
+        id: `solana_${quoteMint}`,
+        type: 'token',
+        attributes: {
+          address: quoteMint,
+          symbol: quoteSymbol,
+          name: 'Wrapped SOL',
+          decimals: 9,
+        },
+      },
+    ],
+  };
+}
+
+describe('P0-2 Pool URL -> Base Token Mint Resolution (/v1/market/resolve-pool)', () => {
+  const POOL_BONK_SOL = 'BjZKz1z4UMjJPvwyzzSPRbz2hbQ11vB8f8V7G9W7r7oM';
+  const POOL_DEX_ONLY = '8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj';
+
+  it('parsePoolUrl extracts DexScreener and GeckoTerminal Solana pool addresses and rejects unsupported URLs', () => {
+    expect(
+      parsePoolUrl(`https://dexscreener.com/solana/${POOL_BONK_SOL}?maker=abc`)
+    ).toEqual({
+      dex: 'dexscreener',
+      poolAddress: POOL_BONK_SOL,
+      originalUrl: `https://dexscreener.com/solana/${POOL_BONK_SOL}?maker=abc`,
+    });
+
+    expect(
+      parsePoolUrl(`https://www.geckoterminal.com/solana/pools/${POOL_BONK_SOL}/?utm_source=x`)
+    ).toEqual({
+      dex: 'geckoterminal',
+      poolAddress: POOL_BONK_SOL,
+      originalUrl: `https://www.geckoterminal.com/solana/pools/${POOL_BONK_SOL}/?utm_source=x`,
+    });
+
+    expect(parsePoolUrl(`https://geckoterminal.com/solana/tokens/${BONK_MINT}`)).toBeNull();
+    expect(parsePoolUrl(`https://pump.fun/coin/${BONK_MINT}`)).toBeNull();
+    expect(parsePoolUrl('https://dexscreener.com/solana/not-a-valid-address!')).toBeNull();
+    expect(parsePoolUrl('ftp://dexscreener.com/solana/' + POOL_BONK_SOL)).toBeNull();
+  });
+
+  it('resolves GeckoTerminal URL via CoinGecko/GeckoTerminal, caches pool->mint mapping, and returns permissions + CoinGecko attribution', async () => {
+    let poolDetailFetches = 0;
+    const requestedUrls: string[] = [];
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+
+      if (url.startsWith(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${POOL_BONK_SOL}`)) {
+        poolDetailFetches++;
+        return jsonResponse(
+          createGeckoPoolDetailPayload({
+            poolAddress: POOL_BONK_SOL,
+            baseMint: BONK_MINT,
+            baseSymbol: 'BONK',
+            baseName: 'Bonk',
+          })
+        );
+      }
+      if (url.includes('/tokens/multi/')) {
+        return jsonResponse({
+          data: [
+            {
+              id: `solana_${BONK_MINT}`,
+              type: 'token',
+              attributes: {
+                address: BONK_MINT,
+                symbol: 'BONK',
+                name: 'Bonk',
+                price_usd: '0.0000315',
+                total_reserve_in_usd: '12500000',
+                volume_usd: { h24: '28000000' },
+              },
+            },
+          ],
+          included: [],
+        });
+      }
+      if (url.includes(`/tokens/${BONK_MINT}/info`)) {
+        return jsonResponse(createTokenInfoPayload(BONK_MINT, 'BONK', 'Bonk', null));
+      }
+      throw new Error(`Unexpected upstream URL: ${url}`);
+    };
+
+    const sharedCache = new MarketCache({ disableDefaultEdgeCache: true, now: () => FIXED_NOW_MS });
+    const mockAuthority = new PublicKey(SOL_MINT);
+    const mockRpc: SolanaRpcAdapter = {
+      async getAccountInfo() {
+        return createMockSplMintAccount({
+          decimals: 5,
+          mintAuthority: mockAuthority,
+          freezeAuthority: null,
+        });
+      },
+      async getMultipleAccountsInfo() {
+        return [];
+      },
+      async getAddressLookupTable() {
+        return null;
+      },
+      async getLatestBlockhash() {
+        return { blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 1 };
+      },
+      async getTokenAccountsByOwner() {
+        return [];
+      },
+    };
+
+    const app = new Hono<{ Bindings: WorkerEnv & CacheableEnv }>();
+    app.route(
+      '/v1/market',
+      createMarketRoutes({
+        createProvider: (env) =>
+          new MarketDataProvider(env, {
+            fetchFn: mockFetch,
+            cache: sharedCache,
+            now: () => FIXED_NOW_MS,
+            maxRetries: 0,
+            sleep: async () => {},
+          }),
+        createRpc: () => mockRpc,
+      })
+    );
+
+    const encodedUrl = encodeURIComponent(
+      `https://www.geckoterminal.com/solana/pools/${POOL_BONK_SOL}?utm=test`
+    );
+    const res1 = await app.request(`/v1/market/resolve-pool?url=${encodedUrl}`);
+    expect(res1.status).toBe(200);
+
+    const body1 = (await res1.json()) as {
+      ok: true;
+      dex: string;
+      poolAddress: string;
+      resolvedBy: string;
+      cached: boolean;
+      mint: string;
+      symbol: string | null;
+      name: string | null;
+      decimals: number | null;
+      tokenProgram: string;
+      existingTokenPermissions: PermissionItem[];
+      marketQuality: MarketQualityInfo;
+      attribution: typeof DEFAULT_COINGECKO_ATTRIBUTION;
+    };
+
+    expect(body1.ok).toBe(true);
+    expect(body1.dex).toBe('geckoterminal');
+    expect(body1.poolAddress).toBe(POOL_BONK_SOL);
+    expect(body1.resolvedBy).toBe('geckoterminal');
+    expect(body1.cached).toBe(false);
+    expect(body1.mint).toBe(BONK_MINT);
+    expect(body1.symbol).toBe('BONK');
+    expect(body1.name).toBe('Bonk');
+    expect(body1.decimals).toBe(5);
+    expect(body1.tokenProgram).toBe('spl-token');
+    expect(body1.existingTokenPermissions).toHaveLength(1);
+    expect(body1.existingTokenPermissions[0]?.kind).toBe('MINT_AUTHORITY_ACTIVE');
+    expect(body1.marketQuality.referencePriceUsd).toBe(0.0000315);
+    expect(body1.marketQuality.largestPoolLiquidityUsd).toBe(12500000);
+    expect(body1.marketQuality.attribution).toEqual(DEFAULT_COINGECKO_ATTRIBUTION);
+    expect(body1.attribution).toEqual(DEFAULT_COINGECKO_ATTRIBUTION);
+    expect(poolDetailFetches).toBe(1);
+    expect(requestedUrls.some((u) => u.includes('dexscreener.com'))).toBe(false);
+
+    // Second lookup must reuse cached pool -> mint mapping (0 extra /pools/:pool calls)
+    const res2 = await app.request(
+      `/v1/market/resolve-pool?dex=geckoterminal&pool=${POOL_BONK_SOL}`
+    );
+    expect(res2.status).toBe(200);
+    const body2 = (await res2.json()) as typeof body1;
+    expect(body2.cached).toBe(true);
+    expect(body2.mint).toBe(BONK_MINT);
+    expect(poolDetailFetches).toBe(1);
+  });
+
+  it('uses CoinGecko Pro /onchain/networks/solana/pools/:pool when COINGECKO_API_KEY is set without calling DexScreener', async () => {
+    const syntheticKey = 'CG-TEST-PRO-POOL-KEY';
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      requests.push({ url, headers });
+
+      if (url.startsWith(`https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/${POOL_BONK_SOL}`)) {
+        return jsonResponse(
+          createGeckoPoolDetailPayload({
+            poolAddress: POOL_BONK_SOL,
+            baseMint: BONK_MINT,
+            baseSymbol: 'BONK',
+            baseName: 'Bonk',
+          })
+        );
+      }
+      if (url.includes('/tokens/multi/')) {
+        return jsonResponse({
+          data: [
+            {
+              id: `solana_${BONK_MINT}`,
+              type: 'token',
+              attributes: {
+                address: BONK_MINT,
+                symbol: 'BONK',
+                name: 'Bonk',
+                price_usd: '0.000032',
+                total_reserve_in_usd: '19000000',
+                volume_usd: { h24: '35000000' },
+              },
+            },
+          ],
+          included: [],
+        });
+      }
+      if (url.includes('/info')) {
+        return jsonResponse(createTokenInfoPayload(BONK_MINT, 'BONK', 'Bonk', null));
+      }
+      if (url.includes('/top_holders')) {
+        return jsonResponse({
+          data: { attributes: { holders: [{ percentage: '12.5' }, { percentage: '7.5' }] } },
+        });
+      }
+      throw new Error(`Unexpected Pro pool URL: ${url}`);
+    };
+
+    const provider = new MarketDataProvider(
+      { COINGECKO_API_KEY: syntheticKey },
+      {
+        fetchFn: mockFetch,
+        cache: new MarketCache({ disableDefaultEdgeCache: true, now: () => FIXED_NOW_MS }),
+        now: () => FIXED_NOW_MS,
+        maxRetries: 0,
+        sleep: async () => {},
+      }
+    );
+
+    const res = await provider.resolvePoolToToken({
+      url: `https://dexscreener.com/solana/${POOL_BONK_SOL}`,
+    });
+
+    expect(res.found).toBe(true);
+    expect(res.resolvedBy).toBe('coingecko-pro');
+    expect(res.mint).toBe(BONK_MINT);
+    expect(res.tier).toBe('pro');
+    expect(res.marketQuality?.referencePriceUsd).toBe(0.000032);
+    expect(res.marketQuality?.top10HolderSharePct).toBe(20);
+    expect(res.attribution).toEqual(DEFAULT_COINGECKO_ATTRIBUTION);
+    expect(requests.some((r) => r.url.includes('dexscreener.com'))).toBe(false);
+    for (const req of requests) {
+      expect(req.headers['x-cg-pro-api-key']).toBe(syntheticKey);
+    }
+  });
+
+  it('falls back to DexScreener public API ONLY on 404 for DexScreener pairs, never faking $0.00 when CoinGecko price is unavailable', async () => {
+    const syntheticKey = 'CG-TEST-FALLBACK-KEY';
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      requests.push({ url, headers });
+
+      if (url.includes(`/pools/${POOL_DEX_ONLY}`)) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url === `https://api.dexscreener.com/latest/dex/pairs/solana/${POOL_DEX_ONLY}`) {
+        // Must NEVER leak CoinGecko Pro API key to DexScreener
+        expect(headers['x-cg-pro-api-key']).toBeUndefined();
+        return jsonResponse({
+          pairs: [
+            {
+              chainId: 'solana',
+              dexId: 'raydium',
+              pairAddress: POOL_DEX_ONLY,
+              baseToken: {
+                address: DEVNET_TRAP_MINT,
+                symbol: 'NEWCOIN',
+                name: 'Unpriced New Token',
+              },
+              quoteToken: {
+                address: SOL_MINT,
+                symbol: 'SOL',
+                name: 'Wrapped SOL',
+              },
+            },
+          ],
+        });
+      }
+      // CoinGecko does not yet track DEVNET_TRAP_MINT -> missing price honesty!
+      if (url.includes('/tokens/multi/')) {
+        return jsonResponse({ data: [], included: [] });
+      }
+      if (url.includes('/info') || url.includes('/top_holders')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      throw new Error(`Unexpected fallback URL: ${url}`);
+    };
+
+    const app = new Hono<{ Bindings: WorkerEnv & CacheableEnv }>();
+    app.route(
+      '/v1/market',
+      createMarketRoutes({
+        createProvider: (env) =>
+          new MarketDataProvider(env, {
+            fetchFn: mockFetch,
+            cache: new MarketCache({ disableDefaultEdgeCache: true, now: () => FIXED_NOW_MS }),
+            now: () => FIXED_NOW_MS,
+            maxRetries: 0,
+            sleep: async () => {},
+          }),
+        createRpc: () => null,
+      })
+    );
+
+    const dexUrl = encodeURIComponent(`https://dexscreener.com/solana/${POOL_DEX_ONLY}`);
+    const res = await app.request(
+      `/v1/market/resolve-pool?url=${dexUrl}`,
+      undefined,
+      { COINGECKO_API_KEY: syntheticKey }
+    );
+    expect(res.status).toBe(200);
+
+    const body = (await res.json()) as {
+      ok: true;
+      dex: string;
+      resolvedBy: string;
+      mint: string;
+      symbol: string | null;
+      name: string | null;
+      marketQuality: MarketQualityInfo;
+      warnings: string[];
+      attribution: typeof DEFAULT_COINGECKO_ATTRIBUTION;
+    };
+
+    expect(body.ok).toBe(true);
+    expect(body.dex).toBe('dexscreener');
+    expect(body.resolvedBy).toBe('dexscreener');
+    expect(body.mint).toBe(DEVNET_TRAP_MINT);
+    expect(body.symbol).toBe('NEWCOIN');
+    expect(body.name).toBe('Unpriced New Token');
+    // Missing price MUST be null (never $0.00!)
+    expect(body.marketQuality.referencePriceUsd).toBeNull();
+    expect(body.marketQuality.referencePriceUsd).not.toBe(0);
+    expect(body.marketQuality.priceStatusMessage).toBe(PRICE_UNAVAILABLE_MESSAGE);
+    expect(body.warnings).toContain(PRICE_UNAVAILABLE_MESSAGE);
+    expect(body.attribution).toEqual(DEFAULT_COINGECKO_ATTRIBUTION);
+    expect(requests.some((r) => r.url.includes('api.dexscreener.com'))).toBe(true);
+  });
+
+  it('does NOT call DexScreener on GeckoTerminal 404 or on non-404 errors, and validates query params', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url.includes(`/pools/${POOL_DEX_ONLY}`)) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes(`/pools/${POOL_BONK_SOL}`)) {
+        return new Response('Upstream error', { status: 503 });
+      }
+      return jsonResponse({ data: [] });
+    };
+
+    const app = new Hono<{ Bindings: WorkerEnv & CacheableEnv }>();
+    app.route(
+      '/v1/market',
+      createMarketRoutes({
+        createProvider: (env) =>
+          new MarketDataProvider(env, {
+            fetchFn: mockFetch,
+            cache: new MarketCache({ disableDefaultEdgeCache: true, now: () => FIXED_NOW_MS }),
+            now: () => FIXED_NOW_MS,
+            maxRetries: 0,
+            sleep: async () => {},
+          }),
+        createRpc: () => null,
+      })
+    );
+
+    // 1. Missing params -> 400
+    expect((await app.request('/v1/market/resolve-pool')).status).toBe(400);
+    // 2. Unsupported dex -> 400
+    expect((await app.request(`/v1/market/resolve-pool?dex=raydium&pool=${POOL_BONK_SOL}`)).status).toBe(400);
+    // 3. Unsupported URL -> 400
+    expect((await app.request(`/v1/market/resolve-pool?url=${encodeURIComponent(`https://pump.fun/coin/${BONK_MINT}`)}`)).status).toBe(400);
+
+    // 4. GeckoTerminal 404 -> returns 404 WITHOUT calling DexScreener
+    const gecko404 = await app.request(`/v1/market/resolve-pool?dex=geckoterminal&pool=${POOL_DEX_ONLY}`);
+    expect(gecko404.status).toBe(404);
+    expect(requestedUrls.some((u) => u.includes('dexscreener.com'))).toBe(false);
+
+    // 5. DexScreener pair when GeckoTerminal returns 503 (NOT 404) -> returns 503 WITHOUT calling DexScreener
+    const gecko503 = await app.request(`/v1/market/resolve-pool?dex=dexscreener&pool=${POOL_BONK_SOL}`);
+    expect(gecko503.status).toBe(503);
+    expect(requestedUrls.some((u) => u.includes('dexscreener.com'))).toBe(false);
+  });
+
+  it('survives Solana RPC failure during /v1/market/resolve-pool without losing resolved mint or market quality', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes(`/pools/${POOL_BONK_SOL}`)) {
+        return jsonResponse(
+          createGeckoPoolDetailPayload({
+            poolAddress: POOL_BONK_SOL,
+            baseMint: BONK_MINT,
+            baseSymbol: 'BONK',
+            baseName: 'Bonk',
+          })
+        );
+      }
+      if (url.includes('/tokens/multi/')) {
+        return jsonResponse({
+          data: [
+            {
+              id: `solana_${BONK_MINT}`,
+              type: 'token',
+              attributes: {
+                address: BONK_MINT,
+                symbol: 'BONK',
+                name: 'Bonk',
+                price_usd: '0.0000315',
+                total_reserve_in_usd: '12500000',
+                volume_usd: { h24: '28000000' },
+              },
+            },
+          ],
+          included: [],
+        });
+      }
+      if (url.includes(`/tokens/${BONK_MINT}/info`)) {
+        return jsonResponse(createTokenInfoPayload(BONK_MINT, 'BONK', 'Bonk', null));
+      }
+      return jsonResponse({ data: [] });
+    };
+
+    const failingRpc: SolanaRpcAdapter = {
+      async getAccountInfo() {
+        throw new Error('RPC 429');
+      },
+      async getMultipleAccountsInfo() {
+        return [];
+      },
+      async getAddressLookupTable() {
+        return null;
+      },
+      async getLatestBlockhash() {
+        return { blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 1 };
+      },
+      async getTokenAccountsByOwner() {
+        return [];
+      },
+    };
+
+    const app = new Hono<{ Bindings: WorkerEnv & CacheableEnv }>();
+    app.route(
+      '/v1/market',
+      createMarketRoutes({
+        createProvider: (env) =>
+          new MarketDataProvider(env, {
+            fetchFn: mockFetch,
+            cache: new MarketCache({ disableDefaultEdgeCache: true, now: () => FIXED_NOW_MS }),
+            now: () => FIXED_NOW_MS,
+            maxRetries: 0,
+            sleep: async () => {},
+          }),
+        createRpc: () => failingRpc,
+      })
+    );
+
+    const res = await app.request(`/v1/market/resolve-pool?dex=geckoterminal&pool=${POOL_BONK_SOL}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      ok: true;
+      mint: string;
+      tokenProgram: string;
+      existingTokenPermissions: PermissionItem[];
+      marketQuality: MarketQualityInfo;
+      warnings: string[];
+      attribution: typeof DEFAULT_COINGECKO_ATTRIBUTION;
+    };
+    expect(body.mint).toBe(BONK_MINT);
+    expect(body.tokenProgram).toBe('unknown');
+    expect(body.existingTokenPermissions).toEqual([]);
+    expect(body.marketQuality.referencePriceUsd).toBe(0.0000315);
+    expect(body.warnings.some((w) => w.toLowerCase().includes('rpc'))).toBe(true);
+    expect(body.attribution).toEqual(DEFAULT_COINGECKO_ATTRIBUTION);
+  });
+});
+
+describe('P1-8 Digital Asset Links (/.well-known/assetlinks.json) & /favicon.png hygiene', () => {
+  const RELEASE_SHA256 =
+    '4E:D3:A1:9F:25:DE:20:75:FE:51:7A:E3:72:0F:4D:15:CD:C0:36:6B:8D:F4:D7:EF:16:BF:44:43:68:F4:66:66';
+  const SECOND_CERT_RAW =
+    '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
+  const SECOND_CERT_NORMALIZED =
+    '11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF';
+
+  it('serves /.well-known/assetlinks.json with exact headers, package_name, relation, and normalized SHA-256 fingerprints', async () => {
+    const app = new Hono<{ Bindings: WellKnownEnv }>();
+    app.route('/', createWellKnownRoutes());
+
+    const res = await app.request(
+      '/.well-known/assetlinks.json',
+      undefined,
+      {
+        ANDROID_APP_SHA256: `${RELEASE_SHA256.toLowerCase()}, ${SECOND_CERT_RAW}, ${RELEASE_SHA256}`,
+      }
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=300');
+
+    const json = (await res.json()) as Array<{
+      relation: string[];
+      target: {
+        namespace: string;
+        package_name: string;
+        sha256_cert_fingerprints: string[];
+      };
+    }>;
+
+    expect(json).toEqual([
+      {
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: {
+          namespace: 'android_app',
+          package_name: 'app.gatolana.mobile',
+          sha256_cert_fingerprints: [RELEASE_SHA256, SECOND_CERT_NORMALIZED],
+        },
+      },
+    ]);
+
+    expect(normalizeSha256Fingerprint(SECOND_CERT_RAW)).toBe(SECOND_CERT_NORMALIZED);
+    expect(normalizeSha256Fingerprint('invalid-cert')).toBeNull();
+  });
+
+  it('serves /favicon.png reliably as a valid PNG image with HTTP 200', async () => {
+    const app = new Hono<{ Bindings: WellKnownEnv }>();
+    app.route('/', createWellKnownRoutes());
+
+    const res = await app.request('/favicon.png');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('image/png');
+
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    // PNG magic signature: 89 50 4E 47 0D 0A 1A 0A
+    expect(Array.from(bytes.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(bytes.byteLength).toBe(809);
   });
 });

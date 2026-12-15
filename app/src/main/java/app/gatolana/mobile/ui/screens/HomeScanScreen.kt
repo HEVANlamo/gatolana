@@ -1,6 +1,13 @@
 package app.gatolana.mobile.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.verify.domain.DomainVerificationManager
+import android.content.pm.verify.domain.DomainVerificationUserState
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -25,21 +32,27 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,9 +65,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,12 +82,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.gatolana.mobile.data.CoinGeckoAttribution
 import app.gatolana.mobile.data.DemoProposalSummary
 import app.gatolana.mobile.data.DemoProvisionStage
 import app.gatolana.mobile.data.DemoRecommendedAction
 import app.gatolana.mobile.data.DemoSessionStatus
+import app.gatolana.mobile.data.GatolanaContract
 import app.gatolana.mobile.data.HealthResponse
+import app.gatolana.mobile.data.InstalledWalletInfo
+import app.gatolana.mobile.data.InstantTokenSheetState
+import app.gatolana.mobile.data.LinkReviewStatus
 import app.gatolana.mobile.data.SeekerVerifyResponse
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.TokenReviewResponse
@@ -81,15 +105,16 @@ import app.gatolana.mobile.ui.components.QrScannerView
 import app.gatolana.mobile.ui.components.SunlitCard
 import app.gatolana.mobile.ui.components.SunlitPillBadge
 import app.gatolana.mobile.ui.components.SunlitSectionHeader
-import app.gatolana.mobile.ui.components.TokenInspectionSummaryCard
+import app.gatolana.mobile.ui.components.TokenResultSheet
+import app.gatolana.mobile.ui.components.copyTextToClipboard
 import app.gatolana.mobile.ui.components.readClipboardText
 import app.gatolana.mobile.ui.components.truncateAddress
 import app.gatolana.mobile.ui.theme.SunlitMonoStyle
 import app.gatolana.mobile.ui.theme.SunlitPalette
+import java.net.URLEncoder
 
 /**
- * Pure UI state contract for [HomeScanScreen].
- * Depends solely on frozen [app.gatolana.mobile.data.Models] contracts.
+ * UI state contract for [HomeScanScreen].
  */
 data class HomeScanUiState(
     val connectedWalletAddress: String? = null,
@@ -107,17 +132,29 @@ data class HomeScanUiState(
     val workerHealth: HealthResponse? = null,
     val isQrScannerOpen: Boolean = false,
     val statusBannerMessage: String? = null,
+    val linkReviewStatus: LinkReviewStatus? = null,
+    val installedWallets: List<InstalledWalletInfo> = emptyList(),
+    val tokenSheetState: InstantTokenSheetState? = null,
 )
 
 private val DEMO_PROVISION_ORDERED_STAGES = listOf(
     DemoProvisionStage.SESSION_CREATED to "Session created",
-    DemoProvisionStage.MULTISIG_CREATED to "Squads v4 2-of-2 multisig created",
-    DemoProvisionStage.VAULT_FUNDED to "Vault & fee accounts funded on Devnet",
-    DemoProvisionStage.DEMO_ASSETS_READY to "Token-2022 demo assets ready",
+    DemoProvisionStage.MULTISIG_CREATED to "Squads v4 2-of-2 multisig",
+    DemoProvisionStage.VAULT_FUNDED to "Vault funded on Devnet",
+    DemoProvisionStage.DEMO_ASSETS_READY to "Token-2022 assets ready",
     DemoProvisionStage.PROPOSALS_CREATED to "Proposals A & B created",
     DemoProvisionStage.PROPOSALS_ACTIVATED to "Proposals activated",
-    DemoProvisionStage.FIRST_VOTES_CONFIRMED to "DemoProposer first votes confirmed",
-    DemoProvisionStage.READY_FOR_JUDGE to "Ready for judge verification",
+    DemoProvisionStage.FIRST_VOTES_CONFIRMED to "First votes confirmed",
+    DemoProvisionStage.READY_FOR_JUDGE to "Ready for review",
+)
+
+private val LINK_REVIEW_PLATFORMS = listOf(
+    "pump.fun" to "Pump.fun",
+    "dexscreener.com" to "DexScreener",
+    "solscan.io" to "Solscan",
+    "birdeye.so" to "Birdeye",
+    "jup.ag" to "Jupiter",
+    "geckoterminal.com" to "GeckoTerminal",
 )
 
 private const val MAINNET_WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -139,12 +176,37 @@ fun HomeScanScreen(
     onOpenHistory: (() -> Unit)? = null,
     onDismissBanner: () -> Unit = {},
     onOpenUrl: ((String) -> Unit)? = null,
+    onSwitchWallet: (() -> Unit)? = null,
+    onResumeDemoSession: (() -> Unit)? = null,
+    onOpenAndroidLinkSettings: (() -> Unit)? = null,
+    onSubmitGateInput: ((String) -> Unit)? = null,
+    onReviewDirectTransfer: ((recipient: String, mintOrSol: String?, amount: String, cluster: SolanaCluster) -> Unit)? = null,
+    onDismissTokenSheet: (() -> Unit)? = null,
+    onScanAgainFromTokenSheet: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Local fallback bottom-sheet visibility when caller does not supply state.tokenSheetState
+    var localSheetVisible by rememberSaveable { mutableStateOf(false) }
+    var localSheetMint by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Automatically surface the token sheet when loading begins or a new result/error arrives
+    LaunchedEffect(state.isInspectingToken, state.tokenInspectionResult, state.tokenInspectionError) {
+        if (state.tokenSheetState == null && state.isInspectingToken) {
+            localSheetVisible = true
+        }
+    }
+
     if (state.isQrScannerOpen) {
         QrScannerView(
             onQrDecoded = { payload ->
                 onCloseQrScanner()
+                if (state.tokenSheetState == null && looksLikeTokenPayload(payload)) {
+                    localSheetMint = payload.trim()
+                    localSheetVisible = true
+                }
                 onQrPayloadSubmitted(payload)
             },
             onClose = onCloseQrScanner,
@@ -153,9 +215,125 @@ fun HomeScanScreen(
         return
     }
 
-    val context = LocalContext.current
-    var mintInput by rememberSaveable { mutableStateOf("") }
+    // Local DomainVerificationManager status fallback when caller doesn't pass state.linkReviewStatus
+    var localLinkStatus by remember { mutableStateOf(queryLocalLinkReviewStatus(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                localLinkStatus = queryLocalLinkReviewStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val effectiveLinkStatus = state.linkReviewStatus ?: localLinkStatus
+
+    var gateInput by rememberSaveable { mutableStateOf("") }
     var sgtDetailsExpanded by rememberSaveable { mutableStateOf(false) }
+    var transferFormExpanded by rememberSaveable { mutableStateOf(false) }
+    var squadsExpanded by rememberSaveable { mutableStateOf(false) }
+
+    var transferRecipient by rememberSaveable { mutableStateOf("") }
+    var transferAmount by rememberSaveable { mutableStateOf("") }
+    var transferSplMint by rememberSaveable { mutableStateOf("") }
+    var transferFormError by remember { mutableStateOf<String?>(null) }
+
+    var showLinkReviewInfoDialog by remember { mutableStateOf(false) }
+    var showSquadsInfoDialog by remember { mutableStateOf(false) }
+
+    // Keep Squads section visible once a demo session is running or provisioned
+    val isSquadsVisible = squadsExpanded ||
+        state.demoSession != null ||
+        state.isStartingDemo ||
+        !state.demoError.isNullOrBlank()
+
+    val submitInput: (String) -> Unit = { raw ->
+        val trimmed = raw.trim()
+        if (trimmed.isNotEmpty()) {
+            if (state.tokenSheetState == null && looksLikeTokenPayload(trimmed)) {
+                localSheetMint = trimmed
+                localSheetVisible = true
+            }
+            val handler = onSubmitGateInput ?: onQrPayloadSubmitted
+            handler(trimmed)
+        }
+    }
+
+    if (showLinkReviewInfoDialog) {
+        AlertDialog(
+            onDismissRequest = { showLinkReviewInfoDialog = false },
+            containerColor = SunlitPalette.Surface,
+            title = { Text("Link review", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    text = "Enable supported token domains in Android Open by default settings so tapping links on Pump.fun, DexScreener, Solscan, Birdeye, Jupiter, or GeckoTerminal opens a token review sheet before your browser. Some apps using in-app tabs require selecting Open in app.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showLinkReviewInfoDialog = false }) {
+                    Text("Close", color = SunlitPalette.Action)
+                }
+            },
+        )
+    }
+
+    if (showSquadsInfoDialog) {
+        AlertDialog(
+            onDismissRequest = { showSquadsInfoDialog = false },
+            containerColor = SunlitPalette.Surface,
+            title = { Text("Squads Co-Signer", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    text = "Optional Squads v4 2-of-2 co-signing for independent proposal review. The Devnet demo provisions a 2-of-2 vault for clarity; for production funds use a 2-of-3 vault with a separate recovery key.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showSquadsInfoDialog = false }) {
+                    Text("Close", color = SunlitPalette.Action)
+                }
+            },
+        )
+    }
+
+    // Expanded Token Bottom Sheet (P0-5)
+    val externalSheet = state.tokenSheetState
+    val showSheet = externalSheet?.isVisible ?: localSheetVisible
+    if (showSheet) {
+        val sheetIsLoading = externalSheet?.isLoading ?: state.isInspectingToken
+        val sheetReview = externalSheet?.tokenReview ?: state.tokenInspectionResult
+        val sheetError = externalSheet?.error ?: state.tokenInspectionError
+        val sheetMint = externalSheet?.mint ?: sheetReview?.mint ?: localSheetMint
+        val sheetCluster = externalSheet?.cluster ?: sheetReview?.cluster ?: SolanaCluster.MAINNET_BETA
+        val sheetOriginalUrl = externalSheet?.originalUrl
+
+        TokenResultSheet(
+            isLoading = sheetIsLoading,
+            mint = sheetMint,
+            cluster = sheetCluster,
+            tokenReview = sheetReview,
+            error = sheetError,
+            originalUrl = sheetOriginalUrl,
+            onDismiss = {
+                localSheetVisible = false
+                onDismissTokenSheet?.invoke()
+            },
+            onScanAgain = {
+                localSheetVisible = false
+                if (onScanAgainFromTokenSheet != null) {
+                    onScanAgainFromTokenSheet()
+                } else {
+                    onDismissTokenSheet?.invoke()
+                    onOpenQrScanner()
+                }
+            },
+            onRetry = sheetMint?.takeIf { it.isNotBlank() }?.let { retryMint ->
+                { onInspectMainnetToken(retryMint) }
+            },
+            onOpenUrl = onOpenUrl,
+        )
+    }
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -166,42 +344,38 @@ fun HomeScanScreen(
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Brand Header + History Shortcut
+            // 1. Minimal Banking Header (App Name + History Shortcut — NO tagline)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(SunlitPalette.Action),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(SunlitPalette.Action),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Shield,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        Text(
-                            text = "Gatolana",
-                            style = MaterialTheme.typography.headlineMedium,
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = "Your laptop proposes. Your Seeker verifies. You decide.",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "Gatolana",
+                        style = MaterialTheme.typography.headlineMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -214,7 +388,7 @@ fun HomeScanScreen(
                         IconButton(onClick = onOpenHistory) {
                             Icon(
                                 imageVector = Icons.Rounded.History,
-                                contentDescription = "Review History",
+                                contentDescription = "History",
                                 tint = SunlitPalette.TextPrimary,
                             )
                         }
@@ -222,7 +396,7 @@ fun HomeScanScreen(
                 }
             }
 
-            // Optional status banner
+            // Optional dismissible status banner
             if (!state.statusBannerMessage.isNullOrBlank()) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -255,80 +429,52 @@ fun HomeScanScreen(
                 }
             }
 
-            // 2. Wallet Connect Pill + Devnet Cluster Badge + 4-Property SGT Separation
-            WalletAndSgtIdentityCard(
+            // 2. Top Card: Connected Wallet + Switcher (No Vault creation required)
+            WalletSwitcherCard(
                 state = state,
                 sgtExpanded = sgtDetailsExpanded,
                 onToggleSgtExpanded = { sgtDetailsExpanded = !sgtDetailsExpanded },
                 onConnectWallet = onConnectWallet,
+                onSwitchWallet = onSwitchWallet ?: {
+                    onDisconnectWallet()
+                    onConnectWallet()
+                },
                 onDisconnectWallet = onDisconnectWallet,
                 onSwitchCluster = onSwitchCluster,
             )
 
-            // 3. Scan Desktop Proposal QR Action Card
-            SunlitCard {
-                SunlitSectionHeader(
-                    title = "Scan Proposal QR",
-                    subtitle = "Verify a Squads v4 proposal from Desktop QR Companion",
-                    icon = Icons.Rounded.QrCodeScanner,
-                    iconTint = SunlitPalette.Action,
-                )
-                Button(
-                    onClick = onOpenQrScanner,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(vertical = 13.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SunlitPalette.Action,
-                        contentColor = Color.White,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QrCodeScanner,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Scan QR or Paste Proposal URI",
-                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
-                    )
-                }
-                Text(
-                    text = "QR codes only transfer multisig PDA, index, and cluster. Gatolana reads on-chain accounts directly.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-
-            // 4. Start Devnet Demo Session Card + State Machine + Proposal A & B Launchers
-            DevnetDemoSessionCard(
-                state = state,
-                onConnectWallet = onConnectWallet,
-                onStartDevnetDemo = onStartDevnetDemo,
-                onRefreshDemoStatus = onRefreshDemoStatus,
-                onOpenDemoProposal = onOpenDemoProposal,
+            // 3. Main Section: Mobile Gate — Link Review Readiness (6 platforms)
+            LinkReviewReadinessCard(
+                linkStatus = effectiveLinkStatus,
+                onOpenInfo = { showLinkReviewInfoDialog = true },
+                onOpenSettings = {
+                    if (onOpenAndroidLinkSettings != null) {
+                        onOpenAndroidLinkSettings()
+                    } else {
+                        openAndroidLinkSettingsFallback(context)
+                    }
+                },
             )
 
-            // 5. P0 Mainnet Token Inspection Card (CoinGecko Market Quality)
+            // 4. Main Section: Mobile Gate — Scan QR + Quick Mint / Token URL / solana: Input
             SunlitCard {
                 SunlitSectionHeader(
-                    title = "Mainnet Token Inspection",
-                    subtitle = "Read-only CoinGecko market quality & SPL/Token-2022 permissions",
+                    title = "Token details",
                     icon = Icons.Rounded.Search,
-                    iconTint = SunlitPalette.Positive,
+                    iconTint = SunlitPalette.Action,
                     trailing = {
                         ClusterBadge(cluster = SolanaCluster.MAINNET_BETA)
                     },
                 )
 
                 OutlinedTextField(
-                    value = mintInput,
-                    onValueChange = { mintInput = it },
+                    value = gateInput,
+                    onValueChange = { gateInput = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Mainnet Token Mint Address") },
+                    label = { Text("Mint, token URL, or solana: URI") },
                     placeholder = {
                         Text(
-                            text = "Paste Solana SPL / Token-2022 mint...",
+                            text = "Paste address or link",
                             style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
                         )
                     },
@@ -339,13 +485,13 @@ fun HomeScanScreen(
                         IconButton(
                             onClick = {
                                 readClipboardText(context)?.let { pasted ->
-                                    mintInput = pasted
+                                    gateInput = pasted
                                 }
                             },
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ContentPaste,
-                                contentDescription = "Paste mint address",
+                                contentDescription = "Paste",
                                 tint = SunlitPalette.Action,
                                 modifier = Modifier.size(18.dp),
                             )
@@ -359,106 +505,293 @@ fun HomeScanScreen(
                     ),
                 )
 
-                // Quick sample Mainnet mint buttons for fast judge testing
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Samples:",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
                     QuickMintChip(label = "SOL") {
-                        mintInput = MAINNET_WRAPPED_SOL_MINT
+                        gateInput = MAINNET_WRAPPED_SOL_MINT
+                        if (state.tokenSheetState == null) {
+                            localSheetMint = MAINNET_WRAPPED_SOL_MINT
+                            localSheetVisible = true
+                        }
                         onInspectMainnetToken(MAINNET_WRAPPED_SOL_MINT)
                     }
                     QuickMintChip(label = "USDC") {
-                        mintInput = MAINNET_USDC_MINT
+                        gateInput = MAINNET_USDC_MINT
+                        if (state.tokenSheetState == null) {
+                            localSheetMint = MAINNET_USDC_MINT
+                            localSheetVisible = true
+                        }
                         onInspectMainnetToken(MAINNET_USDC_MINT)
                     }
                 }
 
-                Button(
-                    onClick = {
-                        val trimmed = mintInput.trim()
-                        if (trimmed.isNotEmpty()) {
-                            onInspectMainnetToken(trimmed)
-                        }
-                    },
-                    enabled = mintInput.trim().isNotEmpty() && !state.isInspectingToken,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SunlitPalette.Positive,
-                        contentColor = Color.White,
-                    ),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (state.isInspectingToken) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White,
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Inspecting Mainnet Token...")
-                    } else {
+                    Button(
+                        onClick = onOpenQrScanner,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SunlitPalette.Action,
+                            contentColor = Color.White,
+                        ),
+                    ) {
                         Icon(
-                            imageVector = Icons.Rounded.Search,
+                            imageVector = Icons.Rounded.QrCodeScanner,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp),
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Inspect Token")
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Scan QR",
+                            style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                        )
                     }
-                }
 
-                if (!state.tokenInspectionError.isNullOrBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = SunlitPalette.CriticalSoft,
-                        border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.30f)),
-                        modifier = Modifier.fillMaxWidth(),
+                    OutlinedButton(
+                        onClick = { submitInput(gateInput) },
+                        enabled = gateInput.trim().isNotEmpty() && !state.isInspectingToken,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (gateInput.trim().isNotEmpty()) SunlitPalette.Action else SunlitPalette.BorderStrong,
+                        ),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = SunlitPalette.Critical,
-                                modifier = Modifier.size(16.dp),
+                        if (state.isInspectingToken) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = SunlitPalette.Action,
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Loading", color = SunlitPalette.Action)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = if (gateInput.trim().isNotEmpty()) SunlitPalette.Action else SunlitPalette.TextSecondary,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = state.tokenInspectionError,
-                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
+                                text = "Check",
+                                color = if (gateInput.trim().isNotEmpty()) SunlitPalette.Action else SunlitPalette.TextSecondary,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
                 }
             }
 
-            // Inline Mainnet Token Inspection Result
-            state.tokenInspectionResult?.let { tokenReview ->
-                TokenInspectionSummaryCard(
-                    tokenReview = tokenReview,
-                    onOpenUrl = onOpenUrl,
-                )
+            // 5. Main Section: Review Transaction (Standard MWA transfer — no Squads required)
+            SunlitCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { transferFormExpanded = !transferFormExpanded },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SunlitSectionHeader(
+                        title = "Review transaction",
+                        icon = Icons.AutoMirrored.Rounded.Send,
+                        iconTint = SunlitPalette.Positive,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ClusterBadge(cluster = state.selectedCluster)
+                        Icon(
+                            imageVector = if (transferFormExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (transferFormExpanded) "Collapse" else "Expand",
+                            tint = SunlitPalette.TextSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                if (!transferFormExpanded) {
+                    OutlinedButton(
+                        onClick = { transferFormExpanded = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 11.dp),
+                        border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                    ) {
+                        Text(
+                            text = "Review transaction",
+                            style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextPrimary),
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = transferFormExpanded) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = transferRecipient,
+                            onValueChange = {
+                                transferRecipient = it
+                                transferFormError = null
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Recipient address") },
+                            textStyle = SunlitMonoStyle,
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        readClipboardText(context)?.let {
+                                            transferRecipient = it
+                                            transferFormError = null
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentPaste,
+                                        contentDescription = "Paste recipient",
+                                        tint = SunlitPalette.Action,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = SunlitPalette.Action,
+                                unfocusedBorderColor = SunlitPalette.BorderStrong,
+                                focusedContainerColor = SunlitPalette.Surface,
+                                unfocusedContainerColor = SunlitPalette.Surface,
+                            ),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = transferAmount,
+                                onValueChange = {
+                                    transferAmount = it
+                                    transferFormError = null
+                                },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("Amount") },
+                                placeholder = { Text("0.01") },
+                                textStyle = SunlitMonoStyle,
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = SunlitPalette.Action,
+                                    unfocusedBorderColor = SunlitPalette.BorderStrong,
+                                    focusedContainerColor = SunlitPalette.Surface,
+                                    unfocusedContainerColor = SunlitPalette.Surface,
+                                ),
+                            )
+
+                            OutlinedTextField(
+                                value = transferSplMint,
+                                onValueChange = {
+                                    transferSplMint = it
+                                    transferFormError = null
+                                },
+                                modifier = Modifier.weight(1.3f),
+                                label = { Text("SPL mint (optional)") },
+                                placeholder = { Text("SOL") },
+                                textStyle = SunlitMonoStyle,
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = SunlitPalette.Action,
+                                    unfocusedBorderColor = SunlitPalette.BorderStrong,
+                                    focusedContainerColor = SunlitPalette.Surface,
+                                    unfocusedContainerColor = SunlitPalette.Surface,
+                                ),
+                            )
+                        }
+
+                        if (!transferFormError.isNullOrBlank()) {
+                            Text(
+                                text = transferFormError!!,
+                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                val recipient = transferRecipient.trim()
+                                val amount = transferAmount.trim()
+                                val mint = transferSplMint.trim().takeIf { it.isNotEmpty() }
+                                if (recipient.length < 32) {
+                                    transferFormError = "Enter a valid Solana recipient address."
+                                    return@Button
+                                }
+                                if (amount.toBigDecimalOrNull() == null || amount.toBigDecimal() <= java.math.BigDecimal.ZERO) {
+                                    transferFormError = "Enter a valid amount."
+                                    return@Button
+                                }
+                                if (onReviewDirectTransfer != null) {
+                                    onReviewDirectTransfer(recipient, mint, amount, state.selectedCluster)
+                                } else {
+                                    val uri = buildSolanaPayUri(
+                                        recipient = recipient,
+                                        amount = amount,
+                                        splMint = mint,
+                                        cluster = state.selectedCluster,
+                                    )
+                                    val handler = onSubmitGateInput ?: onQrPayloadSubmitted
+                                    handler(uri)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SunlitPalette.Positive,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(
+                                text = "Review transaction",
+                                style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                            )
+                        }
+                    }
+                }
             }
 
-            // CoinGecko Attribution Footer
+            // 6. Secondary Collapsible Section: Squads Co-Signer (Optional 2-of-2)
+            SquadsCoSignerSectionCard(
+                state = state,
+                expanded = isSquadsVisible,
+                onToggleExpanded = { squadsExpanded = !isSquadsVisible },
+                onOpenInfo = { showSquadsInfoDialog = true },
+                onConnectWallet = onConnectWallet,
+                onStartDevnetDemo = onStartDevnetDemo,
+                onResumeDemoSession = onResumeDemoSession ?: onStartDevnetDemo,
+                onRefreshDemoStatus = onRefreshDemoStatus,
+                onOpenDemoProposal = onOpenDemoProposal,
+            )
+
+            // 7. Compact CoinGecko Attribution Footer
             CoinGeckoAttributionFooter(
                 attribution = state.tokenInspectionResult?.attribution ?: CoinGeckoAttribution(),
                 dataTier = state.tokenInspectionResult?.marketQuality?.dataTier
                     ?: state.workerHealth?.marketDataTier,
                 fetchedAtIso = state.tokenInspectionResult?.marketQuality?.fetchedAtIso,
+                showSafetyDisclaimer = false,
                 onOpenUrl = onOpenUrl,
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(8.dp))
         }
     }
 }
@@ -477,6 +810,8 @@ private fun QuickMintChip(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.Action),
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
@@ -484,19 +819,123 @@ private fun QuickMintChip(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WalletAndSgtIdentityCard(
+private fun LinkReviewReadinessCard(
+    linkStatus: LinkReviewStatus,
+    onOpenInfo: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val verifiedSet = remember(linkStatus.verifiedDomains) {
+        linkStatus.verifiedDomains.map { it.lowercase() }.toSet()
+    }
+    val verifiedCount = LINK_REVIEW_PLATFORMS.count { (domain, _) -> domain in verifiedSet }
+
+    SunlitCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .background(SunlitPalette.ActionSoft, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = SunlitPalette.Action,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Text(
+                    text = "Link review",
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconButton(
+                    onClick = onOpenInfo,
+                    modifier = Modifier.size(22.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = "Link review info",
+                        tint = SunlitPalette.TextSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+
+            SunlitPillBadge(
+                text = "$verifiedCount/${LINK_REVIEW_PLATFORMS.size} active",
+                textColor = if (verifiedCount == LINK_REVIEW_PLATFORMS.size) {
+                    SunlitPalette.Positive
+                } else {
+                    SunlitPalette.TextSecondary
+                },
+                containerColor = if (verifiedCount == LINK_REVIEW_PLATFORMS.size) {
+                    SunlitPalette.PositiveSoft
+                } else {
+                    SunlitPalette.SurfaceSubtle
+                },
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            LINK_REVIEW_PLATFORMS.forEach { (domain, display) ->
+                val enabled = domain in verifiedSet
+                SunlitPillBadge(
+                    text = display,
+                    textColor = if (enabled) SunlitPalette.Positive else SunlitPalette.TextSecondary,
+                    containerColor = if (enabled) SunlitPalette.PositiveSoft else SunlitPalette.SurfaceSubtle,
+                    borderColor = if (enabled) SunlitPalette.Positive.copy(alpha = 0.25f) else SunlitPalette.Border,
+                    icon = if (enabled) Icons.Rounded.CheckCircle else null,
+                )
+            }
+        }
+
+        OutlinedButton(
+            onClick = onOpenSettings,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(vertical = 10.dp),
+            border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+        ) {
+            Text(
+                text = "Open Android link settings",
+                style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WalletSwitcherCard(
     state: HomeScanUiState,
     sgtExpanded: Boolean,
     onToggleSgtExpanded: () -> Unit,
     onConnectWallet: () -> Unit,
+    onSwitchWallet: () -> Unit,
     onDisconnectWallet: () -> Unit,
     onSwitchCluster: (SolanaCluster) -> Unit,
 ) {
+    val context = LocalContext.current
     val isConnected = !state.connectedWalletAddress.isNullOrBlank()
     val sgt = state.seekerVerification
+    var copiedAddress by remember(state.connectedWalletAddress) { mutableStateOf(false) }
 
     SunlitCard {
-        // Top Wallet Connect Pill row
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -505,7 +944,9 @@ private fun WalletAndSgtIdentityCard(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -518,44 +959,79 @@ private fun WalletAndSgtIdentityCard(
                 Column {
                     Text(
                         text = if (isConnected) {
-                            state.walletLabel?.takeIf { it.isNotBlank() } ?: "Connected Wallet"
+                            state.walletLabel?.takeIf { it.isNotBlank() } ?: "Connected"
                         } else {
-                            "Wallet Not Connected"
+                            "Wallet"
                         },
                         style = MaterialTheme.typography.titleSmall,
-                    )
-                    Text(
-                        text = state.connectedWalletAddress?.let { truncateAddress(it, 6, 6) }
-                            ?: "Connect FakeWallet or Seeker MWA",
-                        style = if (isConnected) {
-                            SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary)
-                        } else {
-                            MaterialTheme.typography.bodySmall
-                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (isConnected) {
+                        val addr = state.connectedWalletAddress
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.clickable {
+                                copiedAddress = copyTextToClipboard(context, "Wallet address", addr)
+                            },
+                        ) {
+                            Text(
+                                text = if (copiedAddress) "Copied" else truncateAddress(addr, 6, 4),
+                                style = SunlitMonoStyle.copy(
+                                    color = if (copiedAddress) SunlitPalette.Positive else SunlitPalette.TextSecondary,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                imageVector = if (copiedAddress) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy address",
+                                tint = if (copiedAddress) SunlitPalette.Positive else SunlitPalette.TextSecondary,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (state.installedWallets.isNotEmpty()) {
+                                "${state.installedWallets.size} MWA wallet(s) available"
+                            } else {
+                                "Not connected"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 
-            if (isConnected) {
-                OutlinedButton(
-                    onClick = onDisconnectWallet,
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
-                ) {
-                    Text(
-                        text = "Disconnect",
-                        style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextPrimary),
-                    )
-                }
-            } else {
+            ClusterBadge(
+                cluster = state.selectedCluster,
+                modifier = Modifier.clickable {
+                    val next = if (state.selectedCluster == SolanaCluster.DEVNET) {
+                        SolanaCluster.MAINNET_BETA
+                    } else {
+                        SolanaCluster.DEVNET
+                    }
+                    onSwitchCluster(next)
+                },
+            )
+        }
+
+        // Action row: Connect wallet OR Switch wallet + Disconnect
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!isConnected) {
                 Button(
                     onClick = onConnectWallet,
                     enabled = !state.isConnectingWallet,
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(vertical = 10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SunlitPalette.Action,
                         contentColor = Color.White,
@@ -572,100 +1048,97 @@ private fun WalletAndSgtIdentityCard(
                         Icon(
                             imageVector = Icons.Rounded.AccountBalanceWallet,
                             contentDescription = null,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                     }
                     Text(
-                        text = if (state.isConnectingWallet) "Connecting..." else "Connect Wallet",
-                        style = MaterialTheme.typography.labelMedium.copy(color = Color.White),
+                        text = if (state.isConnectingWallet) "Connecting..." else "Connect wallet",
+                        style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onSwitchWallet,
+                    enabled = !state.isConnectingWallet,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(vertical = 9.dp),
+                    border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = null,
+                        tint = SunlitPalette.TextPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Switch wallet",
+                        style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onDisconnectWallet,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                    border = BorderStroke(1.dp, SunlitPalette.Border),
+                ) {
+                    Text(
+                        text = "Disconnect",
+                        style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextSecondary),
                     )
                 }
             }
         }
 
-        // Cluster badge + SGT summary pill row
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            ClusterBadge(
-                cluster = state.selectedCluster,
-                modifier = Modifier.clickable {
-                    val next = if (state.selectedCluster == SolanaCluster.DEVNET) {
-                        SolanaCluster.MAINNET_BETA
-                    } else {
-                        SolanaCluster.DEVNET
-                    }
-                    onSwitchCluster(next)
-                },
-            )
-
-            // SGT pill badge
-            val (sgtBadgeText, sgtFg, sgtBg) = when {
-                sgt == null && !isConnected -> Triple(
-                    "SGT: Connect to check",
-                    SunlitPalette.TextSecondary,
-                    SunlitPalette.SurfaceSubtle,
-                )
-                sgt == null -> Triple(
-                    "SGT: Checking Mainnet...",
-                    SunlitPalette.Action,
-                    SunlitPalette.ActionSoft,
-                )
-                sgt.ownsValidSgt -> Triple(
-                    "SGT Verified (Mainnet)",
-                    SunlitPalette.Positive,
-                    SunlitPalette.PositiveSoft,
-                )
-                else -> Triple(
-                    "No SGT Detected",
-                    SunlitPalette.TextSecondary,
-                    SunlitPalette.SurfaceSubtle,
-                )
-            }
-            SunlitPillBadge(
-                text = sgtBadgeText,
-                textColor = sgtFg,
-                containerColor = sgtBg,
-                icon = Icons.Rounded.VerifiedUser,
-                modifier = Modifier.clickable(onClick = onToggleSgtExpanded),
-            )
-
-            if (!sgt?.skrBalanceUi.isNullOrBlank()) {
-                SunlitPillBadge(
-                    text = "SKR: ${sgt.skrBalanceUi}",
-                    textColor = SunlitPalette.Action,
-                    containerColor = SunlitPalette.ActionSoft,
-                )
-            }
-        }
-
-        // Explicit toggle for the 4 SGT / Device Identity Properties (Amendment v1.1 / Sec 2.4)
+        // Compact collapsible Signing key & SGT identity row (collapsed by default)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(SunlitPalette.SurfaceSubtle)
                 .clickable(onClick = onToggleSgtExpanded)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "Seeker & SGT Identity Separation (4 properties)",
-                style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = "Signing key",
+                    style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
+                )
+                if (sgt?.ownsValidSgt == true) {
+                    SunlitPillBadge(
+                        text = "SGT",
+                        textColor = SunlitPalette.Positive,
+                        containerColor = SunlitPalette.PositiveSoft,
+                        icon = Icons.Rounded.VerifiedUser,
+                    )
+                }
+                val skrBalance = sgt?.skrBalanceUi?.takeIf { it.isNotBlank() }
+                if (skrBalance != null) {
+                    SunlitPillBadge(
+                        text = "SKR $skrBalance",
+                        textColor = SunlitPalette.Action,
+                        containerColor = SunlitPalette.ActionSoft,
+                    )
+                }
+            }
             Icon(
                 imageVector = if (sgtExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = if (sgtExpanded) "Collapse SGT properties" else "Expand SGT properties",
+                contentDescription = if (sgtExpanded) "Collapse" else "Expand",
                 tint = SunlitPalette.TextSecondary,
                 modifier = Modifier.size(18.dp),
             )
         }
 
-        AnimatedVisibility(visible = sgtExpanded || isConnected) {
+        AnimatedVisibility(visible = sgtExpanded) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = SunlitPalette.SurfaceSubtle,
@@ -678,46 +1151,38 @@ private fun WalletAndSgtIdentityCard(
                 ) {
                     SgtPropertyRow(
                         index = "1",
-                        title = "Wallet owns valid SGT (Mainnet read-only)",
+                        title = "SGT (Mainnet read-only)",
                         value = when {
-                            sgt == null -> if (isConnected) "Pending Mainnet check" else "Connect wallet to verify"
-                            sgt.ownsValidSgt -> "Yes — SGT mint ${sgt.sgtMint?.let { truncateAddress(it) } ?: "confirmed"}"
-                            else -> "No valid SGT found in group ${truncateAddress(sgt.sgtGroupAddress)}"
+                            sgt == null -> if (isConnected) "Checking..." else "Connect wallet"
+                            sgt.ownsValidSgt -> "Verified (${sgt.sgtMint?.let { truncateAddress(it) } ?: "valid"})"
+                            else -> "None detected"
                         },
-                        statusColor = when {
-                            sgt?.ownsValidSgt == true -> SunlitPalette.Positive
-                            else -> SunlitPalette.TextSecondary
-                        },
+                        statusColor = if (sgt?.ownsValidSgt == true) SunlitPalette.Positive else SunlitPalette.TextSecondary,
                     )
                     HorizontalDivider(color = SunlitPalette.Border)
                     SgtPropertyRow(
                         index = "2",
-                        title = "Wallet connected via MWA",
-                        value = when {
-                            sgt != null -> if (sgt.walletConnectedViaMwa && isConnected) {
-                                "Yes — active MWA / Seeker Connect session"
-                            } else {
-                                "No active MWA session"
-                            }
-                            isConnected -> "Yes — active MWA / Seeker Connect session"
-                            else -> "No — disconnected"
-                        },
+                        title = "MWA session",
+                        value = if (isConnected) "Connected" else "Disconnected",
                         statusColor = if (isConnected) SunlitPalette.Positive else SunlitPalette.TextSecondary,
                     )
                     HorizontalDivider(color = SunlitPalette.Border)
                     SgtPropertyRow(
                         index = "3",
-                        title = "Device running app",
-                        value = "${state.deviceRunningAppLabel} (self-reported by Android — not RPC-verifiable)",
+                        title = "Device",
+                        value = "${state.deviceRunningAppLabel} (self-reported)",
                         statusColor = SunlitPalette.TextPrimary,
                     )
                     HorizontalDivider(color = SunlitPalette.Border)
+                    // P1-7: Neutral gray TextSecondary (#64748B), never Warning amber
+                    val hardwareOriginDisplay = sgt?.signingKeyHardwareOrigin
+                        ?.takeIf { it.isNotBlank() && !it.contains("Unknown via RPC", ignoreCase = true) }
+                        ?: "Not verifiable via RPC"
                     SgtPropertyRow(
                         index = "4",
-                        title = "Signing key hardware origin",
-                        value = sgt?.signingKeyHardwareOrigin?.takeIf { it.isNotBlank() }
-                            ?: "Unknown via RPC — requires wallet hardware attestation",
-                        statusColor = SunlitPalette.Warning,
+                        title = "Hardware origin",
+                        value = hardwareOriginDisplay,
+                        statusColor = SunlitPalette.TextSecondary,
                     )
                 }
             }
@@ -767,10 +1232,14 @@ private fun SgtPropertyRow(
 }
 
 @Composable
-private fun DevnetDemoSessionCard(
+private fun SquadsCoSignerSectionCard(
     state: HomeScanUiState,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onOpenInfo: () -> Unit,
     onConnectWallet: () -> Unit,
     onStartDevnetDemo: () -> Unit,
+    onResumeDemoSession: () -> Unit,
     onRefreshDemoStatus: () -> Unit,
     onOpenDemoProposal: (DemoProposalSummary) -> Unit,
 ) {
@@ -778,150 +1247,224 @@ private fun DevnetDemoSessionCard(
     val isConnected = !state.connectedWalletAddress.isNullOrBlank()
     val isProvisioning = state.isStartingDemo ||
         (session != null && !session.ready && session.stage != DemoProvisionStage.FAILED)
+    val canResumePaused = session != null && !session.ready && !state.isStartingDemo
 
     SunlitCard {
-        SunlitSectionHeader(
-            title = "Start Devnet Demo Session",
-            subtitle = "Provisions a personal Squads v4 2-of-2 Demo Vault with your connected wallet",
-            icon = Icons.Rounded.PlayArrow,
-            iconTint = SunlitPalette.Warning,
-            trailing = {
-                ClusterBadge(cluster = SolanaCluster.DEVNET, isDevnetDemo = true)
-            },
-        )
-
-        Text(
-            text = "2-of-2 (DemoProposer + JudgeWallet) is used for demo clarity. For real production funds, use a 2-of-3 vault with an independent cold recovery key.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-
-        // Primary trigger button
-        if (!isConnected) {
-            OutlinedButton(
-                onClick = onConnectWallet,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, SunlitPalette.Action),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpanded),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .background(SunlitPalette.SurfaceSubtle, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = SunlitPalette.TextSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Squads Co-Signer",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        IconButton(
+                            onClick = onOpenInfo,
+                            modifier = Modifier.size(20.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = "Squads info",
+                                tint = SunlitPalette.TextSecondary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Optional 2-of-2",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ClusterBadge(cluster = SolanaCluster.DEVNET, isDevnetDemo = true)
                 Icon(
-                    imageVector = Icons.Rounded.AccountBalanceWallet,
-                    contentDescription = null,
-                    tint = SunlitPalette.Action,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Connect Wallet to Start Devnet Demo",
-                    color = SunlitPalette.Action,
-                    fontWeight = FontWeight.SemiBold,
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = SunlitPalette.TextSecondary,
+                    modifier = Modifier.size(20.dp),
                 )
             }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = onStartDevnetDemo,
-                    enabled = !isProvisioning,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SunlitPalette.Action,
-                        contentColor = Color.White,
-                    ),
-                ) {
-                    if (isProvisioning) {
-                        CircularProgressIndicator(
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                HorizontalDivider(color = SunlitPalette.Border)
+
+                if (!isConnected) {
+                    OutlinedButton(
+                        onClick = onConnectWallet,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SunlitPalette.Action),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountBalanceWallet,
+                            contentDescription = null,
+                            tint = SunlitPalette.Action,
                             modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White,
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Provisioning Devnet Vault...")
-                    } else {
                         Text(
-                            text = if (session?.ready == true) {
-                                "Restart Devnet Demo Session"
-                            } else {
-                                "Start Devnet Demo Session"
-                            },
+                            text = "Connect wallet",
+                            color = SunlitPalette.Action,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                }
-
-                if (session != null && !session.ready) {
-                    OutlinedButton(
-                        onClick = onRefreshDemoStatus,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                        border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh status",
-                            tint = SunlitPalette.TextPrimary,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        Button(
+                            onClick = onStartDevnetDemo,
+                            enabled = !isProvisioning,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 11.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SunlitPalette.Action,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            if (isProvisioning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Provisioning...")
+                            } else {
+                                Text(
+                                    text = if (session?.ready == true) {
+                                        "Restart Devnet Demo Session"
+                                    } else {
+                                        "Start Devnet Demo Session"
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+
+                        if (canResumePaused) {
+                            OutlinedButton(
+                                onClick = onResumeDemoSession,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+                                border = BorderStroke(1.dp, SunlitPalette.Action),
+                            ) {
+                                Text(
+                                    text = "Resume",
+                                    color = SunlitPalette.Action,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+
+                        if (session != null && !session.ready) {
+                            OutlinedButton(
+                                onClick = onRefreshDemoStatus,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 11.dp),
+                                border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh status",
+                                    tint = SunlitPalette.TextPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        // Error callout
-        val demoErrorMessage = state.demoError ?: session?.errorMessage
-        if (!demoErrorMessage.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = SunlitPalette.CriticalSoft,
-                border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.30f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        tint = SunlitPalette.Critical,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = demoErrorMessage,
-                        style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
-                    )
+                // Error callout
+                val demoErrorMessage = state.demoError ?: session?.errorMessage
+                if (!demoErrorMessage.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = SunlitPalette.CriticalSoft,
+                        border = BorderStroke(1.dp, SunlitPalette.Critical.copy(alpha = 0.30f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = SunlitPalette.Critical,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = demoErrorMessage,
+                                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.Critical),
+                            )
+                        }
+                    }
                 }
-            }
-        }
 
-        // Live Provisioning State Machine Stepper
-        if (session != null) {
-            HorizontalDivider(color = SunlitPalette.Border)
-            DemoProvisionStepper(session = session)
+                // Live Provisioning Stepper + Proposal A & B Launchers
+                if (session != null) {
+                    HorizontalDivider(color = SunlitPalette.Border)
+                    DemoProvisionStepper(session = session)
 
-            session.multisigPda?.let { msig ->
-                CopyableAddressRow(label = "Multisig PDA", address = msig)
-            }
-            session.vaultPda?.let { vault ->
-                CopyableAddressRow(label = "Vault PDA", address = vault)
-            }
+                    session.multisigPda?.let { msig ->
+                        CopyableAddressRow(label = "Multisig PDA", address = msig)
+                    }
+                    session.vaultPda?.let { vault ->
+                        CopyableAddressRow(label = "Vault PDA", address = vault)
+                    }
 
-            // Proposal A (trap) & Proposal B (clean) Launcher Cards once READY_FOR_JUDGE
-            if (session.ready && session.stage == DemoProvisionStage.READY_FOR_JUDGE && session.proposals.isNotEmpty()) {
-                HorizontalDivider(color = SunlitPalette.Border)
-                Text(
-                    text = "Demo Proposals Ready for Review",
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                session.proposals.forEach { proposal ->
-                    DemoProposalLauncherCard(
-                        proposal = proposal,
-                        onClick = { onOpenDemoProposal(proposal) },
-                    )
+                    if (session.ready && session.stage == DemoProvisionStage.READY_FOR_JUDGE && session.proposals.isNotEmpty()) {
+                        HorizontalDivider(color = SunlitPalette.Border)
+                        Text(
+                            text = "Demo proposals",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        session.proposals.forEach { proposal ->
+                            DemoProposalLauncherCard(
+                                proposal = proposal,
+                                onClick = { onOpenDemoProposal(proposal) },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -940,7 +1483,7 @@ private fun DemoProvisionStepper(session: DemoSessionStatus) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Provisioning State Machine",
+                text = "Session status",
                 style = MaterialTheme.typography.labelMedium,
             )
             SunlitPillBadge(
@@ -1001,8 +1544,8 @@ private fun DemoProvisionStepper(session: DemoSessionStatus) {
                             )
                         }
                         Text(
-                            text = stage.name,
-                            style = SunlitMonoStyle.copy(
+                            text = caption,
+                            style = MaterialTheme.typography.bodySmall.copy(
                                 fontWeight = if (active || completed) FontWeight.SemiBold else FontWeight.Normal,
                                 color = when {
                                     completed -> SunlitPalette.Positive
@@ -1010,10 +1553,6 @@ private fun DemoProvisionStepper(session: DemoSessionStatus) {
                                     else -> SunlitPalette.TextSecondary
                                 },
                             ),
-                        )
-                        Text(
-                            text = "· $caption",
-                            style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
@@ -1033,7 +1572,7 @@ private fun DemoProposalLauncherCard(
     val isTrap = proposal.recommendedAction == DemoRecommendedAction.REJECT
     val accent = if (isTrap) SunlitPalette.Critical else SunlitPalette.Positive
     val softBg = if (isTrap) SunlitPalette.CriticalSoft else SunlitPalette.PositiveSoft
-    val tagLabel = if (isTrap) "Proposal A · Trap" else "Proposal B · Clean"
+    val tagLabel = if (isTrap) "Proposal A · Risks" else "Proposal B · Clean"
 
     Surface(
         modifier = Modifier
@@ -1065,7 +1604,7 @@ private fun DemoProposalLauncherCard(
                         icon = if (isTrap) Icons.Rounded.WarningAmber else Icons.Rounded.VerifiedUser,
                     )
                     SunlitPillBadge(
-                        text = "Index #${proposal.transactionIndex}",
+                        text = "#${proposal.transactionIndex}",
                         textColor = SunlitPalette.TextSecondary,
                         containerColor = SunlitPalette.SurfaceSubtle,
                     )
@@ -1073,14 +1612,6 @@ private fun DemoProposalLauncherCard(
                 Text(
                     text = proposal.title,
                     style = MaterialTheme.typography.titleMedium,
-                )
-                Text(
-                    text = if (isTrap) {
-                        "Inspect Token-2022 trap permissions & sign Reject"
-                    } else {
-                        "Verify clean Devnet transfer & sign Approve + Execute"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
@@ -1099,5 +1630,91 @@ private fun DemoProposalLauncherCard(
                 )
             }
         }
+    }
+}
+
+private fun looksLikeTokenPayload(raw: String): Boolean {
+    val trimmed = raw.trim()
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("gatolana://")) return false
+    if (lower.startsWith("solana:")) return false
+    if (lower.contains("/proposal")) return false
+    if (lower.contains("/review-tx")) return false
+    return trimmed.length >= 32
+}
+
+private fun buildSolanaPayUri(
+    recipient: String,
+    amount: String,
+    splMint: String?,
+    cluster: SolanaCluster,
+): String {
+    val params = mutableListOf<String>()
+    params += "amount=${URLEncoder.encode(amount, Charsets.UTF_8.name())}"
+    if (!splMint.isNullOrBlank()) {
+        params += "spl-token=${URLEncoder.encode(splMint, Charsets.UTF_8.name())}"
+    }
+    if (cluster == SolanaCluster.DEVNET) {
+        params += "cluster=devnet"
+    }
+    return "solana:$recipient?${params.joinToString("&")}"
+}
+
+private fun queryLocalLinkReviewStatus(context: Context): LinkReviewStatus {
+    val supported = GatolanaContract.SUPPORTED_LINK_REVIEW_DOMAINS
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        return LinkReviewStatus(
+            verifiedDomains = emptyList(),
+            unverifiedDomains = supported,
+        )
+    }
+    val manager = runCatching {
+        context.getSystemService(DomainVerificationManager::class.java)
+    }.getOrNull() ?: return LinkReviewStatus(
+        verifiedDomains = emptyList(),
+        unverifiedDomains = supported,
+    )
+
+    val userState = runCatching {
+        manager.getDomainVerificationUserState(context.packageName)
+    }.getOrNull() ?: return LinkReviewStatus(
+        verifiedDomains = emptyList(),
+        unverifiedDomains = supported,
+    )
+
+    val hostStates = userState.hostToStateMap
+    val verified = mutableListOf<String>()
+    val unverified = mutableListOf<String>()
+    for (domain in supported) {
+        val state = hostStates[domain] ?: hostStates["www.$domain"]
+        val active = userState.isLinkHandlingAllowed && (
+            state == DomainVerificationUserState.DOMAIN_STATE_SELECTED ||
+                state == DomainVerificationUserState.DOMAIN_STATE_VERIFIED
+            )
+        if (active) verified += domain else unverified += domain
+    }
+    return LinkReviewStatus(
+        verifiedDomains = verified,
+        unverifiedDomains = unverified,
+    )
+}
+
+private fun openAndroidLinkSettingsFallback(context: Context) {
+    val packageUri = Uri.parse("package:${context.packageName}")
+    val intents = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Intent(Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, packageUri))
+        }
+        add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
+    }
+    for (intent in intents) {
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val started = runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (started) return
     }
 }

@@ -1,0 +1,255 @@
+package app.gatolana.mobile.data
+
+import app.gatolana.mobile.wallet.LocalSolanaPrimitives
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URLEncoder
+import java.util.Base64
+
+class GateIntentParserTest {
+
+    companion object {
+        private const val USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        private const val BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+        private const val SOL_MINT = "So11111111111111111111111111111111111111112"
+        private const val POOL_ADDR = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE"
+        private const val MULTISIG_PDA = "GmZ9LmVj8SKsLFRLXdG21LZsHM8z7F8yWtioGAjFsHDB"
+        private const val RECIPIENT = "24ANjwxXG4s8qrqfxGTV7v8Q4qJjpqsodb8qawvevsmh"
+    }
+
+    @Test
+    fun parsesPumpFunDirectMintAndPreservesOriginalUrl() {
+        val url = "https://pump.fun/coin/$BONK_MINT?ref=telegram&utm_source=chat#trades"
+        val target = GateIntentParser.parse(url, GateInvocationSource.LINK_CLICK)
+
+        assertTrue(target is GateTarget.TokenInspection)
+        val token = target as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, token.mint)
+        assertEquals(SolanaCluster.MAINNET_BETA, token.cluster)
+        assertEquals(url, token.originalUrl)
+        assertEquals("pump.fun", token.sourcePlatform)
+        assertEquals(GateInvocationSource.LINK_CLICK, token.source)
+
+        val wwwUrl = "https://www.pump.fun/coin/$USDC_MINT/"
+        val wwwTarget = GateIntentParser.parse(wwwUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(wwwTarget is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (wwwTarget as GateTarget.TokenInspection).mint)
+        assertEquals(wwwUrl, wwwTarget.originalUrl)
+    }
+
+    @Test
+    fun parsesDexScreenerPoolUrlAsPoolUrlTarget() {
+        val url = "https://dexscreener.com/solana/$POOL_ADDR?maker=abc123&tab=txns"
+        val target = GateIntentParser.parse(url, GateInvocationSource.LINK_CLICK)
+
+        assertTrue(target is GateTarget.PoolUrlTarget)
+        val pool = target as GateTarget.PoolUrlTarget
+        assertEquals("dexscreener", pool.dex)
+        assertEquals(POOL_ADDR, pool.poolAddress)
+        assertEquals(url, pool.originalUrl)
+        assertEquals(SolanaCluster.MAINNET_BETA, pool.cluster)
+        assertEquals(GateInvocationSource.LINK_CLICK, pool.source)
+    }
+
+    @Test
+    fun parsesDexScreenerNonAddressSlugAsUnsupportedWithOriginalUrl() {
+        val url = "https://dexscreener.com/solana/trending?rankBy=volume"
+        val target = GateIntentParser.parse(url, GateInvocationSource.LINK_CLICK)
+
+        assertTrue(target is GateTarget.Unsupported)
+        assertEquals(url, target.originalUrl)
+        assertEquals(GateInvocationSource.LINK_CLICK, target.source)
+    }
+
+    @Test
+    fun parsesSolscanTokenUrlsWithClusterParam() {
+        val mainnetUrl = "https://solscan.io/token/$BONK_MINT?tab=holders"
+        val mainnetTarget = GateIntentParser.parse(mainnetUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(mainnetTarget is GateTarget.TokenInspection)
+        val tokMain = mainnetTarget as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, tokMain.mint)
+        assertEquals(SolanaCluster.MAINNET_BETA, tokMain.cluster)
+        assertEquals(mainnetUrl, tokMain.originalUrl)
+        assertEquals("solscan.io", tokMain.sourcePlatform)
+
+        val devnetUrl = "https://solscan.io/token/$USDC_MINT?cluster=devnet"
+        val devnetTarget = GateIntentParser.parse(devnetUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(devnetTarget is GateTarget.TokenInspection)
+        assertEquals(SolanaCluster.DEVNET, (devnetTarget as GateTarget.TokenInspection).cluster)
+        assertEquals(devnetUrl, devnetTarget.originalUrl)
+    }
+
+    @Test
+    fun parsesBirdeyeTokenUrlsAndRejectsNonSolanaChain() {
+        val url = "https://birdeye.so/token/$BONK_MINT?chain=solana&ref=x"
+        val target = GateIntentParser.parse(url, GateInvocationSource.LINK_CLICK)
+        assertTrue(target is GateTarget.TokenInspection)
+        val tok = target as GateTarget.TokenInspection
+        assertEquals(BONK_MINT, tok.mint)
+        assertEquals(url, tok.originalUrl)
+        assertEquals("birdeye.so", tok.sourcePlatform)
+
+        val wwwUrl = "https://www.birdeye.so/token/$USDC_MINT?chain=solana"
+        val wwwTarget = GateIntentParser.parse(wwwUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(wwwTarget is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (wwwTarget as GateTarget.TokenInspection).mint)
+
+        val ethUrl = "https://birdeye.so/token/$BONK_MINT?chain=ethereum"
+        val ethTarget = GateIntentParser.parse(ethUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(ethTarget is GateTarget.Unsupported)
+        assertEquals(ethUrl, ethTarget.originalUrl)
+    }
+
+    @Test
+    fun parsesJupiterSwapAndTokensUrls() {
+        val swapSolToMint = "https://jup.ag/swap/SOL-$BONK_MINT?inAmount=100000000"
+        val t1 = GateIntentParser.parse(swapSolToMint, GateInvocationSource.LINK_CLICK)
+        assertTrue(t1 is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (t1 as GateTarget.TokenInspection).mint)
+        assertEquals(swapSolToMint, t1.originalUrl)
+        assertEquals("jup.ag", t1.sourcePlatform)
+
+        val swapMintToUsdc = "https://www.jup.ag/swap/$BONK_MINT-$USDC_MINT"
+        val t2 = GateIntentParser.parse(swapMintToUsdc, GateInvocationSource.LINK_CLICK)
+        assertTrue(t2 is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (t2 as GateTarget.TokenInspection).mint)
+        assertEquals(swapMintToUsdc, t2.originalUrl)
+
+        val swapTwoQuotes = "https://jup.ag/swap/$SOL_MINT-$USDC_MINT"
+        val t3 = GateIntentParser.parse(swapTwoQuotes, GateInvocationSource.LINK_CLICK)
+        assertTrue(t3 is GateTarget.TokenInspection)
+        assertEquals(USDC_MINT, (t3 as GateTarget.TokenInspection).mint)
+
+        val tokenPage = "https://www.jup.ag/tokens/$BONK_MINT?view=chart"
+        val t4 = GateIntentParser.parse(tokenPage, GateInvocationSource.LINK_CLICK)
+        assertTrue(t4 is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (t4 as GateTarget.TokenInspection).mint)
+        assertEquals(tokenPage, t4.originalUrl)
+    }
+
+    @Test
+    fun parsesGeckoTerminalTokensAndPoolsUrls() {
+        val tokenUrl = "https://geckoterminal.com/solana/tokens/$BONK_MINT?utm_medium=social"
+        val tokTarget = GateIntentParser.parse(tokenUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(tokTarget is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (tokTarget as GateTarget.TokenInspection).mint)
+        assertEquals(tokenUrl, tokTarget.originalUrl)
+        assertEquals("geckoterminal.com", tokTarget.sourcePlatform)
+
+        val poolUrl = "https://www.geckoterminal.com/solana/pools/$POOL_ADDR?utm_source=telegram"
+        val poolTarget = GateIntentParser.parse(poolUrl, GateInvocationSource.LINK_CLICK)
+        assertTrue(poolTarget is GateTarget.PoolUrlTarget)
+        val pool = poolTarget as GateTarget.PoolUrlTarget
+        assertEquals("geckoterminal", pool.dex)
+        assertEquals(POOL_ADDR, pool.poolAddress)
+        assertEquals(poolUrl, pool.originalUrl)
+    }
+
+    @Test
+    fun parsesEmbeddedPoolUrlInSharedTextWithoutMisclassifyingAsMint() {
+        val shared = "Look at this chart https://dexscreener.com/solana/$POOL_ADDR?maker=1 before buying!"
+        val target = GateIntentParser.parse(shared, GateInvocationSource.SHARE_SEND)
+
+        assertTrue(target is GateTarget.PoolUrlTarget)
+        val pool = target as GateTarget.PoolUrlTarget
+        assertEquals("dexscreener", pool.dex)
+        assertEquals(POOL_ADDR, pool.poolAddress)
+        assertEquals("https://dexscreener.com/solana/$POOL_ADDR?maker=1", pool.originalUrl)
+        assertEquals(GateInvocationSource.SHARE_SEND, pool.source)
+    }
+
+    @Test
+    fun parsesGatolanaReviewTxDeepLinkAndAppLink() {
+        val sampleTxBytes = LocalSolanaPrimitives.buildSystemTransferTransaction(
+            fromWallet = MULTISIG_PDA,
+            toWallet = RECIPIENT,
+            lamports = 50_000_000L,
+            recentBlockhash = LocalSolanaPrimitives.SYSTEM_PROGRAM_ID,
+        )
+        val standardB64 = Base64.getEncoder().encodeToString(sampleTxBytes)
+        val urlSafeB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sampleTxBytes)
+
+        // 1. gatolana://review-tx with URL-safe base64
+        val deepLink = "gatolana://review-tx?tx=$urlSafeB64&cluster=mainnet-beta"
+        val t1 = GateIntentParser.parse(deepLink, GateInvocationSource.DEEP_LINK)
+        assertTrue(t1 is GateTarget.RawTransactionReview)
+        val rev1 = t1 as GateTarget.RawTransactionReview
+        assertEquals(standardB64, rev1.transactionBase64)
+        assertEquals(SolanaCluster.MAINNET_BETA, rev1.cluster)
+        assertEquals(GateInvocationSource.DEEP_LINK, rev1.source)
+
+        // 2. gatolana://review-tx with URL-encoded standard base64
+        val encodedB64 = URLEncoder.encode(standardB64, Charsets.UTF_8.name())
+        val appLink = "https://gatolana-worker.hiehie3829.workers.dev/review?tx=$encodedB64&cluster=devnet"
+        val t2 = GateIntentParser.parse(appLink, GateInvocationSource.DEEP_LINK)
+        assertTrue(t2 is GateTarget.RawTransactionReview)
+        val rev2 = t2 as GateTarget.RawTransactionReview
+        assertEquals(standardB64, rev2.transactionBase64)
+        assertEquals(SolanaCluster.DEVNET, rev2.cluster)
+        assertEquals(appLink, rev2.originalUrl)
+
+        // 3. Invalid base64 rejected cleanly
+        val bad = GateIntentParser.parse("gatolana://review-tx?tx=!!!not-base64!!!&cluster=devnet")
+        assertTrue(bad is GateTarget.Unsupported)
+    }
+
+    @Test
+    fun parsesGatolanaWorkerProposalAndTokenAppLinks() {
+        val propUrl = "https://gatolana-worker.hiehie3829.workers.dev/proposal?multisig=$MULTISIG_PDA&index=4&cluster=devnet"
+        val t1 = GateIntentParser.parse(propUrl, GateInvocationSource.DEEP_LINK)
+        assertTrue(t1 is GateTarget.SquadsProposal)
+        val prop = t1 as GateTarget.SquadsProposal
+        assertEquals(MULTISIG_PDA, prop.multisigPda)
+        assertEquals("4", prop.transactionIndex)
+        assertEquals(SolanaCluster.DEVNET, prop.cluster)
+        assertEquals(propUrl, prop.originalUrl)
+
+        val tokUrl = "https://gatolana-worker.hiehie3829.workers.dev/token/$BONK_MINT"
+        val t2 = GateIntentParser.parse(tokUrl, GateInvocationSource.DEEP_LINK)
+        assertTrue(t2 is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (t2 as GateTarget.TokenInspection).mint)
+        assertEquals(tokUrl, t2.originalUrl)
+    }
+
+    @Test
+    fun parsesSolanaPayUrisAndRejectsBlindSignUrls() {
+        val solPay = "solana:$RECIPIENT?amount=0.5&label=Demo%20Pay&message=Invoice%2042&memo=inv42&cluster=devnet"
+        val t1 = GateIntentParser.parse(solPay, GateInvocationSource.SOLANA_URI)
+        assertTrue(t1 is GateTarget.SolanaPayRequest)
+        val pay = t1 as GateTarget.SolanaPayRequest
+        assertEquals(RECIPIENT, pay.recipient)
+        assertEquals("0.5", pay.amount)
+        assertNull(pay.splTokenMint)
+        assertEquals("Demo Pay", pay.label)
+        assertEquals("Invoice 42", pay.message)
+        assertEquals("inv42", pay.memo)
+        assertEquals(SolanaCluster.DEVNET, pay.cluster)
+        assertEquals(solPay, pay.originalUrl)
+        assertEquals(GateInvocationSource.SOLANA_URI, pay.source)
+
+        val splPay = "solana:$RECIPIENT?amount=25&spl-token=$USDC_MINT&cluster=mainnet-beta"
+        val t2 = GateIntentParser.parse(splPay, GateInvocationSource.SOLANA_URI)
+        assertTrue(t2 is GateTarget.SolanaPayRequest)
+        val pay2 = t2 as GateTarget.SolanaPayRequest
+        assertEquals(USDC_MINT, pay2.splTokenMint)
+        assertEquals(SolanaCluster.MAINNET_BETA, pay2.cluster)
+
+        val blindSign = GateIntentParser.parse("solana:https://malicious.example/tx-request")
+        assertTrue(blindSign is GateTarget.Unsupported)
+    }
+
+    @Test
+    fun parsesProcessTextPlainMintAndHandlesInvalidInputs() {
+        val highlighted = "mint: $BONK_MINT"
+        val t1 = GateIntentParser.parse(highlighted, GateInvocationSource.PROCESS_TEXT)
+        assertTrue(t1 is GateTarget.TokenInspection)
+        assertEquals(BONK_MINT, (t1 as GateTarget.TokenInspection).mint)
+        assertNull(t1.originalUrl)
+        assertEquals(GateInvocationSource.PROCESS_TEXT, t1.source)
+
+        val empty = GateIntentParser.parse("   ")
+        assertTrue(empty is GateTarget.Unsupported)
+    }
+}

@@ -1,55 +1,83 @@
 package app.gatolana.mobile
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.gatolana.mobile.data.ApiResult
+import app.gatolana.mobile.data.AssetChangeDirection
+import app.gatolana.mobile.data.AssetChangeItem
 import app.gatolana.mobile.data.CoinGeckoAttribution
+import app.gatolana.mobile.data.ConfirmationOutcome
 import app.gatolana.mobile.data.GateIntentParser
+import app.gatolana.mobile.data.GateInvocationSource
 import app.gatolana.mobile.data.GateTarget
 import app.gatolana.mobile.data.GatolanaContract
 import app.gatolana.mobile.data.MarketQualityInfo
@@ -60,16 +88,50 @@ import app.gatolana.mobile.data.ProxyApiClient
 import app.gatolana.mobile.data.RiskSeverity
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SolanaRpcClient
+import app.gatolana.mobile.data.SubmissionState
 import app.gatolana.mobile.data.TokenReviewResponse
 import app.gatolana.mobile.data.wireName
+import app.gatolana.mobile.solana.review.AssetChangeAnalyzer
+import app.gatolana.mobile.solana.review.InstructionResolver
+import app.gatolana.mobile.solana.review.MintPermissionSnapshot
+import app.gatolana.mobile.solana.review.PermissionAnalyzer
+import app.gatolana.mobile.solana.review.ResolvedAccountKey
+import app.gatolana.mobile.solana.squads.SquadsAddressTableLookup
+import app.gatolana.mobile.solana.squads.SquadsCompiledInstruction
+import app.gatolana.mobile.solana.wire.DecodedWireEnvelope
+import app.gatolana.mobile.solana.wire.VersionedMessageDecoder
 import app.gatolana.mobile.ui.theme.SunlitPalette
 import app.gatolana.mobile.ui.theme.SunlitTheme
 import app.gatolana.mobile.wallet.IndependentVerificationGate
 import app.gatolana.mobile.wallet.LocalSolanaPrimitives
+import com.funkatronics.encoders.Base58
+import com.solanamobile.seekerconnect.DappIdentity
+import com.solanamobile.seekerconnect.SeekerConnect
+import com.solanamobile.seekerconnect.SeekerConnectConfig
+import com.solanamobile.seekerconnect.SeekerConnectException
+import com.solanamobile.seekerconnect.SeekerSignAndSendOptions
+import com.solanamobile.seekerconnect.android.MwaSeekerLink
+import com.solanamobile.seekerconnect.android.SharedPreferencesAuthorizationCache
+import com.solanamobile.seekerconnect.compose.SeekerConnectDialogState
+import com.solanamobile.seekerconnect.compose.SeekerConnectDialogs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import java.math.BigDecimal
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import java.util.Base64
 import java.util.Locale
+import kotlin.math.abs
 
 object GateHandoffContract {
     const val ACTION_OPEN_FROM_GATE = "app.gatolana.mobile.ACTION_OPEN_FROM_GATE"
@@ -79,10 +141,38 @@ object GateHandoffContract {
     const val EXTRA_TX_INDEX = "extra_tx_index"
     const val EXTRA_CLUSTER = "extra_cluster"
     const val EXTRA_MINT = "extra_mint"
+    const val EXTRA_ORIGINAL_URL = "extra_original_url"
 
     const val ROUTE_PROPOSAL = "proposal"
     const val ROUTE_TOKEN = "token"
     const val ROUTE_SOLANA_PAY = "solana_pay"
+    const val ROUTE_RAW_TX = "raw_tx"
+
+    private const val GATOLANA_WORKER_HOST = "gatolana-worker.hiehie3829.workers.dev"
+
+    fun extractInvocationSource(intent: Intent?): GateInvocationSource {
+        if (intent == null) return GateInvocationSource.DEEP_LINK
+        return when (intent.action) {
+            Intent.ACTION_PROCESS_TEXT -> GateInvocationSource.PROCESS_TEXT
+            Intent.ACTION_SEND -> GateInvocationSource.SHARE_SEND
+            Intent.ACTION_VIEW -> {
+                when (intent.data?.scheme?.lowercase()) {
+                    "http", "https" -> {
+                        val host = intent.data?.host?.lowercase()
+                        if (host == GATOLANA_WORKER_HOST) {
+                            GateInvocationSource.DEEP_LINK
+                        } else {
+                            GateInvocationSource.LINK_CLICK
+                        }
+                    }
+                    "solana" -> GateInvocationSource.SOLANA_URI
+                    "gatolana" -> GateInvocationSource.DEEP_LINK
+                    else -> GateInvocationSource.DEEP_LINK
+                }
+            }
+            else -> GateInvocationSource.DEEP_LINK
+        }
+    }
 
     fun extractIncomingPayload(intent: Intent?): String? {
         if (intent == null) return null
@@ -101,11 +191,16 @@ object GateHandoffContract {
         }?.trim()?.takeIf { it.isNotEmpty() }
     }
 
-    fun buildMainActivityHandoffIntent(context: Context, target: GateTarget): Intent {
+    fun buildMainActivityHandoffIntent(
+        context: Context,
+        target: GateTarget,
+        resolvedMintOverride: String? = null,
+    ): Intent {
         return Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_FROM_GATE
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_RAW_INPUT, target.rawInput)
+            target.originalUrl?.let { putExtra(EXTRA_ORIGINAL_URL, it) }
             when (target) {
                 is GateTarget.SquadsProposal -> {
                     putExtra(EXTRA_ROUTE_TYPE, ROUTE_PROPOSAL)
@@ -118,20 +213,57 @@ object GateHandoffContract {
                     putExtra(EXTRA_ROUTE_TYPE, ROUTE_TOKEN)
                     putExtra(EXTRA_MINT, target.mint)
                     putExtra(EXTRA_CLUSTER, target.cluster.wireName())
+                    putExtra(EXTRA_RAW_INPUT, target.mint)
+                }
+                is GateTarget.PoolUrlTarget -> {
+                    val effectiveMint = resolvedMintOverride ?: target.poolAddress
+                    putExtra(EXTRA_ROUTE_TYPE, ROUTE_TOKEN)
+                    putExtra(EXTRA_MINT, effectiveMint)
+                    putExtra(EXTRA_CLUSTER, target.cluster.wireName())
+                    putExtra(EXTRA_RAW_INPUT, resolvedMintOverride ?: target.originalUrl)
                 }
                 is GateTarget.SolanaPayRequest -> {
                     putExtra(EXTRA_ROUTE_TYPE, ROUTE_SOLANA_PAY)
                     putExtra(EXTRA_CLUSTER, target.cluster.wireName())
                 }
-                is GateTarget.Unsupported -> Unit
+                is GateTarget.RawTransactionReview -> {
+                    putExtra(EXTRA_ROUTE_TYPE, ROUTE_RAW_TX)
+                    putExtra(EXTRA_CLUSTER, target.cluster.wireName())
+                }
+                else -> Unit
             }
         }
     }
 }
 
+private data class DecodedRawTxPreview(
+    val target: GateTarget.RawTransactionReview,
+    val txBytes: ByteArray,
+    val txVersionLabel: String,
+    val feePayer: String?,
+    val instructionCount: Int,
+    val programLabels: List<String>,
+    val assetChanges: List<AssetChangeItem>,
+    val permissionChanges: List<PermissionItem>,
+    val existingTokenPermissions: List<PermissionItem>,
+    val warnings: List<String>,
+    val exceedsPacketLimit: Boolean,
+)
+
+private data class GateSigningStatus(
+    val state: SubmissionState = SubmissionState.IDLE,
+    val message: String? = null,
+    val signature: String? = null,
+    val cluster: SolanaCluster = SolanaCluster.DEVNET,
+)
+
 private sealed interface GateSheetState {
-    data object Loading : GateSheetState
-    data class TokenReady(val review: TokenReviewResponse) : GateSheetState
+    data class Loading(val statusLabel: String) : GateSheetState
+    data class TokenReady(
+        val review: TokenReviewResponse,
+        val sourcePlatform: String? = null,
+        val resolvedFromPool: String? = null,
+    ) : GateSheetState
     data class ProposalReady(
         val target: GateTarget.SquadsProposal,
         val preview: NormalizedReviewModel?,
@@ -140,25 +272,74 @@ private sealed interface GateSheetState {
     data class SolanaPayReady(
         val target: GateTarget.SolanaPayRequest,
         val tokenReview: TokenReviewResponse?,
+        val solPriceUsd: Double?,
     ) : GateSheetState
-    data class Error(val title: String, val message: String) : GateSheetState
+    data class RawTxReady(
+        val preview: DecodedRawTxPreview,
+    ) : GateSheetState
+    data class Error(
+        val title: String,
+        val message: String,
+    ) : GateSheetState
 }
 
 /**
- * Lightweight translucent Mobile Gate review sheet (ZERO background services).
- * Handles:
- * - ACTION_PROCESS_TEXT (highlighting a Solana mint or proposal URI in X / Telegram / Chrome)
- * - ACTION_SEND (sharing text containing a mint or proposal link)
- * - solana: and gatolana:// deep links
- *
- * Mint addresses route directly into P0 Mainnet Token Inspection.
- * gatolana://proposal?... links independently preview on-chain state and route into Squads Review.
+ * Translucent Mobile Gate bottom-sheet Activity (zero background services).
+ * Uses launchMode="standard" without custom taskAffinity so finish() returns
+ * directly to the calling app (Telegram, X, Discord, Chrome).
  */
 class GateActivity : ComponentActivity() {
 
     private val proxyApiClient by lazy { ProxyApiClient() }
     private val rpcClient by lazy { SolanaRpcClient() }
     private val verificationGate by lazy { IndependentVerificationGate(rpcClient) }
+    private val walletDialogs = SeekerConnectDialogState()
+
+    private val json by lazy {
+        Json {
+            ignoreUnknownKeys = true
+            explicitNulls = false
+        }
+    }
+
+    private val mwaIdentity by lazy {
+        DappIdentity(
+            name = "Gatolana",
+            uri = BuildConfig.DAPP_IDENTITY_URI.trimEnd('/'),
+            icon = "/favicon.png",
+        )
+    }
+
+    private val mwaLink by lazy { MwaSeekerLink(application) }
+
+    private val devnetSeekerConnect by lazy {
+        SeekerConnect(
+            SeekerConnectConfig(
+                identity = mwaIdentity,
+                chain = "solana:devnet",
+            ),
+            mwaLink,
+            SharedPreferencesAuthorizationCache(application, "gatolana_mwa_auth_devnet"),
+            walletDialogs,
+        )
+    }
+
+    private val mainnetSeekerConnect by lazy {
+        SeekerConnect(
+            SeekerConnectConfig(
+                identity = mwaIdentity,
+                chain = "solana:mainnet",
+            ),
+            mwaLink,
+            SharedPreferencesAuthorizationCache(application, "gatolana_mwa_auth_mainnet"),
+            walletDialogs,
+        )
+    }
+
+    private fun seekerClientFor(cluster: SolanaCluster): SeekerConnect<ComponentActivity> = when (cluster) {
+        SolanaCluster.DEVNET -> devnetSeekerConnect
+        SolanaCluster.MAINNET_BETA -> mainnetSeekerConnect
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -172,53 +353,126 @@ class GateActivity : ComponentActivity() {
     }
 
     private fun renderForIntent(incomingIntent: Intent?) {
+        val invocationSource = GateHandoffContract.extractInvocationSource(incomingIntent)
         val rawPayload = GateHandoffContract.extractIncomingPayload(incomingIntent)
-        val parsedTarget = GateIntentParser.parse(rawPayload)
+        val parsedTarget = GateIntentParser.parse(rawPayload, invocationSource)
 
         setContent {
             SunlitTheme {
-                var sheetState by remember(rawPayload) { mutableStateOf<GateSheetState>(GateSheetState.Loading) }
+                var sheetState by remember(rawPayload, invocationSource) {
+                    mutableStateOf<GateSheetState>(GateSheetState.Loading(loadingCaptionFor(parsedTarget)))
+                }
+                var signingStatus by remember(rawPayload, invocationSource) {
+                    mutableStateOf(GateSigningStatus(cluster = clusterOf(parsedTarget)))
+                }
+                val scope = rememberCoroutineScope()
 
                 LaunchedEffect(parsedTarget) {
                     sheetState = loadTargetPreview(parsedTarget)
                 }
 
-                GateSheetOverlay(
+                GateModalBottomSheet(
                     target = parsedTarget,
+                    invocationSource = invocationSource,
                     state = sheetState,
-                    onOpenInApp = {
-                        startActivity(GateHandoffContract.buildMainActivityHandoffIntent(this@GateActivity, parsedTarget))
+                    signingStatus = signingStatus,
+                    onContinueToWebsite = { url ->
+                        openUrlInExternalBrowser(url)
                         finish()
                     },
-                    onOpenExternalUrl = { url ->
-                        runCatching {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    onOpenInApp = { resolvedMint ->
+                        startActivity(
+                            GateHandoffContract.buildMainActivityHandoffIntent(
+                                context = this@GateActivity,
+                                target = parsedTarget,
+                                resolvedMintOverride = resolvedMint,
+                            ),
+                        )
+                        finish()
+                    },
+                    onContinueToWallet = {
+                        when (val current = sheetState) {
+                            is GateSheetState.RawTxReady -> {
+                                scope.launch {
+                                    signingStatus = submitRawTransactionViaMwa(
+                                        cluster = current.preview.target.cluster,
+                                        unsignedTxBytes = current.preview.txBytes,
+                                        onStateChange = { next -> signingStatus = next },
+                                    )
+                                }
+                            }
+                            is GateSheetState.SolanaPayReady -> {
+                                val pay = current.target
+                                val lamports = if (pay.splTokenMint == null) {
+                                    parseSolAmountToLamports(pay.amount)
+                                } else {
+                                    null
+                                }
+                                if (lamports != null && lamports > 0L) {
+                                    scope.launch {
+                                        signingStatus = submitSolanaPayTransferViaMwa(
+                                            target = pay,
+                                            lamports = lamports,
+                                            onStateChange = { next -> signingStatus = next },
+                                        )
+                                    }
+                                } else {
+                                    // Hand off SPL or amount-less solana: URI to external wallet if present, else Gatolana app
+                                    val openedExternal = pay.originalUrl?.let { openExternalSolanaUri(it) } == true
+                                    if (openedExternal) {
+                                        finish()
+                                    } else {
+                                        startActivity(
+                                            GateHandoffContract.buildMainActivityHandoffIntent(
+                                                context = this@GateActivity,
+                                                target = parsedTarget,
+                                            ),
+                                        )
+                                        finish()
+                                    }
+                                }
+                            }
+                            else -> {
+                                startActivity(
+                                    GateHandoffContract.buildMainActivityHandoffIntent(
+                                        context = this@GateActivity,
+                                        target = parsedTarget,
+                                    ),
+                                )
+                                finish()
+                            }
                         }
+                    },
+                    onOpenExternalUrl = { url ->
+                        openUrlInExternalBrowser(url)
                     },
                     onDismiss = { finish() },
                 )
+
+                SeekerConnectDialogs(walletDialogs)
             }
         }
     }
 
+    private fun loadingCaptionFor(target: GateTarget): String = when (target) {
+        is GateTarget.PoolUrlTarget -> "Resolving pool & loading token data…"
+        is GateTarget.TokenInspection -> "Loading market & token data…"
+        is GateTarget.SquadsProposal -> "Loading proposal on-chain…"
+        is GateTarget.SolanaPayRequest -> "Checking payment request…"
+        is GateTarget.RawTransactionReview -> "Decoding transaction…"
+        else -> "Checking input…"
+    }
+
     private suspend fun loadTargetPreview(target: GateTarget): GateSheetState = withContext(Dispatchers.IO) {
         when (target) {
-            is GateTarget.TokenInspection -> {
-                when (val res = proxyApiClient.reviewToken(target.mint, target.cluster)) {
-                    is ApiResult.Success -> GateSheetState.TokenReady(res.data)
-                    is ApiResult.Failure -> {
-                        val onChainFallback = fetchLocalMintFallback(target.mint, target.cluster, res.error.message)
-                        if (onChainFallback != null) {
-                            GateSheetState.TokenReady(onChainFallback)
-                        } else {
-                            GateSheetState.Error(
-                                title = "Token inspection unavailable",
-                                message = res.error.message,
-                            )
-                        }
-                    }
-                }
-            }
+            is GateTarget.TokenInspection -> loadTokenReview(
+                mint = target.mint,
+                cluster = target.cluster,
+                sourcePlatform = target.sourcePlatform,
+                resolvedFromPool = null,
+            )
+
+            is GateTarget.PoolUrlTarget -> resolvePoolToTokenReview(target)
 
             is GateTarget.SquadsProposal -> {
                 val txIdx = target.transactionIndex.toULongOrNull()
@@ -247,13 +501,816 @@ class GateActivity : ComponentActivity() {
                         is ApiResult.Failure -> fetchLocalMintFallback(mint, target.cluster, res.error.message)
                     }
                 }
-                GateSheetState.SolanaPayReady(target = target, tokenReview = tokenPreview)
+                val solPriceUsd = if (target.splTokenMint == null) {
+                    when (val mkt = proxyApiClient.getMarketTokens(listOf(LocalSolanaPrimitives.WRAPPED_SOL_MINT))) {
+                        is ApiResult.Success -> mkt.data.tokens[LocalSolanaPrimitives.WRAPPED_SOL_MINT]?.referencePriceUsd
+                        is ApiResult.Failure -> null
+                    }
+                } else {
+                    null
+                }
+                GateSheetState.SolanaPayReady(
+                    target = target,
+                    tokenReview = tokenPreview,
+                    solPriceUsd = solPriceUsd,
+                )
             }
 
+            is GateTarget.RawTransactionReview -> analyzeRawTransaction(target)
+
             is GateTarget.Unsupported -> GateSheetState.Error(
-                title = "Unsupported selection",
+                title = "Unsupported link or input",
                 message = target.reason,
             )
+
+            else -> GateSheetState.Error(
+                title = "Unsupported input",
+                message = "Could not inspect this payload.",
+            )
+        }
+    }
+
+    private suspend fun loadTokenReview(
+        mint: String,
+        cluster: SolanaCluster,
+        sourcePlatform: String?,
+        resolvedFromPool: String?,
+    ): GateSheetState {
+        return when (val res = proxyApiClient.reviewToken(mint, cluster)) {
+            is ApiResult.Success -> GateSheetState.TokenReady(
+                review = res.data,
+                sourcePlatform = sourcePlatform,
+                resolvedFromPool = resolvedFromPool,
+            )
+            is ApiResult.Failure -> {
+                val onChainFallback = fetchLocalMintFallback(mint, cluster, res.error.message)
+                if (onChainFallback != null) {
+                    GateSheetState.TokenReady(
+                        review = onChainFallback,
+                        sourcePlatform = sourcePlatform,
+                        resolvedFromPool = resolvedFromPool,
+                    )
+                } else {
+                    GateSheetState.Error(
+                        title = "Token review unavailable",
+                        message = res.error.message,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Resolves a DexScreener or GeckoTerminal pool URL via Worker `/v1/market/resolve-pool`,
+     * with direct on-chain mint detection and pool-search fallback so pool links work reliably.
+     */
+    private suspend fun resolvePoolToTokenReview(poolTarget: GateTarget.PoolUrlTarget): GateSheetState {
+        val platformLabel = when (poolTarget.dex.lowercase()) {
+            "dexscreener" -> "dexscreener.com"
+            "geckoterminal" -> "geckoterminal.com"
+            else -> poolTarget.dex
+        }
+
+        // Primary path: shared ProxyApiClient /v1/market/resolve-pool (returns full TokenReviewResponse in 1 hop)
+        when (
+            val apiRes = proxyApiClient.resolvePoolUrl(
+                dex = poolTarget.dex,
+                pool = poolTarget.poolAddress,
+                originalUrl = poolTarget.originalUrl,
+            )
+        ) {
+            is ApiResult.Success -> {
+                val data = apiRes.data
+                val embedded = data.resolvedTokenReview
+                if (embedded != null && GateIntentParser.isValidSolanaPublicKey(embedded.mint)) {
+                    return GateSheetState.TokenReady(
+                        review = embedded,
+                        sourcePlatform = platformLabel,
+                        resolvedFromPool = poolTarget.poolAddress,
+                    )
+                }
+                val mint = data.resolvedMint
+                if (mint != null && GateIntentParser.isValidSolanaPublicKey(mint)) {
+                    return loadTokenReview(
+                        mint = mint,
+                        cluster = poolTarget.cluster,
+                        sourcePlatform = platformLabel,
+                        resolvedFromPool = poolTarget.poolAddress,
+                    )
+                }
+            }
+            is ApiResult.Failure -> Unit
+        }
+
+        val baseUrl = proxyApiClient.resolvedBaseUrl
+        val encodedPool = URLEncoder.encode(poolTarget.poolAddress, Charsets.UTF_8.name())
+        val encodedDex = URLEncoder.encode(poolTarget.dex, Charsets.UTF_8.name())
+
+        // Secondary query without url param in case query params caused strict URL validation rejection
+        val body = httpGetString("$baseUrl/v1/market/resolve-pool?dex=$encodedDex&pool=$encodedPool")
+        if (body != null) {
+            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            if (root != null) {
+                val embeddedReview = extractEmbeddedTokenReview(root)
+                if (embeddedReview != null) {
+                    return GateSheetState.TokenReady(
+                        review = embeddedReview,
+                        sourcePlatform = platformLabel,
+                        resolvedFromPool = poolTarget.poolAddress,
+                    )
+                }
+                val resolvedMint = extractResolvedMintFromJson(root)
+                if (resolvedMint != null && GateIntentParser.isValidSolanaPublicKey(resolvedMint)) {
+                    return loadTokenReview(
+                        mint = resolvedMint,
+                        cluster = poolTarget.cluster,
+                        sourcePlatform = platformLabel,
+                        resolvedFromPool = poolTarget.poolAddress,
+                    )
+                }
+            }
+        }
+
+        // Fallback A: Some dexscreener.com/solana/<addr> links point directly to a token mint
+        val directMintCheck = runCatching {
+            val acc = rpcClient.getAccountInfo(poolTarget.cluster, poolTarget.poolAddress)
+            if (acc != null && isMintAccount(acc.owner, acc.data)) {
+                poolTarget.poolAddress
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (directMintCheck != null) {
+            return loadTokenReview(
+                mint = directMintCheck,
+                cluster = poolTarget.cluster,
+                sourcePlatform = platformLabel,
+                resolvedFromPool = null,
+            )
+        }
+
+        // Fallback B: Try /v1/market/pools/search?query=<poolAddress>
+        val searchBody = httpGetString("$baseUrl/v1/market/pools/search?query=$encodedPool")
+        if (searchBody != null) {
+            val searchRoot = runCatching { json.parseToJsonElement(searchBody).jsonObject }.getOrNull()
+            val searchMint = searchRoot?.let { extractResolvedMintFromJson(it) }
+            if (searchMint != null && GateIntentParser.isValidSolanaPublicKey(searchMint)) {
+                return loadTokenReview(
+                    mint = searchMint,
+                    cluster = poolTarget.cluster,
+                    sourcePlatform = platformLabel,
+                    resolvedFromPool = poolTarget.poolAddress,
+                )
+            }
+        }
+
+        return GateSheetState.Error(
+            title = "Pool not resolved",
+            message = "Could not resolve pool ${truncateShort(poolTarget.poolAddress)} to a Solana token mint. You can cancel or continue to the website.",
+        )
+    }
+
+    private fun isMintAccount(owner: String, data: ByteArray): Boolean {
+        val isTokenProgram = owner == LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID ||
+            owner == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID
+        if (!isTokenProgram) return false
+        if (data.size == 82) return true
+        return data.size > 166 && (data[165].toInt() and 0xFF) == 1
+    }
+
+    private fun extractEmbeddedTokenReview(root: JsonObject): TokenReviewResponse? {
+        val candidates = listOfNotNull(
+            root["tokenReview"] as? JsonObject,
+            root["review"] as? JsonObject,
+            root.takeIf { it.containsKey("tokenProgram") && it.containsKey("marketQuality") && it.containsKey("mint") },
+        )
+        for (obj in candidates) {
+            val decoded = runCatching {
+                json.decodeFromString<TokenReviewResponse>(obj.toString())
+            }.getOrNull()
+            if (decoded != null && GateIntentParser.isValidSolanaPublicKey(decoded.mint)) {
+                return decoded
+            }
+        }
+        return null
+    }
+
+    private fun extractResolvedMintFromJson(obj: JsonObject): String? {
+        val preferredKeys = listOf("baseTokenMint", "baseMint", "tokenMint", "mint", "base_token_mint", "base_mint")
+        for (key in preferredKeys) {
+            val value = (obj[key] as? JsonPrimitive)?.contentOrNull?.trim()
+            if (!value.isNullOrBlank() && GateIntentParser.isValidSolanaPublicKey(value)) {
+                return value
+            }
+        }
+        val nestedContainers = listOf("pool", "token", "data", "result", "baseToken")
+        for (containerKey in nestedContainers) {
+            val child = obj[containerKey] as? JsonObject ?: continue
+            val nested = extractResolvedMintFromJson(child)
+            if (nested != null) return nested
+        }
+        return null
+    }
+
+    private fun httpGetString(urlStr: String): String? {
+        return runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 12_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "Gatolana-Android/${BuildConfig.VERSION_NAME}")
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Locally decodes Legacy or Versioned v0 wire transactions (`gatolana://review-tx`),
+     * resolves Address Lookup Tables, and analyzes asset changes, permission changes,
+     * and existing Token-2022 mint permissions before signing.
+     */
+    private suspend fun analyzeRawTransaction(target: GateTarget.RawTransactionReview): GateSheetState {
+        val txBytes = runCatching { Base64.getDecoder().decode(target.transactionBase64) }.getOrNull()
+            ?: return GateSheetState.Error("Invalid transaction", "Could not decode base64 transaction bytes.")
+
+        val exceedsLimit = txBytes.size > LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES
+        val envelope = runCatching { VersionedMessageDecoder.decodeAnyWireTransaction(txBytes) }
+            .getOrElse { err ->
+                return GateSheetState.Error(
+                    title = "Invalid Solana transaction",
+                    message = err.message ?: "Wire transaction could not be decoded.",
+                )
+            }
+
+        val warnings = mutableListOf<String>()
+        if (exceedsLimit) {
+            warnings.add("Transaction size (${txBytes.size} bytes) exceeds 1,232-byte Solana packet limit.")
+        }
+
+        val txVersionLabel: String
+        val staticAccounts: List<ResolvedAccountKey>
+        val compiledInstructions: List<SquadsCompiledInstruction>
+        val altLookups: List<SquadsAddressTableLookup>
+
+        when (envelope) {
+            is DecodedWireEnvelope.Legacy -> {
+                txVersionLabel = "Legacy"
+                val msg = envelope.transaction.message
+                val hdr = msg.header
+                val writableSigners = hdr.numRequiredSignatures - hdr.numReadonlySignedAccounts
+                val nonSignerStart = hdr.numRequiredSignatures
+                val writableNonSigners = (msg.accountKeys.size - nonSignerStart) - hdr.numReadonlyUnsignedAccounts
+                staticAccounts = msg.accountKeys.mapIndexed { idx, key ->
+                    val isSigner = idx < hdr.numRequiredSignatures
+                    val isWritable = if (isSigner) {
+                        idx < writableSigners
+                    } else {
+                        (idx - nonSignerStart) < writableNonSigners
+                    }
+                    ResolvedAccountKey(pubkey = key, isSigner = isSigner, isWritable = isWritable)
+                }
+                compiledInstructions = msg.instructions.map { ix ->
+                    SquadsCompiledInstruction(
+                        programIdIndex = ix.programIdIndex,
+                        accountIndexes = ix.accountKeyIndexes,
+                        data = ix.data,
+                    )
+                }
+                altLookups = emptyList()
+            }
+
+            is DecodedWireEnvelope.VersionedV0 -> {
+                txVersionLabel = "Versioned v0"
+                val msg = envelope.transaction.message
+                val hdr = msg.header
+                val writableSigners = hdr.numRequiredSignatures - hdr.numReadonlySignedAccounts
+                val nonSignerStart = hdr.numRequiredSignatures
+                val writableNonSigners = (msg.staticAccountKeys.size - nonSignerStart) - hdr.numReadonlyUnsignedAccounts
+                staticAccounts = msg.staticAccountKeys.mapIndexed { idx, key ->
+                    val isSigner = idx < hdr.numRequiredSignatures
+                    val isWritable = if (isSigner) {
+                        idx < writableSigners
+                    } else {
+                        (idx - nonSignerStart) < writableNonSigners
+                    }
+                    ResolvedAccountKey(pubkey = key, isSigner = isSigner, isWritable = isWritable)
+                }
+                compiledInstructions = msg.compiledInstructions.map { ix ->
+                    SquadsCompiledInstruction(
+                        programIdIndex = ix.programIdIndex,
+                        accountIndexes = ix.accountKeyIndexes,
+                        data = ix.data,
+                    )
+                }
+                altLookups = msg.addressTableLookups.map { alt ->
+                    SquadsAddressTableLookup(
+                        accountKey = alt.accountKey,
+                        writableIndexes = alt.writableIndexes,
+                        readonlyIndexes = alt.readonlyIndexes,
+                    )
+                }
+            }
+        }
+
+        // Resolve ALT tables from RPC if present
+        val lookupTablesByKey = LinkedHashMap<String, List<String>>()
+        if (altLookups.isNotEmpty()) {
+            val altKeys = altLookups.map { it.accountKey }.distinct()
+            val altAccounts = runCatching { rpcClient.getMultipleAccounts(target.cluster, altKeys) }.getOrNull()
+            altKeys.forEachIndexed { i, key ->
+                val data = altAccounts?.getOrNull(i)?.data
+                if (data != null) {
+                    runCatching { InstructionResolver.parseAddressLookupTableAddresses(data) }
+                        .getOrNull()
+                        ?.let { lookupTablesByKey[key] = it }
+                }
+            }
+        }
+
+        val (resolvedMeta, resolvedInstructions) = InstructionResolver.resolveCompiledInstructions(
+            staticAccounts = staticAccounts,
+            instructions = compiledInstructions,
+            addressTableLookups = altLookups,
+            lookupTablesByKey = lookupTablesByKey,
+        )
+        warnings.addAll(resolvedMeta.warnings)
+
+        val feePayer = staticAccounts.firstOrNull()?.pubkey
+
+        // First-pass asset analysis to discover referenced mints
+        val initialAssets = AssetChangeAnalyzer.analyze(
+            instructions = resolvedInstructions,
+            vaultPda = feePayer.orEmpty(),
+            cluster = target.cluster,
+        )
+        val referencedMints = initialAssets.referencedMints
+            .filter { GateIntentParser.isValidSolanaPublicKey(it) }
+            .toList()
+
+        // Fetch CoinGecko market quality for referenced mints
+        val marketByMint = LinkedHashMap<String, MarketQualityInfo>()
+        if (referencedMints.isNotEmpty()) {
+            when (val mktRes = proxyApiClient.getMarketTokens(referencedMints)) {
+                is ApiResult.Success -> marketByMint.putAll(mktRes.data.tokens)
+                is ApiResult.Failure -> Unit
+            }
+        }
+
+        // Fetch on-chain Mint accounts for Token-2022 / SPL existing permissions
+        val mintSnapshots = mutableListOf<MintPermissionSnapshot>()
+        val nonNativeMints = referencedMints.filter { it != LocalSolanaPrimitives.WRAPPED_SOL_MINT }
+        if (nonNativeMints.isNotEmpty()) {
+            val mintAccounts = runCatching { rpcClient.getMultipleAccounts(target.cluster, nonNativeMints) }.getOrNull()
+            nonNativeMints.forEachIndexed { idx, mintAddr ->
+                val acc = mintAccounts?.getOrNull(idx) ?: return@forEachIndexed
+                val program = when (acc.owner) {
+                    LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> "token-2022"
+                    LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID -> "spl-token"
+                    else -> return@forEachIndexed
+                }
+                runCatching {
+                    MintPermissionSnapshot.fromRawMintAccountBytes(mintAddr, program, acc.data)
+                }.getOrNull()?.let { mintSnapshots.add(it) }
+            }
+        }
+
+        val assetResult = AssetChangeAnalyzer.analyze(
+            instructions = resolvedInstructions,
+            vaultPda = feePayer.orEmpty(),
+            cluster = target.cluster,
+            marketQualityByMint = marketByMint,
+        )
+        val permResult = PermissionAnalyzer.analyze(
+            instructions = resolvedInstructions,
+            mintSnapshots = mintSnapshots,
+        )
+
+        warnings.addAll(assetResult.warnings)
+        warnings.addAll(permResult.warnings)
+
+        val unknownPrograms = resolvedInstructions.filter { it.programLabel == "Unknown Program" }
+        if (unknownPrograms.isNotEmpty()) {
+            warnings.add("${unknownPrograms.size} instruction(s) call unrecognized program(s).")
+        }
+
+        return GateSheetState.RawTxReady(
+            DecodedRawTxPreview(
+                target = target,
+                txBytes = txBytes,
+                txVersionLabel = txVersionLabel,
+                feePayer = feePayer,
+                instructionCount = resolvedInstructions.size,
+                programLabels = resolvedInstructions.map { it.programLabel }.distinct(),
+                assetChanges = assetResult.assetChanges,
+                permissionChanges = permResult.proposalPermissionChanges,
+                existingTokenPermissions = permResult.existingTokenPermissions,
+                warnings = warnings.distinct(),
+                exceedsPacketLimit = exceedsLimit,
+            ),
+        )
+    }
+
+    private suspend fun submitSolanaPayTransferViaMwa(
+        target: GateTarget.SolanaPayRequest,
+        lamports: Long,
+        onStateChange: (GateSigningStatus) -> Unit,
+    ): GateSigningStatus {
+        val cluster = target.cluster
+        onStateChange(GateSigningStatus(SubmissionState.AWAITING_WALLET, "Connecting wallet…", cluster = cluster))
+
+        val client = seekerClientFor(cluster)
+        val auth = try {
+            client.restore() ?: client.connect(this@GateActivity)
+        } catch (e: SeekerConnectException) {
+            val cancelled = isUserCancellation(e.code)
+            return GateSigningStatus(
+                state = if (cancelled) SubmissionState.USER_CANCELLED else SubmissionState.FAILED,
+                message = formatWalletError(e),
+                cluster = cluster,
+            )
+        } catch (e: Exception) {
+            return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = e.message ?: "Wallet connection failed.",
+                cluster = cluster,
+            )
+        }
+
+        val fromWallet = auth.accounts.firstOrNull()?.address
+            ?: return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = "Wallet returned no signer account.",
+                cluster = cluster,
+            )
+
+        val unsignedTxBytes = try {
+            withContext(Dispatchers.IO) {
+                val blockhash = rpcClient.getLatestBlockhash(cluster).blockhash
+                LocalSolanaPrimitives.buildSystemTransferTransaction(
+                    fromWallet = fromWallet,
+                    toWallet = target.recipient,
+                    lamports = lamports,
+                    recentBlockhash = blockhash,
+                )
+            }
+        } catch (e: Exception) {
+            return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = "Could not build transfer transaction: ${e.message ?: "RPC error"}",
+                cluster = cluster,
+            )
+        }
+
+        // Local wire verification before invoking wallet signing
+        val wireError = verifyLocalSolTransferWire(
+            fromWallet = fromWallet,
+            toWallet = target.recipient,
+            expectedLamports = lamports,
+            unsignedTxBytes = unsignedTxBytes,
+        )
+        if (wireError != null) {
+            return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = "Verification refused signing: $wireError",
+                cluster = cluster,
+            )
+        }
+
+        return signAndConfirmViaMwa(
+            cluster = cluster,
+            client = client,
+            supportsSignAndSend = auth.capabilities.supportsSignAndSendTransactions,
+            unsignedTxBytes = unsignedTxBytes,
+            onStateChange = onStateChange,
+        )
+    }
+
+    private suspend fun submitRawTransactionViaMwa(
+        cluster: SolanaCluster,
+        unsignedTxBytes: ByteArray,
+        onStateChange: (GateSigningStatus) -> Unit,
+    ): GateSigningStatus {
+        if (unsignedTxBytes.size > LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES) {
+            return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = "Transaction exceeds 1,232-byte Solana limit.",
+                cluster = cluster,
+            )
+        }
+        onStateChange(GateSigningStatus(SubmissionState.AWAITING_WALLET, "Connecting wallet…", cluster = cluster))
+
+        val client = seekerClientFor(cluster)
+        val auth = try {
+            client.restore() ?: client.connect(this@GateActivity)
+        } catch (e: SeekerConnectException) {
+            val cancelled = isUserCancellation(e.code)
+            return GateSigningStatus(
+                state = if (cancelled) SubmissionState.USER_CANCELLED else SubmissionState.FAILED,
+                message = formatWalletError(e),
+                cluster = cluster,
+            )
+        } catch (e: Exception) {
+            return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = e.message ?: "Wallet connection failed.",
+                cluster = cluster,
+            )
+        }
+
+        return signAndConfirmViaMwa(
+            cluster = cluster,
+            client = client,
+            supportsSignAndSend = auth.capabilities.supportsSignAndSendTransactions,
+            unsignedTxBytes = unsignedTxBytes,
+            onStateChange = onStateChange,
+        )
+    }
+
+    private suspend fun signAndConfirmViaMwa(
+        cluster: SolanaCluster,
+        client: SeekerConnect<ComponentActivity>,
+        supportsSignAndSend: Boolean,
+        unsignedTxBytes: ByteArray,
+        onStateChange: (GateSigningStatus) -> Unit,
+    ): GateSigningStatus {
+        onStateChange(GateSigningStatus(SubmissionState.AWAITING_WALLET, "Approve in wallet…", cluster = cluster))
+
+        val signatureBase58: String = try {
+            if (supportsSignAndSend) {
+                val sigBytes = client.signAndSendTransactions(
+                    host = this@GateActivity,
+                    payloads = listOf(unsignedTxBytes),
+                    options = SeekerSignAndSendOptions(commitment = "confirmed", skipPreflight = false),
+                ).single()
+                Base58.encodeToString(sigBytes)
+            } else {
+                val signedTx = client.signTransactions(
+                    host = this@GateActivity,
+                    payloads = listOf(unsignedTxBytes),
+                ).single()
+                val base64Signed = Base64.getEncoder().encodeToString(signedTx)
+                withContext(Dispatchers.IO) {
+                    rpcClient.sendTransaction(cluster, base64Signed)
+                }
+            }
+        } catch (e: SeekerConnectException) {
+            if (isUserCancellation(e.code)) {
+                return GateSigningStatus(
+                    state = SubmissionState.USER_CANCELLED,
+                    message = "Signing cancelled in wallet.",
+                    cluster = cluster,
+                )
+            }
+            if (supportsSignAndSend && e.code == SeekerConnectException.Code.WALLET_ERROR) {
+                try {
+                    val signedTx = client.signTransactions(
+                        host = this@GateActivity,
+                        payloads = listOf(unsignedTxBytes),
+                    ).single()
+                    val base64Signed = Base64.getEncoder().encodeToString(signedTx)
+                    withContext(Dispatchers.IO) {
+                        rpcClient.sendTransaction(cluster, base64Signed)
+                    }
+                } catch (fallbackErr: SeekerConnectException) {
+                    val cancelled = isUserCancellation(fallbackErr.code)
+                    return GateSigningStatus(
+                        state = if (cancelled) SubmissionState.USER_CANCELLED else SubmissionState.FAILED,
+                        message = formatWalletError(fallbackErr),
+                        cluster = cluster,
+                    )
+                } catch (fallbackErr: Exception) {
+                    return GateSigningStatus(
+                        state = SubmissionState.FAILED,
+                        message = fallbackErr.message ?: "Failed to broadcast transaction.",
+                        cluster = cluster,
+                    )
+                }
+            } else {
+                return GateSigningStatus(
+                    state = SubmissionState.FAILED,
+                    message = formatWalletError(e),
+                    cluster = cluster,
+                )
+            }
+        } catch (e: Exception) {
+            return GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = e.message ?: "Transaction submission failed.",
+                cluster = cluster,
+            )
+        }
+
+        onStateChange(
+            GateSigningStatus(
+                state = SubmissionState.SUBMITTED,
+                message = "Submitted · awaiting confirmation…",
+                signature = signatureBase58,
+                cluster = cluster,
+            ),
+        )
+
+        val outcome = withContext(Dispatchers.IO) {
+            rpcClient.pollConfirmation(
+                cluster = cluster,
+                signature = signatureBase58,
+                maxAttempts = 16,
+                pollDelayMs = 1_500L,
+            )
+        }
+
+        return when (outcome) {
+            is ConfirmationOutcome.Confirmed -> GateSigningStatus(
+                state = SubmissionState.CONFIRMED,
+                message = "Confirmed on-chain (slot ${outcome.slot ?: "?"}).",
+                signature = outcome.signature,
+                cluster = cluster,
+            )
+            is ConfirmationOutcome.FailedOnChain -> GateSigningStatus(
+                state = SubmissionState.FAILED,
+                message = "Transaction failed on-chain: ${outcome.errorJson}",
+                signature = outcome.signature,
+                cluster = cluster,
+            )
+            is ConfirmationOutcome.Unknown -> GateSigningStatus(
+                state = SubmissionState.CONFIRMATION_UNKNOWN,
+                message = outcome.reason,
+                signature = outcome.signature,
+                cluster = cluster,
+            )
+        }
+    }
+
+    private fun verifyLocalSolTransferWire(
+        fromWallet: String,
+        toWallet: String,
+        expectedLamports: Long,
+        unsignedTxBytes: ByteArray,
+    ): String? {
+        if (unsignedTxBytes.size > LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES) {
+            return "Transaction exceeds 1,232-byte packet limit."
+        }
+        val wire = runCatching { LocalSolanaPrimitives.decodeWireTransaction(unsignedTxBytes) }.getOrNull()
+            ?: return "Wire transaction could not be decoded."
+        if (wire.instructions.size != 1) return "Expected 1 transfer instruction."
+        val ix = wire.instructions.single()
+        if (ix.programId != LocalSolanaPrimitives.SYSTEM_PROGRAM_ID) return "Unexpected program ID."
+        if (ix.data.size != 12 || LocalSolanaPrimitives.readU32Le(ix.data, 0) != 2u) return "Not a System transfer."
+        val lamports = LocalSolanaPrimitives.readU64Le(ix.data, 4).toLong()
+        if (lamports != expectedLamports) return "Transfer amount mismatch."
+        val actualFrom = ix.accountIndexes.getOrNull(0)?.let { wire.staticAccountKeys.getOrNull(it) }
+        val actualTo = ix.accountIndexes.getOrNull(1)?.let { wire.staticAccountKeys.getOrNull(it) }
+        if (actualFrom != fromWallet) return "Sender address mismatch."
+        if (actualTo != toWallet) return "Recipient address mismatch."
+        return null
+    }
+
+    private fun parseSolAmountToLamports(amountText: String?): Long? {
+        val clean = amountText?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        return runCatching {
+            BigDecimal(clean)
+                .multiply(BigDecimal("1000000000"))
+                .longValueExact()
+        }.getOrNull()?.takeIf { it > 0L }
+    }
+
+    private fun isUserCancellation(code: SeekerConnectException.Code): Boolean = when (code) {
+        SeekerConnectException.Code.CANCELLED,
+        SeekerConnectException.Code.REQUEST_DECLINED,
+        SeekerConnectException.Code.AUTHORIZATION_DECLINED -> true
+        else -> false
+    }
+
+    private fun formatWalletError(e: SeekerConnectException): String = when (e.code) {
+        SeekerConnectException.Code.NO_WALLET_FOUND ->
+            "No MWA wallet installed. Install Phantom, Solflare, Seed Vault, or FakeWallet."
+        SeekerConnectException.Code.AUTHORIZATION_DECLINED ->
+            "Wallet authorization declined."
+        SeekerConnectException.Code.REQUEST_DECLINED ->
+            "Transaction declined in wallet."
+        SeekerConnectException.Code.CANCELLED ->
+            "Signing cancelled."
+        SeekerConnectException.Code.ASSOCIATION_FAILED ->
+            "Could not connect to wallet."
+        SeekerConnectException.Code.SESSION_CLOSED ->
+            "Wallet session closed before completion."
+        SeekerConnectException.Code.WALLET_ERROR ->
+            e.message?.takeIf { it.isNotBlank() } ?: "Wallet returned an error."
+    }
+
+    /**
+     * Opens an HTTPS/HTTP URL in an external browser while strictly excluding
+     * `app.gatolana.mobile` so tapping "Continue to website" NEVER loops back into GateActivity.
+     */
+    private fun openUrlInExternalBrowser(url: String): Boolean {
+        val parsedUri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = parsedUri.scheme?.lowercase()
+        if (scheme != "https" && scheme != "http") return false
+
+        val pm = packageManager
+        val selfPackage = packageName
+
+        val directIntent = Intent(Intent.ACTION_VIEW, parsedUri).addCategory(Intent.CATEGORY_BROWSABLE)
+        val directCandidates = queryViewActivities(pm, directIntent)
+            .filter { info ->
+                val ai = info.activityInfo
+                ai != null && ai.packageName != selfPackage && ai.packageName != "app.gatolana.mobile" && ai.exported
+            }
+
+        val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        val defaultBrowserPkg = resolveDefaultActivity(pm, probeIntent)
+            ?.activityInfo
+            ?.packageName
+            ?.takeIf { it != selfPackage && it != "app.gatolana.mobile" && it != "android" }
+
+        val browserCandidates = queryViewActivities(pm, probeIntent)
+            .filter { info ->
+                val ai = info.activityInfo
+                ai != null && ai.packageName != selfPackage && ai.packageName != "app.gatolana.mobile" && ai.exported
+            }
+
+        val targetActivity = directCandidates.firstOrNull { it.activityInfo.packageName == defaultBrowserPkg }
+            ?: browserCandidates.firstOrNull { it.activityInfo.packageName == defaultBrowserPkg }
+            ?: browserCandidates.firstOrNull()
+            ?: directCandidates.firstOrNull()
+
+        if (targetActivity != null) {
+            val explicitIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                setClassName(targetActivity.activityInfo.packageName, targetActivity.activityInfo.name)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { startActivity(explicitIntent) }.isSuccess) {
+                return true
+            }
+        }
+
+        val fallbackIntents = (browserCandidates + directCandidates)
+            .distinctBy { it.activityInfo.packageName }
+            .map { info ->
+                Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    `package` = info.activityInfo.packageName
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+        if (fallbackIntents.isNotEmpty()) {
+            val primary = fallbackIntents.first()
+            val chooser = if (fallbackIntents.size > 1) {
+                Intent.createChooser(primary, "Open with").apply {
+                    putExtra(Intent.EXTRA_INITIAL_INTENTS, fallbackIntents.drop(1).toTypedArray())
+                }
+            } else {
+                primary
+            }
+            return runCatching { startActivity(chooser) }.isSuccess
+        }
+        return false
+    }
+
+    private fun openExternalSolanaUri(solanaUri: String): Boolean {
+        val parsedUri = runCatching { Uri.parse(solanaUri) }.getOrNull() ?: return false
+        val intent = Intent(Intent.ACTION_VIEW, parsedUri).addCategory(Intent.CATEGORY_BROWSABLE)
+        val selfPackage = packageName
+        val candidate = queryViewActivities(packageManager, intent)
+            .firstOrNull { info ->
+                val ai = info.activityInfo
+                ai != null && ai.packageName != selfPackage && ai.packageName != "app.gatolana.mobile" && ai.exported
+            } ?: return false
+
+        val explicit = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            setClassName(candidate.activityInfo.packageName, candidate.activityInfo.name)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { startActivity(explicit) }.isSuccess
+    }
+
+    private fun queryViewActivities(pm: PackageManager, intent: Intent): List<ResolveInfo> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        }
+    }
+
+    private fun resolveDefaultActivity(pm: PackageManager, intent: Intent): ResolveInfo? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
         }
     }
 
@@ -287,7 +1344,7 @@ class GateActivity : ComponentActivity() {
                     PermissionItem(
                         scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
                         kind = "FREEZE_AUTHORITY_ACTIVE",
-                        severity = RiskSeverity.MEDIUM,
+                        severity = RiskSeverity.HIGH,
                         title = "Freeze authority active",
                         detail = decoded.freezeAuthority,
                         mint = mint,
@@ -300,7 +1357,7 @@ class GateActivity : ComponentActivity() {
                         scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
                         kind = "TRANSFER_FEE_CONFIG",
                         severity = RiskSeverity.HIGH,
-                        title = "Transfer fee active (${String.format(Locale.US, "%.2f%%", decoded.transferFeeBps / 100.0)})",
+                        title = "Transfer fee (${formatFeePercent(decoded.transferFeeBps)})",
                         detail = "${decoded.transferFeeBps} bps",
                         mint = mint,
                         extensionTag = LocalSolanaPrimitives.EXT_TRANSFER_FEE_CONFIG,
@@ -321,6 +1378,45 @@ class GateActivity : ComponentActivity() {
                     ),
                 )
             }
+            if (decoded.defaultAccountState == 2) {
+                add(
+                    PermissionItem(
+                        scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
+                        kind = "DEFAULT_ACCOUNT_STATE_FROZEN",
+                        severity = RiskSeverity.HIGH,
+                        title = "Default account state frozen",
+                        detail = "New token accounts start frozen.",
+                        mint = mint,
+                        extensionTag = LocalSolanaPrimitives.EXT_DEFAULT_ACCOUNT_STATE,
+                    ),
+                )
+            }
+            if (decoded.nonTransferable) {
+                add(
+                    PermissionItem(
+                        scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
+                        kind = "NON_TRANSFERABLE",
+                        severity = RiskSeverity.HIGH,
+                        title = "Non-transferable token",
+                        detail = "Tokens cannot be transferred.",
+                        mint = mint,
+                        extensionTag = LocalSolanaPrimitives.EXT_NON_TRANSFERABLE,
+                    ),
+                )
+            }
+            if (decoded.transferHookProgramId != null) {
+                add(
+                    PermissionItem(
+                        scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
+                        kind = "TRANSFER_HOOK",
+                        severity = RiskSeverity.HIGH,
+                        title = "Transfer hook active",
+                        detail = decoded.transferHookProgramId,
+                        mint = mint,
+                        extensionTag = LocalSolanaPrimitives.EXT_TRANSFER_HOOK,
+                    ),
+                )
+            }
         }
         return TokenReviewResponse(
             ok = true,
@@ -335,302 +1431,1155 @@ class GateActivity : ComponentActivity() {
                 priceStatusMessage = GatolanaContract.PRICE_UNAVAILABLE_MESSAGE,
                 dataTier = "offline-rpc",
                 sourceCluster = SolanaCluster.MAINNET_BETA,
-                fetchedAtIso = Instant.now().toString(),
+                fetchedAtIso = OffsetDateTime.now(ZoneOffset.UTC).toString(),
                 attribution = CoinGeckoAttribution(),
             ),
-            warnings = listOf("Worker market proxy unavailable ($proxyError); verified mint permissions directly via RPC."),
+            warnings = listOf("Market data unavailable ($proxyError); mint permissions loaded from RPC."),
             attribution = CoinGeckoAttribution(),
         )
     }
 }
 
 private object GateColors {
-    val Canvas = SunlitPalette.Canvas
     val Surface = SunlitPalette.Surface
+    val SurfaceSubtle = SunlitPalette.SurfaceSubtle
     val PrimaryText = SunlitPalette.TextPrimary
     val SecondaryText = SunlitPalette.TextSecondary
     val Action = SunlitPalette.Action
+    val ActionSoft = SunlitPalette.ActionSoft
     val Positive = SunlitPalette.Positive
+    val PositiveSoft = SunlitPalette.PositiveSoft
     val Warning = SunlitPalette.Warning
+    val WarningSoft = SunlitPalette.WarningSoft
     val Critical = SunlitPalette.Critical
+    val CriticalSoft = SunlitPalette.CriticalSoft
     val Border = SunlitPalette.Border
+    val BorderStrong = SunlitPalette.BorderStrong
 }
 
+private fun clusterOf(target: GateTarget): SolanaCluster = when (target) {
+    is GateTarget.SquadsProposal -> target.cluster
+    is GateTarget.TokenInspection -> target.cluster
+    is GateTarget.PoolUrlTarget -> target.cluster
+    is GateTarget.SolanaPayRequest -> target.cluster
+    is GateTarget.RawTransactionReview -> target.cluster
+    else -> SolanaCluster.MAINNET_BETA
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun GateSheetOverlay(
+private fun GateModalBottomSheet(
     target: GateTarget,
+    invocationSource: GateInvocationSource,
     state: GateSheetState,
-    onOpenInApp: () -> Unit,
+    signingStatus: GateSigningStatus,
+    onContinueToWebsite: (String) -> Unit,
+    onOpenInApp: (resolvedMint: String?) -> Unit,
+    onContinueToWallet: () -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0x66111827))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-        contentAlignment = Alignment.BottomCenter,
+    val modalSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
+
+    val activeCluster = when (state) {
+        is GateSheetState.TokenReady -> state.review.cluster
+        is GateSheetState.ProposalReady -> state.target.cluster
+        is GateSheetState.SolanaPayReady -> state.target.cluster
+        is GateSheetState.RawTxReady -> state.preview.target.cluster
+        else -> clusterOf(target)
+    }
+
+    val headerTitle = when (state) {
+        is GateSheetState.TokenReady -> {
+            val sym = state.review.marketQuality.symbol?.takeIf { it.isNotBlank() }
+            val name = state.review.marketQuality.name?.takeIf { it.isNotBlank() && !it.equals(sym, ignoreCase = true) }
+            when {
+                sym != null && name != null -> "$sym · $name"
+                sym != null -> sym
+                name != null -> name
+                else -> "Token review"
+            }
+        }
+        is GateSheetState.ProposalReady -> state.preview?.headline ?: "Proposal #${state.target.transactionIndex}"
+        is GateSheetState.SolanaPayReady -> state.target.label?.takeIf { it.isNotBlank() } ?: "Payment request"
+        is GateSheetState.RawTxReady -> "Transaction review"
+        is GateSheetState.Loading -> when (target) {
+            is GateTarget.TokenInspection, is GateTarget.PoolUrlTarget -> "Token review"
+            is GateTarget.SolanaPayRequest -> "Payment request"
+            is GateTarget.RawTransactionReview, is GateTarget.SquadsProposal -> "Transaction review"
+            else -> "Gatolana"
+        }
+        is GateSheetState.Error -> "Gatolana"
+    }
+
+    val headerSubAddress: String? = when (state) {
+        is GateSheetState.TokenReady -> state.review.mint
+        is GateSheetState.Loading -> when (target) {
+            is GateTarget.TokenInspection -> target.mint
+            is GateTarget.PoolUrlTarget -> target.poolAddress
+            is GateTarget.SolanaPayRequest -> target.recipient
+            is GateTarget.SquadsProposal -> target.multisigPda
+            else -> null
+        }
+        else -> null
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = modalSheetState,
+        containerColor = GateColors.Surface,
+        scrimColor = Color(0x66111827),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(
+                width = 36.dp,
+                height = 4.dp,
+                color = GateColors.BorderStrong,
+            )
+        },
     ) {
-        Surface(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {},
-                ),
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            color = GateColors.Surface,
-            border = BorderStroke(1.dp, GateColors.Border),
-            shadowElevation = 12.dp,
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Header row: fixed horizontal ClusterTag (never wraps vertically)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = headerTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = GateColors.PrimaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (headerSubAddress != null) {
+                        var copied by remember(headerSubAddress) { mutableStateOf(false) }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.clickable {
+                                copied = copyToClipboard(context, "Solana address", headerSubAddress)
+                            },
+                        ) {
+                            Text(
+                                text = if (copied) "Copied" else truncateShort(headerSubAddress),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (copied) GateColors.Positive else GateColors.SecondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                imageVector = if (copied) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy address",
+                                tint = if (copied) GateColors.Positive else GateColors.SecondaryText,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
+                ClusterTag(cluster = activeCluster)
+            }
+
+            HorizontalDivider(color = GateColors.Border)
+
+            // Body content (compact zero-scroll layout for tokens; bounded scroll only for large tx reviews)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text(
-                            text = "Gatolana Gate",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = GateColors.PrimaryText,
-                        )
-                        Text(
-                            text = "Independent pre-sign inspection · No background service",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = GateColors.SecondaryText,
-                        )
-                    }
-                    ClusterTag(
-                        cluster = when (target) {
-                            is GateTarget.SquadsProposal -> target.cluster
-                            is GateTarget.TokenInspection -> target.cluster
-                            is GateTarget.SolanaPayRequest -> target.cluster
-                            is GateTarget.Unsupported -> SolanaCluster.MAINNET_BETA
-                        },
-                    )
-                }
-
-                HorizontalDivider(color = GateColors.Border)
-
                 when (state) {
                     is GateSheetState.Loading -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.5.dp,
-                                color = GateColors.Action,
-                            )
-                            Text(
-                                text = "Fetching on-chain & market verification…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = GateColors.SecondaryText,
-                            )
-                        }
+                        TokenSkeletonContent(statusLabel = state.statusLabel)
                     }
 
                     is GateSheetState.TokenReady -> {
-                        val r = state.review
-                        Text(
-                            text = "${r.marketQuality.symbol ?: "Token"} (${r.tokenProgram})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = GateColors.PrimaryText,
-                        )
-                        Text(
-                            text = r.mint,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = GateColors.SecondaryText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        GateMetricRow(
-                            label = "Reference price",
-                            value = r.marketQuality.referencePriceUsd?.let {
-                                "$${String.format(Locale.US, "%.6f", it)}"
-                            } ?: GatolanaContract.PRICE_UNAVAILABLE_MESSAGE,
-                            valueColor = if (r.marketQuality.referencePriceUsd != null) {
-                                GateColors.PrimaryText
+                        TokenReviewCompactContent(
+                            review = state.review,
+                            sourcePlatform = state.sourcePlatform,
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            onOpenDetails = if (invocationSource == GateInvocationSource.LINK_CLICK) {
+                                { onOpenInApp(state.review.mint) }
                             } else {
-                                GateColors.Warning
+                                null
                             },
-                        )
-                        r.marketQuality.largestPoolLiquidityUsd?.let {
-                            GateMetricRow("Largest pool liquidity", "$${String.format(Locale.US, "%,.0f", it)}")
-                        }
-                        r.marketQuality.volume24hUsd?.let {
-                            GateMetricRow("24h volume", "$${String.format(Locale.US, "%,.0f", it)}")
-                        }
-                        r.marketQuality.poolAgeDays?.let {
-                            GateMetricRow("Pool age", "${String.format(Locale.US, "%.1f", it)} days")
-                        }
-                        r.marketQuality.top10HolderSharePct?.let {
-                            GateMetricRow("Top 10 holder share", "${String.format(Locale.US, "%.1f%%", it)}")
-                        }
-
-                        if (r.existingTokenPermissions.isNotEmpty()) {
-                            Text(
-                                text = "Existing token permissions",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = GateColors.PrimaryText,
-                            )
-                            r.existingTokenPermissions.forEach { perm ->
-                                val tint = when (perm.severity) {
-                                    RiskSeverity.CRITICAL -> GateColors.Critical
-                                    RiskSeverity.HIGH -> GateColors.Warning
-                                    else -> GateColors.SecondaryText
-                                }
-                                Text(
-                                    text = "• ${perm.title}: ${perm.detail}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = tint,
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = "No risky mint or Token-2022 extension permissions detected.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = GateColors.Positive,
-                            )
-                        }
-
-                        Text(
-                            text = r.attribution.text,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = GateColors.Action,
-                            textDecoration = TextDecoration.Underline,
-                            modifier = Modifier.clickable { onOpenExternalUrl(r.attribution.url) },
                         )
                     }
 
                     is GateSheetState.ProposalReady -> {
-                        val preview = state.preview
-                        Text(
-                            text = preview?.headline ?: "Squads v4 Proposal #${state.target.transactionIndex}",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = GateColors.PrimaryText,
+                        ProposalPreviewContent(
+                            target = state.target,
+                            preview = state.preview,
+                            previewError = state.previewError,
                         )
-                        Text(
-                            text = "Multisig: ${state.target.multisigPda}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = GateColors.SecondaryText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (preview != null) {
-                            Text(
-                                text = "Verified locally on-chain · Status: ${preview.lifecycle.proposalStatus} (${preview.lifecycle.approvalsCount}/${preview.lifecycle.threshold})",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = GateColors.Positive,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = preview.summary,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = GateColors.PrimaryText,
-                            )
-                            if (preview.proposalPermissionChanges.isNotEmpty()) {
-                                Text(
-                                    text = "Warning: ${preview.proposalPermissionChanges.size} permission change(s) inside this proposal.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = GateColors.Critical,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = state.previewError ?: "Open in Gatolana to load full on-chain Squads review.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = GateColors.Warning,
-                            )
-                        }
                     }
 
                     is GateSheetState.SolanaPayReady -> {
-                        Text(
-                            text = state.target.label ?: "Solana Payment Request",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = GateColors.PrimaryText,
+                        SolanaPayReviewContent(
+                            target = state.target,
+                            tokenReview = state.tokenReview,
+                            solPriceUsd = state.solPriceUsd,
+                            onOpenExternalUrl = onOpenExternalUrl,
                         )
-                        GateMetricRow("Recipient", state.target.recipient)
-                        state.target.amount?.let { GateMetricRow("Requested amount", it) }
-                        state.target.splTokenMint?.let { GateMetricRow("SPL Mint", it) }
-                        Text(
-                            text = "Gatolana never blind-signs URI requests. Open full review to verify before signing.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = GateColors.SecondaryText,
+                    }
+
+                    is GateSheetState.RawTxReady -> {
+                        RawTxReviewContent(
+                            preview = state.preview,
                         )
                     }
 
                     is GateSheetState.Error -> {
-                        Text(
-                            text = state.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = GateColors.Critical,
-                        )
-                        Text(
-                            text = state.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = GateColors.SecondaryText,
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = GateColors.CriticalSoft,
+                            border = BorderStroke(1.dp, GateColors.Critical.copy(alpha = 0.25f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = GateColors.Critical,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = state.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = GateColors.Critical,
+                                    )
+                                    Text(
+                                        text = state.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = GateColors.PrimaryText,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
+                // Inline signing status banner when user invoked MWA signing from GateActivity
+                if (signingStatus.state != SubmissionState.IDLE) {
+                    SigningStatusBanner(
+                        status = signingStatus,
+                        onOpenExplorer = { sig ->
+                            val suffix = if (signingStatus.cluster == SolanaCluster.DEVNET) "?cluster=devnet" else ""
+                            onOpenExternalUrl("https://explorer.solana.com/tx/$sig$suffix")
+                        },
+                    )
+                }
+            }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+            // Contextual bottom actions
+            GateActionBar(
+                target = target,
+                invocationSource = invocationSource,
+                state = state,
+                signingStatus = signingStatus,
+                onContinueToWebsite = onContinueToWebsite,
+                onOpenInApp = onOpenInApp,
+                onContinueToWallet = onContinueToWallet,
+                onDismiss = onDismiss,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TokenSkeletonContent(statusLabel: String) {
+    val transition = rememberInfiniteTransition(label = "gate_skeleton")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "skeleton_alpha",
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Price skeleton row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SkeletonBox(width = 132.dp, height = 24.dp, alpha = alpha)
+            SkeletonBox(width = 64.dp, height = 20.dp, alpha = alpha)
+        }
+
+        // 3-column Market Metrics skeleton
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = GateColors.SurfaceSubtle,
+            border = BorderStroke(1.dp, GateColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                SkeletonMetricCell("Liquidity", alpha, Modifier.weight(1f))
+                SkeletonMetricCell("24h volume", alpha, Modifier.weight(1f))
+                SkeletonMetricCell("Top 10 holders", alpha, Modifier.weight(1f))
+            }
+        }
+
+        // 3-column Authority skeleton
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = GateColors.SurfaceSubtle,
+            border = BorderStroke(1.dp, GateColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                SkeletonMetricCell("Mint authority", alpha, Modifier.weight(1f))
+                SkeletonMetricCell("Freeze authority", alpha, Modifier.weight(1f))
+                SkeletonMetricCell("Transfer fee", alpha, Modifier.weight(1f))
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = GateColors.Action,
+            )
+            Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = GateColors.SecondaryText,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SkeletonBox(
+    width: Dp,
+    height: Dp,
+    alpha: Float,
+) {
+    Box(
+        modifier = Modifier
+            .width(width)
+            .height(height)
+            .alpha(alpha)
+            .clip(RoundedCornerShape(6.dp))
+            .background(GateColors.Border),
+    )
+}
+
+@Composable
+private fun SkeletonMetricCell(
+    label: String,
+    alpha: Float,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = GateColors.SecondaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        SkeletonBox(width = 62.dp, height = 14.dp, alpha = alpha)
+    }
+}
+
+@Composable
+private fun TokenReviewCompactContent(
+    review: TokenReviewResponse,
+    sourcePlatform: String?,
+    onOpenExternalUrl: (String) -> Unit,
+    onOpenDetails: (() -> Unit)?,
+) {
+    val mq = review.marketQuality
+    val perms = review.existingTokenPermissions
+    val isUnknownProgram = review.tokenProgram.equals("unknown", ignoreCase = true) && perms.isEmpty()
+
+    val mintActive = perms.any { it.kind == "MINT_AUTHORITY_ACTIVE" }
+    val freezeActive = perms.any { it.kind == "FREEZE_AUTHORITY_ACTIVE" }
+    val transferFeeBps = perms.firstOrNull {
+        it.kind == "TRANSFER_FEE_CONFIG" || it.transferFeeBps != null
+    }?.transferFeeBps ?: 0
+
+    val criticalExtensions = perms.filter {
+        it.kind in setOf(
+            "PERMANENT_DELEGATE",
+            "TRANSFER_HOOK",
+            "DEFAULT_ACCOUNT_STATE_FROZEN",
+            "NON_TRANSFERABLE",
+        ) || it.severity == RiskSeverity.CRITICAL
+    }
+
+    // 1. Price + 24h change row
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (mq.referencePriceUsd != null) {
+            Text(
+                text = formatUsdPrice(mq.referencePriceUsd),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = GateColors.PrimaryText,
+                maxLines = 1,
+            )
+        } else {
+            Text(
+                text = "Price unavailable",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = GateColors.Warning,
+                maxLines = 1,
+            )
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            mq.priceChange24hPct?.let { pct ->
+                val isPositive = pct >= 0.0
+                val fg = if (isPositive) GateColors.Positive else GateColors.Critical
+                val bg = if (isPositive) GateColors.PositiveSoft else GateColors.CriticalSoft
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = bg,
                 ) {
-                    OutlinedButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.weight(1f),
-                        border = BorderStroke(1.dp, GateColors.Border),
-                    ) {
-                        Text("Dismiss", color = GateColors.PrimaryText)
+                    Text(
+                        text = String.format(Locale.US, "%+.2f%%", pct),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = fg,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = GateColors.SurfaceSubtle,
+                border = BorderStroke(1.dp, GateColors.Border),
+            ) {
+                Text(
+                    text = if (review.tokenProgram == "token-2022") "Token-2022" else "SPL",
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GateColors.SecondaryText,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+
+    // 2. Market Metrics (3-column compact strip — visible with 0 scrolling)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = GateColors.SurfaceSubtle,
+        border = BorderStroke(1.dp, GateColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CompactStatCell(
+                label = "Liquidity",
+                value = mq.largestPoolLiquidityUsd?.let(::formatCompactUsd) ?: "—",
+                valueColor = when {
+                    mq.largestPoolLiquidityUsd == null -> GateColors.SecondaryText
+                    mq.largestPoolLiquidityUsd < 10_000.0 -> GateColors.Warning
+                    else -> GateColors.PrimaryText
+                },
+                modifier = Modifier.weight(1f),
+            )
+            CompactStatCell(
+                label = "24h volume",
+                value = mq.volume24hUsd?.let(::formatCompactUsd) ?: "—",
+                valueColor = if (mq.volume24hUsd == null) GateColors.SecondaryText else GateColors.PrimaryText,
+                modifier = Modifier.weight(1f),
+            )
+            CompactStatCell(
+                label = "Top 10 holders",
+                value = mq.top10HolderSharePct?.let { String.format(Locale.US, "%.1f%%", it) } ?: "—",
+                valueColor = when {
+                    mq.top10HolderSharePct == null -> GateColors.SecondaryText
+                    mq.top10HolderSharePct >= 50.0 -> GateColors.Critical
+                    mq.top10HolderSharePct >= 30.0 -> GateColors.Warning
+                    else -> GateColors.PrimaryText
+                },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+
+    // 3. Token Authorities & Transfer Fee (3-column compact strip — visible with 0 scrolling)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = GateColors.SurfaceSubtle,
+        border = BorderStroke(1.dp, GateColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CompactStatCell(
+                label = "Mint authority",
+                value = when {
+                    isUnknownProgram -> "Unknown"
+                    mintActive -> "Active"
+                    else -> "Revoked"
+                },
+                valueColor = when {
+                    isUnknownProgram -> GateColors.SecondaryText
+                    mintActive -> GateColors.Warning
+                    else -> GateColors.Positive
+                },
+                modifier = Modifier.weight(1f),
+            )
+            CompactStatCell(
+                label = "Freeze authority",
+                value = when {
+                    isUnknownProgram -> "Unknown"
+                    freezeActive -> "Active"
+                    else -> "Revoked"
+                },
+                valueColor = when {
+                    isUnknownProgram -> GateColors.SecondaryText
+                    freezeActive -> GateColors.Critical
+                    else -> GateColors.Positive
+                },
+                modifier = Modifier.weight(1f),
+            )
+            CompactStatCell(
+                label = "Transfer fee",
+                value = when {
+                    isUnknownProgram -> "Unknown"
+                    transferFeeBps > 0 -> formatFeePercent(transferFeeBps)
+                    else -> "0%"
+                },
+                valueColor = when {
+                    isUnknownProgram -> GateColors.SecondaryText
+                    transferFeeBps >= 500 -> GateColors.Critical
+                    transferFeeBps > 0 -> GateColors.Warning
+                    else -> GateColors.Positive
+                },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+
+    // 4. Critical Token-2022 extension risks (only when detected)
+    if (criticalExtensions.isNotEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = GateColors.CriticalSoft,
+            border = BorderStroke(1.dp, GateColors.Critical.copy(alpha = 0.30f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = GateColors.Critical,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "Risks",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GateColors.Critical,
+                    )
+                }
+                criticalExtensions.forEach { perm ->
+                    Text(
+                        text = "• ${perm.title}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GateColors.Critical,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    // 5. CoinGecko attribution + optional platform/details link
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "Data by CoinGecko ↗",
+            style = MaterialTheme.typography.labelSmall,
+            color = GateColors.Action,
+            textDecoration = TextDecoration.Underline,
+            modifier = Modifier.clickable { onOpenExternalUrl(review.attribution.url) },
+        )
+        if (onOpenDetails != null) {
+            Text(
+                text = "Token details ›",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = GateColors.Action,
+                modifier = Modifier.clickable(onClick = onOpenDetails),
+            )
+        } else if (!sourcePlatform.isNullOrBlank()) {
+            Text(
+                text = sourcePlatform,
+                style = MaterialTheme.typography.labelSmall,
+                color = GateColors.SecondaryText,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactStatCell(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = GateColors.SecondaryText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun ProposalPreviewContent(
+    target: GateTarget.SquadsProposal,
+    preview: NormalizedReviewModel?,
+    previewError: String?,
+) {
+    GateMetricRow("Multisig", truncateShort(target.multisigPda), mono = true)
+    GateMetricRow("Proposal", "#${target.transactionIndex}")
+    if (preview != null) {
+        GateMetricRow(
+            label = "Status",
+            value = "${preview.lifecycle.proposalStatus} (${preview.lifecycle.approvalsCount}/${preview.lifecycle.threshold})",
+            valueColor = GateColors.Positive,
+        )
+        Text(
+            text = preview.summary,
+            style = MaterialTheme.typography.bodyMedium,
+            color = GateColors.PrimaryText,
+        )
+        if (preview.proposalPermissionChanges.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = GateColors.CriticalSoft,
+                border = BorderStroke(1.dp, GateColors.Critical.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Permission changes (${preview.proposalPermissionChanges.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GateColors.Critical,
+                    )
+                    preview.proposalPermissionChanges.take(3).forEach { perm ->
+                        Text(
+                            text = "• ${perm.title}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GateColors.Critical,
+                        )
                     }
-                    if (target !is GateTarget.Unsupported) {
-                        Button(
-                            onClick = onOpenInApp,
-                            modifier = Modifier.weight(1.4f),
-                            colors = ButtonDefaults.buttonColors(containerColor = GateColors.Action),
+                }
+            }
+        }
+    } else {
+        Text(
+            text = previewError ?: "Open review to load on-chain Squads details.",
+            style = MaterialTheme.typography.bodySmall,
+            color = GateColors.Warning,
+        )
+    }
+}
+
+@Composable
+private fun SolanaPayReviewContent(
+    target: GateTarget.SolanaPayRequest,
+    tokenReview: TokenReviewResponse?,
+    solPriceUsd: Double?,
+    onOpenExternalUrl: (String) -> Unit,
+) {
+    val assetSymbol = if (target.splTokenMint != null) {
+        tokenReview?.marketQuality?.symbol ?: truncateShort(target.splTokenMint)
+    } else {
+        "SOL"
+    }
+
+    val amountNum = target.amount?.toDoubleOrNull()
+    val unitPrice = if (target.splTokenMint != null) {
+        tokenReview?.marketQuality?.referencePriceUsd
+    } else {
+        solPriceUsd
+    }
+    val usdEstimate = if (amountNum != null && unitPrice != null && unitPrice > 0.0) {
+        amountNum * unitPrice
+    } else {
+        null
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = GateColors.SurfaceSubtle,
+        border = BorderStroke(1.dp, GateColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            GateMetricRow(
+                label = "Send",
+                value = target.amount?.let { "$it $assetSymbol" } ?: "Amount chosen in wallet",
+            )
+            GateMetricRow(
+                label = "Estimated USD",
+                value = usdEstimate?.let { "~${formatUsdPrice(it)}" } ?: "Price unavailable",
+                valueColor = if (usdEstimate != null) GateColors.PrimaryText else GateColors.Warning,
+            )
+            GateMetricRow("Recipient", truncateShort(target.recipient), mono = true)
+            target.splTokenMint?.let { mint ->
+                GateMetricRow("Token mint", truncateShort(mint), mono = true)
+            }
+            target.message?.takeIf { it.isNotBlank() }?.let { msg ->
+                GateMetricRow("Message", msg)
+            }
+            target.memo?.takeIf { it.isNotBlank() }?.let { memo ->
+                GateMetricRow("Memo", memo)
+            }
+        }
+    }
+
+    if (tokenReview != null && tokenReview.existingTokenPermissions.isNotEmpty()) {
+        PermissionRiskListCard(
+            title = "Existing token permissions",
+            items = tokenReview.existingTokenPermissions,
+        )
+    }
+
+    Text(
+        text = "Data by CoinGecko ↗",
+        style = MaterialTheme.typography.labelSmall,
+        color = GateColors.Action,
+        textDecoration = TextDecoration.Underline,
+        modifier = Modifier.clickable { onOpenExternalUrl(GatolanaContract.COINGECKO_ATTRIBUTION_URL) },
+    )
+}
+
+@Composable
+private fun RawTxReviewContent(preview: DecodedRawTxPreview) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = GateColors.SurfaceSubtle,
+        border = BorderStroke(1.dp, GateColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            GateMetricRow("Format", "${preview.txVersionLabel} · ${preview.instructionCount} ix · ${preview.txBytes.size} B")
+            preview.feePayer?.let { payer ->
+                GateMetricRow("Fee payer", truncateShort(payer), mono = true)
+            }
+            GateMetricRow("Programs", preview.programLabels.joinToString(", "))
+        }
+    }
+
+    // Asset changes
+    if (preview.assetChanges.isNotEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = GateColors.SurfaceSubtle,
+            border = BorderStroke(1.dp, GateColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Asset changes",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = GateColors.PrimaryText,
+                )
+                preview.assetChanges.forEach { change ->
+                    val sym = change.symbol ?: truncateShort(change.mint)
+                    val dirPrefix = when (change.direction) {
+                        AssetChangeDirection.OUTGOING -> "Send"
+                        AssetChangeDirection.INCOMING -> "Receive"
+                        AssetChangeDirection.BURN -> "Burn"
+                        AssetChangeDirection.CLOSE_ACCOUNT -> "Close"
+                        AssetChangeDirection.UNKNOWN -> "Move"
+                    }
+                    val usdNote = change.referenceUsdValue?.let { " (~${formatUsdPrice(it)})" } ?: ""
+                    GateMetricRow(
+                        label = dirPrefix,
+                        value = "${change.requestedAmountUi} $sym$usdNote",
+                        valueColor = when (change.direction) {
+                            AssetChangeDirection.INCOMING -> GateColors.Positive
+                            AssetChangeDirection.BURN -> GateColors.Critical
+                            else -> GateColors.PrimaryText
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    // Permission changes (CRITICAL/HIGH)
+    if (preview.permissionChanges.isNotEmpty()) {
+        PermissionRiskListCard(
+            title = "Permission changes",
+            items = preview.permissionChanges,
+        )
+    }
+
+    // Existing token permissions
+    if (preview.existingTokenPermissions.isNotEmpty()) {
+        PermissionRiskListCard(
+            title = "Existing token permissions",
+            items = preview.existingTokenPermissions,
+        )
+    }
+
+    // Warnings
+    if (preview.warnings.isNotEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = GateColors.WarningSoft,
+            border = BorderStroke(1.dp, GateColors.Warning.copy(alpha = 0.30f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "Risks",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = GateColors.Warning,
+                )
+                preview.warnings.take(4).forEach { w ->
+                    Text(
+                        text = "• $w",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GateColors.PrimaryText,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionRiskListCard(
+    title: String,
+    items: List<PermissionItem>,
+) {
+    val hasCritical = items.any { it.severity == RiskSeverity.CRITICAL || it.severity == RiskSeverity.HIGH }
+    val bg = if (hasCritical) GateColors.CriticalSoft else GateColors.WarningSoft
+    val fg = if (hasCritical) GateColors.Critical else GateColors.Warning
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bg,
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.30f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = fg,
+            )
+            items.take(5).forEach { perm ->
+                Text(
+                    text = "• ${perm.title}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = fg,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SigningStatusBanner(
+    status: GateSigningStatus,
+    onOpenExplorer: (String) -> Unit,
+) {
+    val (bg, fg) = when (status.state) {
+        SubmissionState.CONFIRMED -> GateColors.PositiveSoft to GateColors.Positive
+        SubmissionState.FAILED -> GateColors.CriticalSoft to GateColors.Critical
+        SubmissionState.USER_CANCELLED, SubmissionState.CONFIRMATION_UNKNOWN -> GateColors.WarningSoft to GateColors.Warning
+        else -> GateColors.ActionSoft to GateColors.Action
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bg,
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.30f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (status.state == SubmissionState.AWAITING_WALLET || status.state == SubmissionState.SUBMITTED) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = fg,
+                    )
+                }
+                Text(
+                    text = status.message ?: status.state.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = fg,
+                )
+            }
+            status.signature?.let { sig ->
+                Text(
+                    text = "View on Solana Explorer ↗",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = GateColors.Action,
+                    textDecoration = TextDecoration.Underline,
+                    modifier = Modifier.clickable { onOpenExplorer(sig) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GateActionBar(
+    target: GateTarget,
+    invocationSource: GateInvocationSource,
+    state: GateSheetState,
+    signingStatus: GateSigningStatus,
+    onContinueToWebsite: (String) -> Unit,
+    onOpenInApp: (resolvedMint: String?) -> Unit,
+    onContinueToWallet: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val isSigningBusy = signingStatus.state == SubmissionState.AWAITING_WALLET ||
+        signingStatus.state == SubmissionState.SUBMITTED
+    val isConfirmed = signingStatus.state == SubmissionState.CONFIRMED
+
+    val httpOriginalUrl = target.originalUrl?.takeIf {
+        it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+    }
+
+    val resolvedMint = (state as? GateSheetState.TokenReady)?.review?.mint
+
+    if (isConfirmed) {
+        Button(
+            onClick = onDismiss,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = GateColors.Positive),
+        ) {
+            Text("Done", color = Color.White, maxLines = 1)
+        }
+        return
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when {
+            // LINK_CLICK -> Cancel + Continue to website (always available for valid http(s) links)
+            invocationSource == GateInvocationSource.LINK_CLICK && httpOriginalUrl != null -> {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, GateColors.BorderStrong),
+                ) {
+                    Text("Cancel", color = GateColors.PrimaryText, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = { onContinueToWebsite(httpOriginalUrl) },
+                    modifier = Modifier.weight(1.45f),
+                    colors = ButtonDefaults.buttonColors(containerColor = GateColors.Action),
+                ) {
+                    Text("Continue to website", color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }
+
+            // SOLANA_URI or RawTransactionReview -> Cancel + Continue to wallet
+            target is GateTarget.SolanaPayRequest || target is GateTarget.RawTransactionReview -> {
+                val canSign = state is GateSheetState.SolanaPayReady ||
+                    (state is GateSheetState.RawTxReady && !state.preview.exceedsPacketLimit)
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !isSigningBusy,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, GateColors.BorderStrong),
+                ) {
+                    Text("Cancel", color = GateColors.PrimaryText, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = onContinueToWallet,
+                    enabled = canSign && !isSigningBusy,
+                    modifier = Modifier.weight(1.45f),
+                    colors = ButtonDefaults.buttonColors(containerColor = GateColors.Action),
+                ) {
+                    Text(
+                        text = if (signingStatus.state == SubmissionState.FAILED ||
+                            signingStatus.state == SubmissionState.USER_CANCELLED
                         ) {
-                            Text(
-                                text = when (target) {
-                                    is GateTarget.SquadsProposal -> "Review & Sign"
-                                    is GateTarget.TokenInspection -> "Open in Gatolana"
-                                    is GateTarget.SolanaPayRequest -> "Review Request"
-                                    is GateTarget.Unsupported -> "Open"
-                                },
-                                color = Color.White,
-                            )
-                        }
-                    }
+                            "Retry wallet"
+                        } else {
+                            "Continue to wallet"
+                        },
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+
+            // Squads Proposal -> Cancel + Review & sign
+            target is GateTarget.SquadsProposal -> {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, GateColors.BorderStrong),
+                ) {
+                    Text("Cancel", color = GateColors.PrimaryText, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = { onOpenInApp(null) },
+                    modifier = Modifier.weight(1.45f),
+                    colors = ButtonDefaults.buttonColors(containerColor = GateColors.Action),
+                ) {
+                    Text("Review & sign", color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }
+
+            // PROCESS_TEXT / SHARE_SEND / DEEP_LINK token inspection -> Close + Token details
+            target is GateTarget.TokenInspection || target is GateTarget.PoolUrlTarget -> {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, GateColors.BorderStrong),
+                ) {
+                    Text("Close", color = GateColors.PrimaryText, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = { onOpenInApp(resolvedMint) },
+                    modifier = Modifier.weight(1.4f),
+                    colors = ButtonDefaults.buttonColors(containerColor = GateColors.Action),
+                ) {
+                    Text("Token details", color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }
+
+            // Unsupported fallback
+            else -> {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, GateColors.BorderStrong),
+                ) {
+                    Text("Close", color = GateColors.PrimaryText, maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -640,11 +2589,12 @@ private fun GateSheetOverlay(
 @Composable
 private fun ClusterTag(cluster: SolanaCluster) {
     val label = if (cluster == SolanaCluster.DEVNET) "DEVNET" else "MAINNET"
-    val bg = if (cluster == SolanaCluster.DEVNET) Color(0xFFFEF3C7) else Color(0xFFDBEAFE)
+    val bg = if (cluster == SolanaCluster.DEVNET) GateColors.WarningSoft else GateColors.ActionSoft
     val fg = if (cluster == SolanaCluster.DEVNET) GateColors.Warning else GateColors.Action
     Surface(
         shape = RoundedCornerShape(999.dp),
         color = bg,
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.25f)),
     ) {
         Text(
             text = label,
@@ -652,6 +2602,9 @@ private fun ClusterTag(cluster: SolanaCluster) {
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             color = fg,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
         )
     }
 }
@@ -661,6 +2614,7 @@ private fun GateMetricRow(
     label: String,
     value: String,
     valueColor: Color = GateColors.PrimaryText,
+    mono: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -671,14 +2625,61 @@ private fun GateMetricRow(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = GateColors.SecondaryText,
+            modifier = Modifier.padding(end = 10.dp),
         )
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall,
+            fontFamily = if (mono) FontFamily.Monospace else FontFamily.SansSerif,
             fontWeight = FontWeight.Medium,
             color = valueColor,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+private fun truncateShort(address: String, prefix: Int = 6, suffix: Int = 4): String {
+    val trimmed = address.trim()
+    if (trimmed.length <= prefix + suffix + 3) return trimmed
+    return "${trimmed.take(prefix)}…${trimmed.takeLast(suffix)}"
+}
+
+private fun formatUsdPrice(value: Double): String {
+    val absVal = abs(value)
+    return when {
+        absVal >= 1_000.0 -> String.format(Locale.US, "$%,.2f", value)
+        absVal >= 1.0 -> String.format(Locale.US, "$%.2f", value)
+        absVal >= 0.01 -> String.format(Locale.US, "$%.4f", value)
+        absVal >= 0.0001 -> String.format(Locale.US, "$%.6f", value)
+        else -> String.format(Locale.US, "$%.8f", value)
+    }
+}
+
+private fun formatCompactUsd(value: Double): String {
+    val absVal = abs(value)
+    return when {
+        absVal >= 1_000_000_000.0 -> String.format(Locale.US, "$%.2fB", value / 1_000_000_000.0)
+        absVal >= 1_000_000.0 -> String.format(Locale.US, "$%.2fM", value / 1_000_000.0)
+        absVal >= 1_000.0 -> String.format(Locale.US, "$%.1fK", value / 1_000.0)
+        else -> String.format(Locale.US, "$%.0f", value)
+    }
+}
+
+private fun formatFeePercent(bps: Int): String {
+    val pct = bps / 100.0
+    return if (bps % 100 == 0) {
+        String.format(Locale.US, "%.0f%%", pct)
+    } else {
+        String.format(Locale.US, "%.2f%%", pct)
+    }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String): Boolean {
+    return runCatching {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return false
+        manager.setPrimaryClip(ClipData.newPlainText(label, text))
+        true
+    }.getOrDefault(false)
 }

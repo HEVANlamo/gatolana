@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   worker-and-secret-scan:
-    name: Worker Tests & Repo Secret Scan
+    name: Worker Tests, UI Copy & Repo Secret Scan
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -50,6 +50,9 @@ jobs:
       - name: Scan repository for leaked secrets
         run: node scripts/verify-apk-no-secrets.mjs --repo-only
 
+      - name: Audit Android UI copy for forbidden terms
+        run: node scripts/verify-ui-no-ai-copy.mjs
+
   android-build-test-and-apk:
     name: Android Unit Tests, APK Build & Secret Scan
     runs-on: ubuntu-latest
@@ -63,10 +66,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Node.js 22 (for APK secret scanner)
+      - name: Setup Node.js 22 (for APK secret & UI copy scanners)
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Audit Android UI copy for forbidden terms
+        run: node scripts/verify-ui-no-ai-copy.mjs
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

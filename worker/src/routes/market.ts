@@ -7,33 +7,49 @@
  * Endpoints (relative to `/v1/market`):
  *   - GET /tokens?mints=<csv>&detailed=<true|1>  (API Contract 3.6, max 30 mints)
  *   - GET /token/:mint                           (Single-token enriched market quality)
+ *   - GET /resolve-pool?dex=...&pool=... | ?url= (DexScreener / GeckoTerminal pool -> base mint + market quality + permissions)
  *   - GET /pools/search?query=<term>             (Solana pool search)
  *   - GET /pools/:pool/ohlcv                     (24h hourly OHLCV candles)
  *   - GET /pools/:pool/trades                    (Recent pool trades)
  */
 
 import { Hono } from 'hono';
+import { PublicKey } from '@solana/web3.js';
 import {
   DEFAULT_COINGECKO_ATTRIBUTION,
+  PRICE_UNAVAILABLE_MESSAGE,
   type ApiErrorResponse,
   type MarketQualityInfo,
   type MarketTokensResponse,
+  type PermissionItem,
+  type SolanaCluster,
   type WorkerEnv,
 } from '../types';
 import { type CacheableEnv } from '../services/cache';
 import {
   createMarketDataProvider,
+  isValidSolanaAddress,
+  parsePoolUrl,
   toContractMarketQuality,
   type EnrichedMarketQualityInfo,
   type MarketDataProvider,
+  type SupportedPoolDex,
 } from '../services/marketDataProvider';
+import {
+  DEFAULT_DEVNET_RPC,
+  DEFAULT_MAINNET_RPC,
+  Web3SolanaRpcAdapter,
+  inspectTokenMintAccount,
+  type SolanaRpcAdapter,
+} from './review';
 
-const BASE58_PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const MAX_MINTS_PER_REQUEST = 30;
 const MAX_SEARCH_QUERY_LEN = 100;
+const RPC_MINT_INSPECT_TIMEOUT_MS = 4500;
 
 export interface MarketRouteDependencies {
   createProvider?: (env: WorkerEnv & CacheableEnv) => MarketDataProvider;
+  createRpc?: (env: WorkerEnv & CacheableEnv, cluster: SolanaCluster) => SolanaRpcAdapter | null;
 }
 
 function errorResponse(
@@ -53,10 +69,6 @@ function errorResponse(
   };
 }
 
-function isValidSolanaAddress(value: string): boolean {
-  return BASE58_PUBKEY_RE.test(value);
-}
-
 function isTruthyQuery(value: string | undefined): boolean {
   if (!value) {
     return false;
@@ -65,12 +77,76 @@ function isTruthyQuery(value: string | undefined): boolean {
   return normalized === '1' || normalized === 'true';
 }
 
+function defaultCreateRpc(
+  env: WorkerEnv & CacheableEnv,
+  cluster: SolanaCluster
+): SolanaRpcAdapter {
+  const rpcUrl =
+    cluster === 'devnet'
+      ? env.SOLANA_DEVNET_RPC_URL?.trim() || DEFAULT_DEVNET_RPC
+      : env.SOLANA_MAINNET_RPC_URL?.trim() || DEFAULT_MAINNET_RPC;
+  return new Web3SolanaRpcAdapter(rpcUrl);
+}
+
+async function inspectMintPermissionsSafe(
+  rpc: SolanaRpcAdapter | null,
+  mint: string,
+  timeoutMs = RPC_MINT_INSPECT_TIMEOUT_MS
+): Promise<{
+  decimals: number | null;
+  tokenProgram: 'spl-token' | 'token-2022' | 'unknown';
+  existingTokenPermissions: PermissionItem[];
+  warnings: string[];
+}> {
+  if (!rpc) {
+    return {
+      decimals: null,
+      tokenProgram: 'unknown',
+      existingTokenPermissions: [],
+      warnings: [],
+    };
+  }
+
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const mintPubkey = new PublicKey(mint);
+    const accountInfo = await Promise.race([
+      rpc.getAccountInfo(mintPubkey),
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(
+          () => reject(new Error('Solana RPC mint permission lookup timed out')),
+          timeoutMs
+        );
+      }),
+    ]);
+    const inspected = inspectTokenMintAccount(mintPubkey, accountInfo);
+    return {
+      decimals: inspected.decimals,
+      tokenProgram: inspected.tokenProgram,
+      existingTokenPermissions: inspected.existingTokenPermissions,
+      warnings: inspected.warnings,
+    };
+  } catch {
+    return {
+      decimals: null,
+      tokenProgram: 'unknown',
+      existingTokenPermissions: [],
+      warnings: ['On-chain mint permission lookup temporarily unavailable via RPC.'],
+    };
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
+  }
+}
+
 export function createMarketRoutes(
   deps: MarketRouteDependencies = {}
 ): Hono<{ Bindings: WorkerEnv & CacheableEnv }> {
   const router = new Hono<{ Bindings: WorkerEnv & CacheableEnv }>();
   const resolveProvider =
     deps.createProvider ?? ((env: WorkerEnv & CacheableEnv) => createMarketDataProvider(env));
+  const resolveRpc = deps.createRpc ?? defaultCreateRpc;
 
   /**
    * GET /v1/market/tokens?mints=mint1,mint2[&detailed=true]
@@ -217,6 +293,193 @@ export function createMarketRoutes(
         errorResponse(
           'MARKET_DATA_UNAVAILABLE',
           'Market data service encountered an unexpected error.',
+          true
+        ),
+        503
+      );
+    }
+  });
+
+  /**
+   * GET /v1/market/resolve-pool?dex=dexscreener|geckoterminal&pool=<address>
+   * GET /v1/market/resolve-pool?url=<encoded_dexscreener_or_geckoterminal_url>
+   */
+  router.get('/resolve-pool', async (c) => {
+    const rawUrl = (c.req.query('url') ?? '').trim();
+    const rawPool = (c.req.query('pool') ?? '').trim();
+    const rawDex = (c.req.query('dex') ?? '').trim().toLowerCase();
+    const rawCluster = (c.req.query('cluster') ?? '').trim().toLowerCase();
+    const detailed = isTruthyQuery(c.req.query('detailed'));
+
+    let cluster: SolanaCluster = 'mainnet-beta';
+    if (rawCluster.length > 0) {
+      if (rawCluster === 'mainnet-beta' || rawCluster === 'devnet') {
+        cluster = rawCluster;
+      } else {
+        return c.json(
+          errorResponse(
+            'INVALID_REQUEST',
+            `Unsupported cluster '${rawCluster}'. Expected 'mainnet-beta' or 'devnet'.`,
+            false,
+            { field: 'cluster' }
+          ),
+          400
+        );
+      }
+    }
+
+    let dex: SupportedPoolDex;
+    let poolAddress: string;
+
+    if (rawUrl.length > 0) {
+      const parsed = parsePoolUrl(rawUrl);
+      if (!parsed) {
+        return c.json(
+          errorResponse(
+            'INVALID_REQUEST',
+            "Query parameter 'url' must be a valid https://dexscreener.com/solana/<pair> or https://geckoterminal.com/solana/pools/<pool> URL.",
+            false,
+            { field: 'url' }
+          ),
+          400
+        );
+      }
+      if (rawDex.length > 0 && rawDex !== parsed.dex) {
+        return c.json(
+          errorResponse(
+            'INVALID_REQUEST',
+            `Query parameter 'dex=${rawDex}' conflicts with parsed URL host '${parsed.dex}'.`,
+            false,
+            { field: 'dex' }
+          ),
+          400
+        );
+      }
+      dex = parsed.dex;
+      poolAddress = parsed.poolAddress;
+    } else if (rawPool.length > 0) {
+      if (!isValidSolanaAddress(rawPool)) {
+        return c.json(
+          errorResponse(
+            'INVALID_REQUEST',
+            "Query parameter 'pool' must be a valid Base58 Solana public key.",
+            false,
+            { field: 'pool' }
+          ),
+          400
+        );
+      }
+      if (rawDex.length > 0 && rawDex !== 'dexscreener' && rawDex !== 'geckoterminal') {
+        return c.json(
+          errorResponse(
+            'INVALID_REQUEST',
+            "Query parameter 'dex' must be either 'dexscreener' or 'geckoterminal'.",
+            false,
+            { field: 'dex' }
+          ),
+          400
+        );
+      }
+      dex = (rawDex || 'geckoterminal') as SupportedPoolDex;
+      poolAddress = rawPool;
+    } else {
+      return c.json(
+        errorResponse(
+          'INVALID_REQUEST',
+          "Provide either '?url=<encoded_pool_url>' or '?dex=dexscreener|geckoterminal&pool=<address>'.",
+          false,
+          { field: 'pool' }
+        ),
+        400
+      );
+    }
+
+    try {
+      const env = c.env ?? {};
+      const provider = resolveProvider(env);
+      const resolved = await provider.resolvePoolToToken({
+        dex,
+        poolAddress,
+        includePoolDetails: detailed,
+        includeHolderAnalytics: provider.tier === 'pro',
+      });
+
+      if (!resolved.found || !resolved.mint || !resolved.marketQuality || !resolved.token) {
+        if (resolved.degraded) {
+          c.header('Cache-Control', 'no-store');
+          return c.json(
+            errorResponse(
+              'MARKET_DATA_UNAVAILABLE',
+              resolved.warnings[0] ?? 'Pool resolution service is temporarily unavailable.',
+              true,
+              { dex, pool: poolAddress }
+            ),
+            503
+          );
+        }
+        return c.json(
+          errorResponse(
+            'NOT_FOUND',
+            `Solana pool ${poolAddress} was not found on ${dex}.`,
+            false,
+            { dex, pool: poolAddress }
+          ),
+          404
+        );
+      }
+
+      const rpc = resolveRpc(env, cluster);
+      const inspected = await inspectMintPermissionsSafe(rpc, resolved.mint);
+      const warnings = [...inspected.warnings, ...resolved.warnings];
+
+      if (resolved.marketQuality.referencePriceUsd === null) {
+        warnings.push(PRICE_UNAVAILABLE_MESSAGE);
+      }
+      if (
+        resolved.marketQuality.largestPoolLiquidityUsd !== null &&
+        resolved.marketQuality.largestPoolLiquidityUsd < 10_000
+      ) {
+        warnings.push(
+          `Low pool liquidity ($${resolved.marketQuality.largestPoolLiquidityUsd.toFixed(0)} USD).`
+        );
+      }
+      if (resolved.marketQuality.poolAgeDays !== null && resolved.marketQuality.poolAgeDays < 7) {
+        warnings.push(
+          `Newly created pool (${resolved.marketQuality.poolAgeDays.toFixed(1)} days old).`
+        );
+      }
+
+      c.header('Cache-Control', resolved.degraded ? 'no-store' : 'public, max-age=30');
+      return c.json({
+        ok: true as const,
+        dex: resolved.dex,
+        poolAddress: resolved.poolAddress,
+        resolvedBy: resolved.resolvedBy,
+        cached: resolved.cached,
+        mint: resolved.mint,
+        symbol: resolved.symbol,
+        name: resolved.name,
+        quoteMint: resolved.quoteMint,
+        quoteSymbol: resolved.quoteSymbol,
+        poolName: resolved.poolName,
+        cluster,
+        tier: resolved.tier,
+        decimals: inspected.decimals,
+        tokenProgram: inspected.tokenProgram,
+        existingTokenPermissions: inspected.existingTokenPermissions,
+        marketQuality: {
+          ...resolved.marketQuality,
+          attribution: { ...DEFAULT_COINGECKO_ATTRIBUTION },
+        },
+        token: resolved.token,
+        warnings: Array.from(new Set(warnings)),
+        attribution: { ...DEFAULT_COINGECKO_ATTRIBUTION },
+      });
+    } catch {
+      return c.json(
+        errorResponse(
+          'MARKET_DATA_UNAVAILABLE',
+          'Pool resolution encountered an unexpected error.',
           true
         ),
         503

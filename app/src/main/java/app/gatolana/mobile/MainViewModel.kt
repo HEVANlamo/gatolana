@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 
 data class WalletUiState(
     val address: String? = null,
+    val walletName: String? = null,
     val isLoading: Boolean = false,
     val message: String? = null,
 )
@@ -31,11 +32,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val dialogs = SeekerConnectDialogState()
 
-    // Replace with your app's own domain and host a Digital Asset Links file there so
-    // wallets can verify your app identity: https://docs.solanamobile.com/android-native/using_mobile_wallet_adapter
     private val seekerConnect = SeekerConnect(
         SeekerConnectConfig(
-            identity = DappIdentity("Gatolana", BuildConfig.DAPP_IDENTITY_URI, "favicon.png"),
+            identity = DappIdentity("Gatolana", BuildConfig.DAPP_IDENTITY_URI, "/favicon.png"),
             chain = "solana:devnet",
         ),
         MwaSeekerLink(application),
@@ -48,13 +47,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         seekerConnect.authorization
-            .onEach { authorization -> _uiState.update { it.copy(address = authorization?.accounts?.first()?.address) } }
+            .onEach { authorization ->
+                val account = authorization?.accounts?.firstOrNull()
+                _uiState.update {
+                    it.copy(
+                        address = account?.address,
+                        walletName = account?.label,
+                    )
+                }
+            }
             .launchIn(viewModelScope)
         viewModelScope.launch { seekerConnect.restore() }
     }
 
     fun connect(host: ComponentActivity) = host.lifecycleScope.launch {
         perform { seekerConnect.connect(host); null }
+    }
+
+    fun switchWallet(host: ComponentActivity) = host.lifecycleScope.launch {
+        perform {
+            runCatching { seekerConnect.disconnect() }
+            seekerConnect.connect(host)
+            null
+        }
     }
 
     fun signMessage(host: ComponentActivity, message: String) = host.lifecycleScope.launch {

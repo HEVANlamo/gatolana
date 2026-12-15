@@ -18,7 +18,14 @@ import app.gatolana.mobile.data.SolanaRpcClient
 import app.gatolana.mobile.data.SubmissionState
 import app.gatolana.mobile.data.TransactionCategory
 import app.gatolana.mobile.data.VoteAction
+import app.gatolana.mobile.solana.wire.DecodedLegacyTransaction
+import app.gatolana.mobile.solana.wire.DecodedV0Transaction
+import app.gatolana.mobile.solana.wire.DecodedWireEnvelope
+import app.gatolana.mobile.solana.wire.LegacyMessageDecoder
+import app.gatolana.mobile.solana.wire.VersionedMessageDecoder
+import com.funkatronics.encoders.Base58
 import java.math.BigDecimal
+import java.math.BigInteger
 import java.math.RoundingMode
 
 data class VerificationDiscrepancy(
@@ -44,6 +51,14 @@ sealed interface VerificationGateResult {
 data class LocalReconstructionResult(
     val review: NormalizedReviewModel,
     val discrepanciesWithWorker: List<VerificationDiscrepancy> = emptyList(),
+)
+
+data class ReconstructedWireTransaction(
+    val review: NormalizedReviewModel,
+    val envelope: DecodedWireEnvelope,
+    val decodedWireTx: LocalSolanaPrimitives.DecodedWireTransaction,
+    val resolvedAccountKeys: List<String>,
+    val requiredSigners: List<String>,
 )
 
 /**
@@ -77,6 +92,10 @@ class IndependentVerificationGate(
 ) {
 
     companion object {
+        const val ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        const val MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+        const val MEMO_V1_PROGRAM_ID = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"
+
         fun shouldCombineApproveAndExecute(
             lifecycle: ProposalLifecycleModel,
             serializedTxByteLength: Int? = null,
@@ -99,6 +118,112 @@ class IndependentVerificationGate(
                 .stripTrailingZeros()
                 .let { if (it.scale() < 0) it.setScale(0) else it }
                 .toPlainString()
+        }
+
+        fun deriveAssociatedTokenAddress(
+            owner: String,
+            mint: String,
+            tokenProgramId: String = LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID,
+        ): String = LocalSolanaPrimitives.findProgramAddress(
+            seeds = listOf(
+                LocalSolanaPrimitives.decodePubkey32(owner),
+                LocalSolanaPrimitives.decodePubkey32(tokenProgramId),
+                LocalSolanaPrimitives.decodePubkey32(mint),
+            ),
+            programIdBase58 = ASSOCIATED_TOKEN_PROGRAM_ID,
+        ).first
+
+        fun calculateTransferFee(
+            rawAmount: ULong,
+            feeBps: Int,
+            maximumFeeRaw: ULong,
+        ): ULong {
+            if (feeBps <= 0 || rawAmount == 0UL) return 0UL
+            val amountBig = BigInteger(rawAmount.toString())
+            val bpsBig = BigInteger.valueOf(feeBps.toLong())
+            val basisPoints = BigInteger.valueOf(10_000L)
+            val numerator = amountBig.multiply(bpsBig)
+            val ceilFee = numerator.add(basisPoints.subtract(BigInteger.ONE)).divide(basisPoints)
+            val maxBig = BigInteger(maximumFeeRaw.toString())
+            val effective = if (ceilFee > maxBig) maxBig else ceilFee
+            return effective.toString().toULong()
+        }
+
+        /**
+         * Decodes an arbitrary Solana Legacy or Versioned v0 wire transaction via
+         * [LegacyMessageDecoder] / [VersionedMessageDecoder].
+         */
+        fun decodeWireEnvelope(txBytes: ByteArray): DecodedWireEnvelope {
+            require(txBytes.isNotEmpty()) { "Empty wire transaction" }
+            val (sigCount, afterSigCount) = LocalSolanaPrimitives.decodeCompactU16(txBytes, 0)
+            val msgOffset = afterSigCount + (sigCount * 64)
+            require(msgOffset < txBytes.size) { "Truncated wire transaction message" }
+            val prefix = txBytes[msgOffset].toInt() and 0xFF
+            return if ((prefix and 0x80) != 0) {
+                DecodedWireEnvelope.VersionedV0(VersionedMessageDecoder.decodeTransaction(txBytes))
+            } else {
+                DecodedWireEnvelope.Legacy(LegacyMessageDecoder.decodeTransaction(txBytes))
+            }
+        }
+
+        fun toDecodedWireTransaction(
+            envelope: DecodedWireEnvelope,
+            byteLength: Int,
+        ): LocalSolanaPrimitives.DecodedWireTransaction = when (envelope) {
+            is DecodedWireEnvelope.Legacy -> {
+                val tx: DecodedLegacyTransaction = envelope.transaction
+                val msg = tx.message
+                LocalSolanaPrimitives.DecodedWireTransaction(
+                    isVersionedV0 = false,
+                    signatureCount = tx.signatures.size,
+                    messageOffset = tx.messageOffset,
+                    numRequiredSignatures = msg.header.numRequiredSignatures,
+                    numReadonlySignedAccounts = msg.header.numReadonlySignedAccounts,
+                    numReadonlyUnsignedAccounts = msg.header.numReadonlyUnsignedAccounts,
+                    staticAccountKeys = msg.accountKeys,
+                    recentBlockhash = msg.recentBlockhash,
+                    instructions = msg.instructions.map { ix ->
+                        LocalSolanaPrimitives.DecodedWireInstruction(
+                            programIdIndex = ix.programIdIndex,
+                            programId = msg.accountKeys.getOrNull(ix.programIdIndex),
+                            accountIndexes = ix.accountKeyIndexes,
+                            data = ix.data,
+                        )
+                    },
+                    addressTableLookups = emptyList(),
+                    byteLength = byteLength,
+                )
+            }
+            is DecodedWireEnvelope.VersionedV0 -> {
+                val tx: DecodedV0Transaction = envelope.transaction
+                val msg = tx.message
+                LocalSolanaPrimitives.DecodedWireTransaction(
+                    isVersionedV0 = true,
+                    signatureCount = tx.signatures.size,
+                    messageOffset = tx.messageOffset,
+                    numRequiredSignatures = msg.header.numRequiredSignatures,
+                    numReadonlySignedAccounts = msg.header.numReadonlySignedAccounts,
+                    numReadonlyUnsignedAccounts = msg.header.numReadonlyUnsignedAccounts,
+                    staticAccountKeys = msg.staticAccountKeys,
+                    recentBlockhash = msg.recentBlockhash,
+                    instructions = msg.compiledInstructions.map { ix ->
+                        LocalSolanaPrimitives.DecodedWireInstruction(
+                            programIdIndex = ix.programIdIndex,
+                            programId = msg.staticAccountKeys.getOrNull(ix.programIdIndex),
+                            accountIndexes = ix.accountKeyIndexes,
+                            data = ix.data,
+                        )
+                    },
+                    addressTableLookups = msg.addressTableLookups.map { alt ->
+                        LocalSolanaPrimitives.DecodedWireAltLookup(
+                            accountKey = alt.accountKey,
+                            writableIndexes = alt.writableIndexes,
+                            readonlyIndexes = alt.readonlyIndexes,
+                        )
+                    },
+                    byteLength = byteLength,
+                )
+            }
         }
     }
 
@@ -568,6 +693,953 @@ class IndependentVerificationGate(
             )
         }
         return discrepancies
+    }
+
+    /**
+     * Reconstructs a locally verified [NormalizedReviewModel] directly from raw Solana
+     * wire transaction bytes (Legacy or Versioned v0) using [LegacyMessageDecoder] and
+     * [VersionedMessageDecoder], resolving Address Lookup Tables and mint permissions via RPC.
+     */
+    suspend fun reconstructWireTransaction(
+        cluster: SolanaCluster,
+        unsignedTxBytes: ByteArray,
+        signerWallet: String? = null,
+        marketQualityByMint: Map<String, MarketQualityInfo> = emptyMap(),
+    ): ReconstructedWireTransaction {
+        val envelope = decodeWireEnvelope(unsignedTxBytes)
+        val decodedWire = toDecodedWireTransaction(envelope, unsignedTxBytes.size)
+        val resolvedKeys = ArrayList<String>(decodedWire.staticAccountKeys)
+
+        if (envelope is DecodedWireEnvelope.VersionedV0) {
+            val v0Msg = envelope.transaction.message
+            if (v0Msg.addressTableLookups.isNotEmpty()) {
+                val altAddresses = v0Msg.addressTableLookups.map { it.accountKey }
+                val altAccounts = rpcClient.getMultipleAccounts(cluster, altAddresses)
+                val tablesByKey = LinkedHashMap<String, List<String>>()
+                v0Msg.addressTableLookups.forEachIndexed { idx, lookup ->
+                    val altData = altAccounts.getOrNull(idx)?.data
+                        ?: throw IllegalStateException("ALT account ${lookup.accountKey} not found on $cluster")
+                    tablesByKey[lookup.accountKey] =
+                        VersionedMessageDecoder.parseAddressLookupTableAccount(altData)
+                }
+                val resolvedV0 = VersionedMessageDecoder.resolveAccountKeys(v0Msg, tablesByKey)
+                resolvedKeys.clear()
+                resolvedKeys.addAll(resolvedV0.allAccountKeys)
+            }
+        }
+
+        val requiredSigners = decodedWire.staticAccountKeys.take(decodedWire.numRequiredSignatures)
+        val feePayer = decodedWire.staticAccountKeys.firstOrNull().orEmpty()
+        val effectiveActor = signerWallet ?: feePayer
+
+        val assetChanges = ArrayList<AssetChangeItem>()
+        val permissionChanges = ArrayList<PermissionItem>()
+        val programIds = LinkedHashSet<String>()
+        val mintsToInspect = LinkedHashSet<String>()
+        val warnings = ArrayList<String>()
+
+        for (ix in decodedWire.instructions) {
+            val programId = resolvedKeys.getOrNull(ix.programIdIndex) ?: ix.programId ?: "UnknownProgram"
+            programIds.add(programId)
+            val ixAccounts = ix.accountIndexes.mapNotNull { resolvedKeys.getOrNull(it) }
+
+            when (programId) {
+                LocalSolanaPrimitives.SYSTEM_PROGRAM_ID -> {
+                    if (ix.data.size >= 4) {
+                        val sysTag = LocalSolanaPrimitives.readU32Le(ix.data, 0)
+                        when (sysTag) {
+                            // SystemInstruction::Transfer = 2
+                            2u -> if (ix.data.size >= 12) {
+                                val lamports = LocalSolanaPrimitives.readU64Le(ix.data, 4)
+                                val from = ixAccounts.getOrNull(0)
+                                val to = ixAccounts.getOrNull(1)
+                                val solAmountUi = formatUnits(lamports, 9)
+                                val solMarket = marketQualityByMint[LocalSolanaPrimitives.WRAPPED_SOL_MINT]
+                                val usdValue = solMarket?.referencePriceUsd?.let { price ->
+                                    BigDecimal(solAmountUi).multiply(BigDecimal.valueOf(price))
+                                        .setScale(4, RoundingMode.HALF_UP).toDouble()
+                                }
+                                val direction = if (effectiveActor.isNotBlank() && to == effectiveActor && from != effectiveActor) {
+                                    AssetChangeDirection.INCOMING
+                                } else {
+                                    AssetChangeDirection.OUTGOING
+                                }
+                                assetChanges.add(
+                                    AssetChangeItem(
+                                        mint = LocalSolanaPrimitives.WRAPPED_SOL_MINT,
+                                        symbol = "SOL",
+                                        decimals = 9,
+                                        direction = direction,
+                                        sourceAccount = from,
+                                        destinationAccount = to,
+                                        requestedAmountUi = solAmountUi,
+                                        referenceUsdValue = usdValue,
+                                        isDevnetDemoAsset = cluster == SolanaCluster.DEVNET,
+                                        marketReferenceCluster = if (solMarket != null) SolanaCluster.MAINNET_BETA else null,
+                                        priceUnavailableReason = if (usdValue == null) GatolanaContract.PRICE_UNAVAILABLE_MESSAGE else null,
+                                    ),
+                                )
+                            }
+                            // SystemInstruction::Assign = 1 / AssignWithSeed = 10
+                            1u, 10u -> {
+                                val assignedOwner = if (sysTag == 1u && ix.data.size >= 36) {
+                                    Base58.encodeToString(ix.data.copyOfRange(4, 36))
+                                } else {
+                                    null
+                                }
+                                permissionChanges.add(
+                                    PermissionItem(
+                                        scope = PermissionScope.PROPOSAL_CHANGE,
+                                        kind = "ACCOUNT_ASSIGN",
+                                        severity = RiskSeverity.CRITICAL,
+                                        title = "Reassigns account owner program",
+                                        detail = "Assigns account ${ixAccounts.getOrNull(0) ?: "unknown"} to program ${assignedOwner ?: "external program"}.",
+                                        authorityAddress = assignedOwner,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID,
+                LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> {
+                    val tag = ix.data.firstOrNull()?.toInt()?.and(0xFF)
+                    when (tag) {
+                        // Transfer (3): u8 tag + u64 amount; accounts: [source, dest, owner]
+                        3 -> if (ix.data.size >= 9) {
+                            val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
+                            assetChanges.add(
+                                AssetChangeItem(
+                                    mint = "unknown-spl-mint",
+                                    symbol = "TOKEN",
+                                    decimals = 0,
+                                    direction = AssetChangeDirection.OUTGOING,
+                                    sourceAccount = ixAccounts.getOrNull(0),
+                                    destinationAccount = ixAccounts.getOrNull(1),
+                                    requestedAmountUi = raw.toString(),
+                                    isDevnetDemoAsset = cluster == SolanaCluster.DEVNET,
+                                    priceUnavailableReason = GatolanaContract.PRICE_UNAVAILABLE_MESSAGE,
+                                ),
+                            )
+                        }
+                        // TransferChecked (12): u8 tag + u64 amount + u8 decimals; accounts: [source, mint, dest, owner]
+                        12 -> if (ix.data.size >= 10) {
+                            val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
+                            val decimals = ix.data[9].toInt() and 0xFF
+                            val mint = ixAccounts.getOrNull(1) ?: "unknown-mint"
+                            mintsToInspect.add(mint)
+                            val uiAmount = formatUnits(raw, decimals)
+                            val market = marketQualityByMint[mint]
+                            val usdValue = market?.referencePriceUsd?.let { price ->
+                                BigDecimal(uiAmount).multiply(BigDecimal.valueOf(price))
+                                    .setScale(4, RoundingMode.HALF_UP).toDouble()
+                            }
+                            assetChanges.add(
+                                AssetChangeItem(
+                                    mint = mint,
+                                    symbol = market?.symbol,
+                                    decimals = decimals,
+                                    direction = AssetChangeDirection.OUTGOING,
+                                    sourceAccount = ixAccounts.getOrNull(0),
+                                    destinationAccount = ixAccounts.getOrNull(2),
+                                    requestedAmountUi = uiAmount,
+                                    referenceUsdValue = usdValue,
+                                    isDevnetDemoAsset = cluster == SolanaCluster.DEVNET,
+                                    marketReferenceCluster = if (market != null) SolanaCluster.MAINNET_BETA else null,
+                                    priceUnavailableReason = if (usdValue == null) GatolanaContract.PRICE_UNAVAILABLE_MESSAGE else null,
+                                ),
+                            )
+                        }
+                        // Token-2022 TransferFeeExtension (26) -> TransferCheckedWithFee (1)
+                        26 -> if (programId == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID &&
+                            ix.data.size >= 19 &&
+                            (ix.data[1].toInt() and 0xFF) == 1
+                        ) {
+                            val raw = LocalSolanaPrimitives.readU64Le(ix.data, 2)
+                            val decimals = ix.data[10].toInt() and 0xFF
+                            val mint = ixAccounts.getOrNull(1) ?: "unknown-mint"
+                            mintsToInspect.add(mint)
+                            val uiAmount = formatUnits(raw, decimals)
+                            val market = marketQualityByMint[mint]
+                            val usdValue = market?.referencePriceUsd?.let { price ->
+                                BigDecimal(uiAmount).multiply(BigDecimal.valueOf(price))
+                                    .setScale(4, RoundingMode.HALF_UP).toDouble()
+                            }
+                            assetChanges.add(
+                                AssetChangeItem(
+                                    mint = mint,
+                                    symbol = market?.symbol,
+                                    decimals = decimals,
+                                    direction = AssetChangeDirection.OUTGOING,
+                                    sourceAccount = ixAccounts.getOrNull(0),
+                                    destinationAccount = ixAccounts.getOrNull(2),
+                                    requestedAmountUi = uiAmount,
+                                    referenceUsdValue = usdValue,
+                                    isDevnetDemoAsset = cluster == SolanaCluster.DEVNET,
+                                    marketReferenceCluster = if (market != null) SolanaCluster.MAINNET_BETA else null,
+                                    priceUnavailableReason = if (usdValue == null) GatolanaContract.PRICE_UNAVAILABLE_MESSAGE else null,
+                                ),
+                            )
+                        }
+                        // Approve (4): u8 tag + u64 amount; accounts: [source, delegate, owner]
+                        4 -> if (ix.data.size >= 9) {
+                            val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
+                            val delegate = ixAccounts.getOrNull(1)
+                            permissionChanges.add(
+                                PermissionItem(
+                                    scope = PermissionScope.PROPOSAL_CHANGE,
+                                    kind = "DELEGATE_APPROVAL",
+                                    severity = RiskSeverity.CRITICAL,
+                                    title = "Grants token delegate approval",
+                                    detail = "Approves delegate ${delegate ?: "unknown"} to spend raw amount $raw from ${ixAccounts.getOrNull(0) ?: "token account"}.",
+                                    authorityAddress = delegate,
+                                ),
+                            )
+                        }
+                        // ApproveChecked (13): u8 tag + u64 amount + u8 decimals; accounts: [source, mint, delegate, owner]
+                        13 -> if (ix.data.size >= 10) {
+                            val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
+                            val decimals = ix.data[9].toInt() and 0xFF
+                            val mint = ixAccounts.getOrNull(1)
+                            val delegate = ixAccounts.getOrNull(2)
+                            if (mint != null) mintsToInspect.add(mint)
+                            permissionChanges.add(
+                                PermissionItem(
+                                    scope = PermissionScope.PROPOSAL_CHANGE,
+                                    kind = "DELEGATE_APPROVAL",
+                                    severity = RiskSeverity.CRITICAL,
+                                    title = "Grants token delegate approval",
+                                    detail = "Approves delegate ${delegate ?: "unknown"} for ${formatUnits(raw, decimals)} tokens.",
+                                    mint = mint,
+                                    authorityAddress = delegate,
+                                ),
+                            )
+                        }
+                        // SetAuthority (6): u8 tag + u8 authorityType + Option<Pubkey> newAuthority
+                        6 -> if (ix.data.size >= 3) {
+                            val authType = ix.data[1].toInt() and 0xFF
+                            val hasNewAuth = ix.data[2].toInt() != 0
+                            val newAuth = if (hasNewAuth && ix.data.size >= 35) {
+                                Base58.encodeToString(ix.data.copyOfRange(3, 35))
+                            } else {
+                                null
+                            }
+                            permissionChanges.add(
+                                PermissionItem(
+                                    scope = PermissionScope.PROPOSAL_CHANGE,
+                                    kind = "SET_AUTHORITY",
+                                    severity = RiskSeverity.CRITICAL,
+                                    title = "Changes account/mint authority (type $authType)",
+                                    detail = if (newAuth != null) "Reassigns authority to $newAuth" else "Revokes authority (set to None)",
+                                    authorityAddress = newAuth,
+                                ),
+                            )
+                        }
+                        // Burn (8) / BurnChecked (15)
+                        8, 15 -> if (ix.data.size >= 9) {
+                            val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
+                            val decimals = if (tag == 15 && ix.data.size >= 10) ix.data[9].toInt() and 0xFF else 0
+                            val mint = ixAccounts.getOrNull(1) ?: "unknown-mint"
+                            if (mint != "unknown-mint") mintsToInspect.add(mint)
+                            assetChanges.add(
+                                AssetChangeItem(
+                                    mint = mint,
+                                    decimals = decimals,
+                                    direction = AssetChangeDirection.BURN,
+                                    sourceAccount = ixAccounts.getOrNull(0),
+                                    requestedAmountUi = formatUnits(raw, decimals),
+                                    isDevnetDemoAsset = cluster == SolanaCluster.DEVNET,
+                                    priceUnavailableReason = GatolanaContract.PRICE_UNAVAILABLE_MESSAGE,
+                                ),
+                            )
+                        }
+                        // CloseAccount (9)
+                        9 -> {
+                            assetChanges.add(
+                                AssetChangeItem(
+                                    mint = "account-close",
+                                    decimals = 0,
+                                    direction = AssetChangeDirection.CLOSE_ACCOUNT,
+                                    sourceAccount = ixAccounts.getOrNull(0),
+                                    destinationAccount = ixAccounts.getOrNull(1),
+                                    requestedAmountUi = "0",
+                                    isDevnetDemoAsset = cluster == SolanaCluster.DEVNET,
+                                    priceUnavailableReason = GatolanaContract.PRICE_UNAVAILABLE_MESSAGE,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val existingPermissions = ArrayList<PermissionItem>()
+        val realMints = mintsToInspect.filter {
+            it != LocalSolanaPrimitives.WRAPPED_SOL_MINT &&
+                runCatching { LocalSolanaPrimitives.decodePubkey32(it) }.isSuccess
+        }
+        if (realMints.isNotEmpty()) {
+            val mintAccounts = runCatching { rpcClient.getMultipleAccounts(cluster, realMints) }.getOrNull()
+            realMints.forEachIndexed { idx, mintAddr ->
+                val info = mintAccounts?.getOrNull(idx)
+                if (info != null && info.data.size >= 82) {
+                    val decodedMint = runCatching { LocalSolanaPrimitives.decodeTokenMint(info.data) }.getOrNull()
+                    if (decodedMint != null) {
+                        existingPermissions.addAll(extractExistingMintPermissions(mintAddr, decodedMint))
+                    }
+                }
+            }
+        }
+
+        if (existingPermissions.any { it.kind == "PERMANENT_DELEGATE" }) {
+            warnings.add("Token-2022 PermanentDelegate extension is active on a referenced mint.")
+        }
+        if (existingPermissions.any { it.kind == "TRANSFER_FEE_CONFIG" }) {
+            warnings.add("Token-2022 TransferFeeConfig charges a transfer fee on this mint.")
+        }
+        if (permissionChanges.isNotEmpty()) {
+            warnings.add("This transaction modifies wallet permissions or grants a token delegate.")
+        }
+
+        val category = classifyCategory(assetChanges, permissionChanges, decodedWire.instructions.size)
+        val headline = buildHeadline(category, assetChanges, permissionChanges)
+        val summary = buildSummary(cluster, assetChanges, permissionChanges, existingPermissions)
+
+        val review = NormalizedReviewModel(
+            cluster = cluster,
+            multisigPda = feePayer.ifBlank { effectiveActor },
+            vaultPda = feePayer.ifBlank { effectiveActor },
+            proposalPda = feePayer.ifBlank { effectiveActor },
+            transactionIndex = "0",
+            category = category,
+            headline = headline,
+            summary = summary,
+            verifiedLocallyOnDevice = true,
+            lifecycle = ProposalLifecycleModel(
+                proposalStatus = ProposalStatus.ACTIVE,
+                executionState = ExecutionState.EXECUTABLE,
+                submissionState = SubmissionState.IDLE,
+                memberPermissions = MemberPermissions(
+                    canInitiate = true,
+                    canVote = true,
+                    canExecute = true,
+                ),
+                isStale = false,
+                hasVoted = false,
+                threshold = 1,
+                approvalsCount = 0,
+                rejectionsCount = 0,
+                cancellationsCount = 0,
+                timeLockSeconds = 0L,
+            ),
+            assetChanges = assetChanges,
+            marketQuality = marketQualityByMint.values.toList(),
+            existingTokenPermissions = existingPermissions,
+            proposalPermissionChanges = permissionChanges,
+            programIds = programIds.toList(),
+            warnings = warnings,
+            isDevnetDemo = false,
+            attribution = CoinGeckoAttribution(),
+        )
+
+        return ReconstructedWireTransaction(
+            review = review,
+            envelope = envelope,
+            decodedWireTx = decodedWire,
+            resolvedAccountKeys = resolvedKeys,
+            requiredSigners = requiredSigners,
+        )
+    }
+
+    /**
+     * Independent verification gate for arbitrary non-Squads wire transactions
+     * (Legacy or Versioned v0, e.g. `gatolana://review-tx`) before MWA signing.
+     */
+    suspend fun verifyRawTransactionBeforeSigning(
+        cluster: SolanaCluster,
+        reviewedModel: NormalizedReviewModel,
+        signerWallet: String,
+        unsignedTxBytes: ByteArray,
+    ): VerificationGateResult {
+        val discrepancies = ArrayList<VerificationDiscrepancy>()
+
+        if (unsignedTxBytes.size > LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "TX_EXCEEDS_1232_BYTES",
+                    message = "Serialized transaction is ${unsignedTxBytes.size} bytes (max ${LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES} bytes).",
+                ),
+            )
+        }
+
+        if (reviewedModel.cluster != cluster) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "CLUSTER_MISMATCH",
+                    message = "Reviewed cluster ${reviewedModel.cluster} does not match signing cluster $cluster.",
+                ),
+            )
+        }
+
+        val reconstructed = try {
+            reconstructWireTransaction(
+                cluster = cluster,
+                unsignedTxBytes = unsignedTxBytes,
+                signerWallet = signerWallet,
+                marketQualityByMint = reviewedModel.marketQuality.associateBy { it.mint },
+            )
+        } catch (e: Exception) {
+            val code = if (e.message?.contains("ALT", ignoreCase = true) == true) {
+                "ALT_RESOLUTION_FAILED"
+            } else {
+                "WIRE_DECODE_FAILED"
+            }
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = code,
+                    message = "Failed to verify wire transaction locally: ${e.message ?: "malformed wire bytes"}",
+                ),
+            )
+            return VerificationGateResult.Refused(discrepancies)
+        }
+
+        if (reconstructed.decodedWireTx.instructions.isEmpty()) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "EMPTY_TRANSACTION",
+                    message = "Wire transaction contains no instructions.",
+                ),
+            )
+        }
+
+        if (signerWallet.isBlank() || signerWallet !in reconstructed.requiredSigners) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "SIGNER_MISMATCH",
+                    message = "Connected wallet $signerWallet is not a required signer in this transaction.",
+                ),
+            )
+        }
+
+        discrepancies.addAll(
+            compareNonSquadsReview(
+                expected = reviewedModel,
+                actualWire = reconstructed.review,
+            ),
+        )
+
+        return if (discrepancies.isEmpty()) {
+            VerificationGateResult.Verified(
+                onChainReview = reconstructed.review,
+                decodedWireTx = reconstructed.decodedWireTx,
+                includesExecute = false,
+            )
+        } else {
+            VerificationGateResult.Refused(discrepancies)
+        }
+    }
+
+    /**
+     * Independent verification gate for locally constructed direct SOL, SPL Token,
+     * and Token-2022 transfer transactions on both Devnet and Mainnet.
+     */
+    suspend fun verifyDirectTransferBeforeSigning(
+        cluster: SolanaCluster,
+        fromWallet: String,
+        recipientAddress: String,
+        expectedRawAmount: ULong,
+        unsignedTxBytes: ByteArray,
+        mintAddress: String? = null,
+        expectedDecimals: Int = 9,
+        expectedTokenProgramId: String? = null,
+        expectedMemo: String? = null,
+        reviewedModel: NormalizedReviewModel? = null,
+    ): VerificationGateResult {
+        val discrepancies = ArrayList<VerificationDiscrepancy>()
+        val isNativeSol = mintAddress.isNullOrBlank() || mintAddress == LocalSolanaPrimitives.WRAPPED_SOL_MINT
+        val cleanMemo = expectedMemo?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (unsignedTxBytes.size > LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "TX_EXCEEDS_1232_BYTES",
+                    message = "Serialized transaction is ${unsignedTxBytes.size} bytes (max ${LocalSolanaPrimitives.MAX_SOLANA_TX_BYTES} bytes).",
+                ),
+            )
+        }
+
+        val envelope = try {
+            decodeWireEnvelope(unsignedTxBytes)
+        } catch (e: Exception) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "WIRE_DECODE_FAILED",
+                    message = "Failed to decode direct transfer transaction: ${e.message}",
+                ),
+            )
+            return VerificationGateResult.Refused(discrepancies)
+        }
+
+        val wire = toDecodedWireTransaction(envelope, unsignedTxBytes.size)
+        if (wire.addressTableLookups.isNotEmpty()) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "UNEXPECTED_ALT_IN_DIRECT_TRANSFER",
+                    message = "Direct transfer transaction must not contain Address Lookup Tables.",
+                ),
+            )
+        }
+
+        if (wire.staticAccountKeys.firstOrNull() != fromWallet) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "FEE_PAYER_MISMATCH",
+                    message = "Fee payer ${wire.staticAccountKeys.firstOrNull()} does not match connected wallet $fromWallet.",
+                ),
+            )
+        }
+
+        val effectiveTokenProgram = if (isNativeSol) {
+            LocalSolanaPrimitives.SYSTEM_PROGRAM_ID
+        } else {
+            expectedTokenProgramId ?: LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID
+        }
+
+        val expectedSenderAta = if (!isNativeSol) {
+            deriveAssociatedTokenAddress(fromWallet, mintAddress, effectiveTokenProgram)
+        } else {
+            null
+        }
+        val expectedRecipientAta = if (!isNativeSol) {
+            deriveAssociatedTokenAddress(recipientAddress, mintAddress, effectiveTokenProgram)
+        } else {
+            null
+        }
+
+        var transferCount = 0
+        var ataCreateCount = 0
+        var memoCount = 0
+
+        for ((idx, ix) in wire.instructions.withIndex()) {
+            val programId = ix.programId
+            val ixAccounts = ix.accountIndexes.map { wire.staticAccountKeys.getOrNull(it) }
+
+            when (programId) {
+                LocalSolanaPrimitives.COMPUTE_BUDGET_PROGRAM_ID -> Unit
+
+                LocalSolanaPrimitives.SYSTEM_PROGRAM_ID -> {
+                    if (!isNativeSol) {
+                        discrepancies.add(
+                            VerificationDiscrepancy(
+                                code = "UNEXPECTED_PROGRAM",
+                                message = "Instruction #$idx targets SystemProgram in a token transfer.",
+                            ),
+                        )
+                    } else {
+                        transferCount++
+                        if (ix.data.size != 12 || LocalSolanaPrimitives.readU32Le(ix.data, 0) != 2u) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "UNEXPECTED_SYSTEM_IX",
+                                    message = "Instruction #$idx is not SystemProgram.transfer.",
+                                ),
+                            )
+                        } else {
+                            val actualLamports = LocalSolanaPrimitives.readU64Le(ix.data, 4)
+                            if (actualLamports != expectedRawAmount) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "AMOUNT_MISMATCH",
+                                        message = "Wire lamports ($actualLamports) != expected ($expectedRawAmount).",
+                                    ),
+                                )
+                            }
+                        }
+                        if (ixAccounts.getOrNull(0) != fromWallet) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "SENDER_MISMATCH",
+                                    message = "Sender ${ixAccounts.getOrNull(0)} != connected wallet $fromWallet.",
+                                ),
+                            )
+                        }
+                        if (ixAccounts.getOrNull(1) != recipientAddress) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "RECIPIENT_MISMATCH",
+                                    message = "Recipient ${ixAccounts.getOrNull(1)} != reviewed recipient $recipientAddress.",
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                ASSOCIATED_TOKEN_PROGRAM_ID -> {
+                    if (isNativeSol) {
+                        discrepancies.add(
+                            VerificationDiscrepancy(
+                                code = "UNEXPECTED_PROGRAM",
+                                message = "Associated Token Program instruction is not allowed in a native SOL transfer.",
+                            ),
+                        )
+                    } else {
+                        ataCreateCount++
+                        val validAtaData = ix.data.isEmpty() ||
+                            (ix.data.size == 1 && (ix.data[0].toInt() == 0 || ix.data[0].toInt() == 1))
+                        if (!validAtaData) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "UNEXPECTED_ATA_IX",
+                                    message = "Associated Token instruction #$idx is not Create/CreateIdempotent.",
+                                ),
+                            )
+                        }
+                        if (ixAccounts.size < 6 ||
+                            ixAccounts[0] != fromWallet ||
+                            ixAccounts[1] != expectedRecipientAta ||
+                            ixAccounts[2] != recipientAddress ||
+                            ixAccounts[3] != mintAddress ||
+                            ixAccounts[4] != LocalSolanaPrimitives.SYSTEM_PROGRAM_ID ||
+                            ixAccounts[5] != effectiveTokenProgram
+                        ) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "ATA_ACCOUNTS_MISMATCH",
+                                    message = "Associated Token account creation targets unexpected accounts.",
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID,
+                LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> {
+                    if (isNativeSol || programId != effectiveTokenProgram) {
+                        discrepancies.add(
+                            VerificationDiscrepancy(
+                                code = "UNEXPECTED_PROGRAM",
+                                message = "Instruction #$idx targets unexpected token program $programId.",
+                            ),
+                        )
+                    } else {
+                        transferCount++
+                        val tag = ix.data.firstOrNull()?.toInt()?.and(0xFF)
+                        val isTransferChecked = tag == 12 && ix.data.size == 10
+                        val isTransferCheckedWithFee = programId == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID &&
+                            tag == 26 &&
+                            ix.data.size == 19 &&
+                            (ix.data[1].toInt() and 0xFF) == 1
+
+                        if (!isTransferChecked && !isTransferCheckedWithFee) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "UNEXPECTED_TOKEN_IX",
+                                    message = "Token instruction #$idx is not TransferChecked/TransferCheckedWithFee (tag=$tag).",
+                                ),
+                            )
+                        } else {
+                            val actualRaw = if (isTransferChecked) {
+                                LocalSolanaPrimitives.readU64Le(ix.data, 1)
+                            } else {
+                                LocalSolanaPrimitives.readU64Le(ix.data, 2)
+                            }
+                            val actualDecimals = if (isTransferChecked) {
+                                ix.data[9].toInt() and 0xFF
+                            } else {
+                                ix.data[10].toInt() and 0xFF
+                            }
+                            if (actualRaw != expectedRawAmount) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "AMOUNT_MISMATCH",
+                                        message = "Wire token amount ($actualRaw) != expected ($expectedRawAmount).",
+                                    ),
+                                )
+                            }
+                            if (actualDecimals != expectedDecimals) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "DECIMALS_MISMATCH",
+                                        message = "Wire token decimals ($actualDecimals) != expected ($expectedDecimals).",
+                                    ),
+                                )
+                            }
+                            if (ixAccounts.getOrNull(0) != expectedSenderAta) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "SENDER_MISMATCH",
+                                        message = "Source ATA ${ixAccounts.getOrNull(0)} != expected $expectedSenderAta.",
+                                    ),
+                                )
+                            }
+                            if (ixAccounts.getOrNull(1) != mintAddress) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "MINT_MISMATCH",
+                                        message = "Token mint ${ixAccounts.getOrNull(1)} != expected $mintAddress.",
+                                    ),
+                                )
+                            }
+                            if (ixAccounts.getOrNull(2) != expectedRecipientAta) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "RECIPIENT_MISMATCH",
+                                        message = "Destination ATA ${ixAccounts.getOrNull(2)} != expected $expectedRecipientAta.",
+                                    ),
+                                )
+                            }
+                            if (ixAccounts.getOrNull(3) != fromWallet) {
+                                discrepancies.add(
+                                    VerificationDiscrepancy(
+                                        code = "AUTHORITY_MISMATCH",
+                                        message = "Token transfer authority ${ixAccounts.getOrNull(3)} != connected wallet $fromWallet.",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                MEMO_PROGRAM_ID,
+                MEMO_V1_PROGRAM_ID -> {
+                    if (cleanMemo == null) {
+                        discrepancies.add(
+                            VerificationDiscrepancy(
+                                code = "UNEXPECTED_MEMO_IX",
+                                message = "Wire transaction includes an unexpected memo instruction.",
+                            ),
+                        )
+                    } else {
+                        memoCount++
+                        val actualMemo = ix.data.toString(Charsets.UTF_8)
+                        if (actualMemo != cleanMemo) {
+                            discrepancies.add(
+                                VerificationDiscrepancy(
+                                    code = "MEMO_MISMATCH",
+                                    message = "Wire memo differs from reviewed memo.",
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    discrepancies.add(
+                        VerificationDiscrepancy(
+                            code = "UNEXPECTED_PROGRAM",
+                            message = "Instruction #$idx targets unexpected program $programId.",
+                        ),
+                    )
+                }
+            }
+        }
+
+        if (transferCount != 1) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = if (transferCount == 0) "MISSING_TRANSFER_IX" else "DUPLICATE_TRANSFER_IX",
+                    message = "Expected exactly 1 transfer instruction, found $transferCount.",
+                ),
+            )
+        }
+        if (ataCreateCount > 1) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "DUPLICATE_ATA_IX",
+                    message = "Expected at most 1 Associated Token creation instruction, found $ataCreateCount.",
+                ),
+            )
+        }
+        if (cleanMemo != null && memoCount != 1) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "MEMO_COUNT_MISMATCH",
+                    message = "Expected 1 memo instruction, found $memoCount.",
+                ),
+            )
+        }
+
+        val reconstructed = runCatching {
+            reconstructWireTransaction(
+                cluster = cluster,
+                unsignedTxBytes = unsignedTxBytes,
+                signerWallet = fromWallet,
+                marketQualityByMint = reviewedModel?.marketQuality?.associateBy { it.mint }.orEmpty(),
+            )
+        }.getOrNull()
+
+        if (reviewedModel != null && reconstructed != null) {
+            if (reviewedModel.cluster != cluster) {
+                discrepancies.add(
+                    VerificationDiscrepancy(
+                        code = "CLUSTER_MISMATCH",
+                        message = "Reviewed cluster ${reviewedModel.cluster} != signing cluster $cluster.",
+                    ),
+                )
+            }
+            discrepancies.addAll(
+                compareNonSquadsReview(
+                    expected = reviewedModel,
+                    actualWire = reconstructed.review,
+                    allowBoilerplatePrograms = true,
+                ),
+            )
+        }
+
+        if (reconstructed == null && discrepancies.isEmpty()) {
+            discrepancies.add(
+                VerificationDiscrepancy(
+                    code = "WIRE_RECONSTRUCT_FAILED",
+                    message = "Unable to reconstruct direct transfer review from wire bytes.",
+                ),
+            )
+        }
+
+        return if (discrepancies.isEmpty() && reconstructed != null) {
+            VerificationGateResult.Verified(
+                onChainReview = reconstructed.review,
+                decodedWireTx = wire,
+                includesExecute = false,
+            )
+        } else {
+            VerificationGateResult.Refused(discrepancies)
+        }
+    }
+
+    /**
+     * Cross-checks a user-reviewed [NormalizedReviewModel] against the locally decoded
+     * non-Squads wire transaction truth (programs, permission changes, close accounts, and assets).
+     */
+    fun compareNonSquadsReview(
+        expected: NormalizedReviewModel,
+        actualWire: NormalizedReviewModel,
+        allowBoilerplatePrograms: Boolean = false,
+    ): List<VerificationDiscrepancy> {
+        val issues = ArrayList<VerificationDiscrepancy>()
+        val boilerplatePrograms = setOf(
+            LocalSolanaPrimitives.COMPUTE_BUDGET_PROGRAM_ID,
+            ASSOCIATED_TOKEN_PROGRAM_ID,
+            MEMO_PROGRAM_ID,
+            MEMO_V1_PROGRAM_ID,
+        )
+
+        if (expected.cluster != actualWire.cluster) {
+            issues.add(
+                VerificationDiscrepancy(
+                    code = "CLUSTER_MISMATCH",
+                    message = "Reviewed cluster ${expected.cluster} != wire transaction cluster ${actualWire.cluster}.",
+                ),
+            )
+        }
+
+        // 1. Verify no hidden programs were added in the wire bytes
+        val expectedPrograms = expected.programIds.toSet()
+        val hiddenPrograms = actualWire.programIds.filter { programId ->
+            programId !in expectedPrograms && (!allowBoilerplatePrograms || programId !in boilerplatePrograms)
+        }
+        if (hiddenPrograms.isNotEmpty()) {
+            issues.add(
+                VerificationDiscrepancy(
+                    code = "HIDDEN_PROGRAM_IN_WIRE_TX",
+                    message = "Wire transaction invokes program(s) not disclosed in review: ${hiddenPrograms.joinToString()}",
+                ),
+            )
+        }
+
+        // 2. Verify no hidden permission changes (delegate approvals, SetAuthority, System.Assign)
+        val expectedPermsByKind = expected.proposalPermissionChanges.groupBy { it.kind }
+        val actualPermsByKind = actualWire.proposalPermissionChanges.groupBy { it.kind }
+        for ((kind, actualList) in actualPermsByKind) {
+            val expList = expectedPermsByKind[kind].orEmpty()
+            if (actualList.size > expList.size) {
+                issues.add(
+                    VerificationDiscrepancy(
+                        code = "HIDDEN_PERMISSION_CHANGE",
+                        message = "Wire transaction contains ${actualList.size} $kind permission change(s), while review listed ${expList.size}.",
+                    ),
+                )
+            } else {
+                val expectedAuthorities = expList.mapNotNull { it.authorityAddress }.toSet()
+                val undisclosedAuth = actualList
+                    .mapNotNull { it.authorityAddress }
+                    .filter { expectedAuthorities.isNotEmpty() && it !in expectedAuthorities }
+                if (undisclosedAuth.isNotEmpty()) {
+                    issues.add(
+                        VerificationDiscrepancy(
+                            code = "PERMISSION_AUTHORITY_DIVERGENCE",
+                            message = "Wire transaction $kind targets undisclosed authority: ${undisclosedAuth.joinToString()}",
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 3. Verify CloseAccount instructions are disclosed (either in assetChanges or proposalPermissionChanges)
+        val actualCloseAccounts = actualWire.assetChanges.filter { it.direction == AssetChangeDirection.CLOSE_ACCOUNT }
+        val expectedCloseAssetCount = expected.assetChanges.count { it.direction == AssetChangeDirection.CLOSE_ACCOUNT }
+        val expectedClosePermCount = expected.proposalPermissionChanges.count { it.kind == "CLOSE_ACCOUNT" }
+        val disclosedCloseCount = maxOf(expectedCloseAssetCount, expectedClosePermCount)
+        if (actualCloseAccounts.size > disclosedCloseCount) {
+            issues.add(
+                VerificationDiscrepancy(
+                    code = "HIDDEN_CLOSE_ACCOUNT",
+                    message = "Wire transaction closes ${actualCloseAccounts.size} token account(s), while review listed $disclosedCloseCount.",
+                ),
+            )
+        }
+
+        // 4. Verify non-CloseAccount asset changes match in count, mint, destination, and amount
+        val actualAssets = actualWire.assetChanges.filter { it.direction != AssetChangeDirection.CLOSE_ACCOUNT }
+        val expectedAssets = expected.assetChanges.filter { it.direction != AssetChangeDirection.CLOSE_ACCOUNT }
+        if (expectedAssets.size != actualAssets.size) {
+            issues.add(
+                VerificationDiscrepancy(
+                    code = "ASSET_COUNT_DIVERGENCE",
+                    message = "Review showed ${expectedAssets.size} asset change(s), wire transaction has ${actualAssets.size}.",
+                ),
+            )
+        } else {
+            expectedAssets.zip(actualAssets).forEachIndexed { idx, (exp, act) ->
+                val mintMatches = exp.mint == act.mint
+                val amountMatches = normalizeDecimal(exp.requestedAmountUi) == normalizeDecimal(act.requestedAmountUi)
+                val destinationMatches = destinationsEquivalent(
+                    expectedDest = exp.destinationAccount,
+                    actualDest = act.destinationAccount,
+                    mint = act.mint,
+                )
+                if (!mintMatches || !amountMatches || !destinationMatches) {
+                    issues.add(
+                        VerificationDiscrepancy(
+                            code = "ASSET_DETAIL_DIVERGENCE",
+                            message = "Asset change #$idx diverges between review (${exp.requestedAmountUi} ${exp.mint} -> ${exp.destinationAccount}) and wire (${act.requestedAmountUi} ${act.mint} -> ${act.destinationAccount}).",
+                        ),
+                    )
+                }
+            }
+        }
+
+        return issues
+    }
+
+    private fun destinationsEquivalent(
+        expectedDest: String?,
+        actualDest: String?,
+        mint: String,
+    ): Boolean {
+        if (expectedDest == actualDest) return true
+        if (expectedDest.isNullOrBlank() || actualDest.isNullOrBlank()) return false
+        if (mint == LocalSolanaPrimitives.WRAPPED_SOL_MINT || mint == "unknown-spl-mint") return false
+        val validMint = runCatching { LocalSolanaPrimitives.decodePubkey32(mint) }.isSuccess
+        val validOwner = runCatching { LocalSolanaPrimitives.decodePubkey32(expectedDest) }.isSuccess
+        if (!validMint || !validOwner) return false
+        val splAta = runCatching {
+            deriveAssociatedTokenAddress(expectedDest, mint, LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID)
+        }.getOrNull()
+        val token2022Ata = runCatching {
+            deriveAssociatedTokenAddress(expectedDest, mint, LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID)
+        }.getOrNull()
+        return actualDest == splAta || actualDest == token2022Ata
     }
 
     private fun verifyVoteAccounts(

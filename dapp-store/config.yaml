@@ -2,15 +2,16 @@
 # Reference: https://docs.solanamobile.com/dapp-publishing/overview
 #
 # IMPORTANT BEFORE RUNNING `dapp-store validate` OR `dapp-store create release`:
-# 1. Replace placeholder website/URLs below with your deployed Gatolana Worker domain.
-# 2. Capture REAL screenshots on Android Emulator (FakeWallet) or Solana Seeker and save them to:
+# 1. Confirm website/URLs below match the deployed Gatolana Worker domain.
+# 2. Capture REAL screenshots on a physical Android device / Solana Seeker or Android Emulator and save them to:
 #      dapp-store/assets/screenshots/01-home-scan.png
 #      dapp-store/assets/screenshots/02-transaction-review.png
 #      dapp-store/assets/screenshots/03-technical-details.png
 #      dapp-store/assets/screenshots/04-confirmation-history.png
 #    and create a real 1200x600 feature graphic at dapp-store/assets/banner-1200x600.png.
 #    Do NOT use fabricated screenshots.
-# 3. Build a signed arm64-v8a release APK and verify `0 secrets matched` with
+# 3. Build a signed arm64-v8a release APK, verify Digital Asset Links SHA-256 via `apksigner`,
+#    run `node scripts/verify-ui-no-ai-copy.mjs`, and verify `0 secrets matched` with
 #    `node scripts/verify-apk-no-secrets.mjs --require-apk app/build/outputs/apk/release`.
 
 publisher:
@@ -34,7 +35,7 @@ app:
 release:
   address: "" # Populated automatically by `npx dapp-store create release`
   media:
-    # Pending Wave 3 on-device capture — see dapp-store/README.md before running `dapp-store validate`
+    # Pending on-device capture — see dapp-store/README.md before running `dapp-store validate`
     - purpose: banner
       uri: ./assets/banner-1200x600.png
     - purpose: screenshot
@@ -51,21 +52,22 @@ release:
   catalog:
     en-US:
       name: Gatolana
-      short_description: Independent Solana transaction & Squads v4 proposal review before signing.
+      short_description: Wallet-agnostic Solana token and transaction review before signing.
       long_description: |
-        Your laptop proposes. Your Seeker verifies. You decide.
+        Gatolana is a non-custodial, wallet-agnostic Solana transaction and token review layer for Android.
 
-        Gatolana is a non-custodial transaction review and approval app for Solana users who manage funds across a laptop and a mobile device.
+        Review tokens and transactions before you sign across Mobile Wallet Adapter (MWA 2.0) wallets including Phantom, Solflare, Backpack, Seeker Seed Vault, and FakeWallet — with no wallet connection or multisig required to inspect tokens.
 
-        Key capabilities:
-        - Independent Squads v4 Proposal Review: Scan an identifier-only QR code from the Desktop Companion. Gatolana fetches and decodes on-chain Squads Multisig, Proposal, and VaultTransaction accounts directly from Solana RPC on your device before you approve or reject via Mobile Wallet Adapter (MWA 2.0 / Seeker Connect).
-        - SPL & Token-2022 Permission Inspection: Separates existing token mint permissions (Mint/Freeze authority, TransferFeeConfig, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook) from changes proposed by the transaction (new delegates or SetAuthority calls).
-        - CoinGecko Market Quality Context: Displays reference price, largest pool liquidity, pool age, 24h volume, and holder concentration (when enabled) alongside read-only Mainnet token lookup via share/text selection (ACTION_PROCESS_TEXT / ACTION_SEND). Missing prices are explicitly labeled as unavailable rather than $0.00. Data provided by CoinGecko.
-        - Devnet Demo Vault: Default Devnet mode lets reviewers spin up an isolated 2-of-2 Squads v4 demo vault with their own wallet to inspect a Token-2022 trap proposal and a clean transfer end-to-end.
+        Key features:
+        - Mobile Gate Link & QR Review: Open token links from Pump.fun, DexScreener, Solscan, Birdeye, Jupiter, or GeckoTerminal (when enabled in Android link settings), scan QR codes, highlight addresses (ACTION_PROCESS_TEXT), or share links (ACTION_SEND) to view token details, liquidity, 24h volume, holder concentration, and SPL/Token-2022 permissions in a bottom sheet before continuing to the website or cancelling. Zero background services or AccessibilityService usage.
+        - Pre-Sign Transaction Review Across MWA Wallets: Inspect asset changes, USD reference values, and existing vs. newly requested permissions for solana: payment requests, direct SOL/SPL/Token-2022 transfers, and unsigned transactions routed via gatolana://review-tx before handing off to your chosen MWA wallet. Switch freely between installed MWA wallets.
+        - SPL & Token-2022 Permission Decoding: Decodes Mint/Freeze authorities and Token-2022 TLV extensions (TransferFeeConfig, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook) directly on-device in Pure Kotlin.
+        - Optional Squads v4 Co-Signer & Devnet Demo Vault: Scan identifier-only proposal QR codes from the Desktop Web App to verify Squads v4 Multisig, Proposal, and VaultTransaction accounts directly from Solana RPC, or start an isolated 2-of-2 Devnet Demo Vault to test rejecting a Token-2022 trap proposal and approving a clean transfer.
+        - CoinGecko Market Context: Displays reference price, pool liquidity, pool age, 24h volume, and Top 10 holder share (when enabled). Missing prices are labeled unavailable rather than $0.00. Data provided by CoinGecko.
 
-        Gatolana never stores private keys or seed phrases. For production Mainnet vaults, a 2-of-3 multisig with an independent offline recovery key is recommended.
-      new_in_version: Initial release (0.1.0) with Squads v4 on-device review, Token-2022 extension decoding, CoinGecko market quality inspection, Desktop QR handoff, and Mobile Gate text/share lookup.
-      saga_features: Designed for Solana Seeker with Seeker Connect / MWA 2.0 signing, CameraX local QR scanning, and read-only Seeker Genesis Token (SGT) & SKR verification.
+        Gatolana never stores private keys or seed phrases and cannot intercept direct signing sessions between external dApps and wallets without integration. For production Mainnet multisig vaults, a 2-of-3 setup with an offline recovery key is recommended.
+      new_in_version: V2 (2.0.0) adds automatic link review for 6 Solana token platforms, wallet-agnostic MWA switching and direct transaction review outside Squads, immediate QR result bottom sheets, and resilient Devnet Demo Vault RPC failover.
+      saga_features: Built for Solana Seeker and Android MWA 2.0 wallets with verified Digital Asset Links, local CameraX QR scanning, and read-only Seeker Genesis Token (SGT) & SKR lookup.
   android_details:
     locales:
       - en-US
@@ -73,8 +75,7 @@ release:
 solana_mobile_dapp_publisher_portal:
   google_store_package: ""
   testing_instructions: |
-    1. Open Gatolana on Seeker or Android Emulator with FakeWallet installed (Devnet default).
-    2. Tap Connect Wallet to authorize via Mobile Wallet Adapter (MWA 2.0 / Seeker Connect).
-    3. Tap Start Devnet Demo Session to provision a 2-of-2 Squads v4 Devnet multisig with your wallet as Member 2 and two active proposals.
-    4. Inspect Proposal A (Token-2022 transfer/delegate trap) on Transaction Review and sign Reject; inspect Proposal B (clean Devnet SOL transfer) and sign Approve (+ Execute).
-    5. Optionally open the Desktop QR Companion on a laptop to scan an identifier-only proposal QR code or highlight/share any Solana Mainnet mint address to inspect CoinGecko market quality.
+    1. Install Gatolana on a Solana Seeker, Android device, or Emulator with an MWA 2.0 wallet (e.g., Phantom, Solflare, or FakeWallet).
+    2. Without connecting a wallet, paste or scan a Solana token mint or link (Pump.fun, DexScreener, Solscan, Birdeye, Jupiter, or GeckoTerminal) to inspect token details, permissions, and CoinGecko market data in the bottom sheet.
+    3. Optionally tap Open Android link settings in the Link review card to enable the 6 supported token domains for automatic bottom-sheet review when tapping external links.
+    4. Tap Connect wallet (or Switch wallet) to authorize via MWA 2.0, then test Review transaction (direct transfer or solana: URI) or expand Squads v4 Co-Signer -> Start Devnet Demo Session to reject Proposal A (Token-2022 trap) and approve Proposal B (clean Devnet SOL transfer).

@@ -12,6 +12,15 @@ object GatolanaContract {
         "Reference price unavailable — unable to estimate received value"
     const val COINGECKO_ATTRIBUTION_TEXT = "Data provided by CoinGecko"
     const val COINGECKO_ATTRIBUTION_URL = "https://www.coingecko.com"
+
+    val SUPPORTED_LINK_REVIEW_DOMAINS: List<String> = listOf(
+        "pump.fun",
+        "dexscreener.com",
+        "solscan.io",
+        "birdeye.so",
+        "jup.ag",
+        "geckoterminal.com",
+    )
 }
 
 @Serializable
@@ -253,6 +262,7 @@ data class HealthResponse(
 data class CreateDemoSessionRequest(
     val judgeWallet: String,
     val cluster: SolanaCluster = SolanaCluster.DEVNET,
+    val resumeSessionId: String? = null,
 )
 
 @Serializable
@@ -351,3 +361,122 @@ data class ApiErrorResponse(
     val ok: Boolean = false,
     val error: ApiErrorBody,
 )
+
+// -----------------------------------------------------------------------------
+// V2 Models: Universal Wallet Summary, Token Sheet, Direct Transfer & Link Review
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class WalletCapabilitiesSummary(
+    val supportsSignAndSendTransactions: Boolean = true,
+    val supportsSignTransactions: Boolean = true,
+    val supportsLegacyTransactions: Boolean = true,
+    val supportsVersionedV0: Boolean = true,
+)
+
+@Serializable
+data class InstalledWalletInfo(
+    val displayName: String,
+    val packageName: String,
+    val isPreferred: Boolean = false,
+)
+
+@Serializable
+data class WalletConnectionSummary(
+    val walletName: String? = null,
+    val address: String? = null,
+    val cluster: SolanaCluster = SolanaCluster.DEVNET,
+    val capabilities: WalletCapabilitiesSummary = WalletCapabilitiesSummary(),
+    val installedWallets: List<InstalledWalletInfo> = emptyList(),
+    val walletUriBase: String? = null,
+) {
+    val isConnected: Boolean get() = !address.isNullOrBlank()
+}
+
+data class InstantTokenSheetState(
+    val isVisible: Boolean = false,
+    val isLoading: Boolean = false,
+    val mint: String? = null,
+    val originalUrl: String? = null,
+    val source: String? = null,
+    val tokenReview: TokenReviewResponse? = null,
+    val error: String? = null,
+    val cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
+)
+
+@Serializable
+data class DirectTransferDraft(
+    val toAddress: String = "",
+    val mint: String? = null,
+    val amount: String = "",
+    val cluster: SolanaCluster = SolanaCluster.DEVNET,
+    val label: String? = null,
+    val memo: String? = null,
+) {
+    val isNativeSol: Boolean
+        get() = mint.isNullOrBlank() || mint == "So11111111111111111111111111111111111111112"
+}
+
+@Serializable
+data class LinkReviewStatus(
+    val verifiedDomains: List<String> = emptyList(),
+    val unverifiedDomains: List<String> = GatolanaContract.SUPPORTED_LINK_REVIEW_DOMAINS,
+) {
+    val isAllVerified: Boolean
+        get() = unverifiedDomains.isEmpty() && verifiedDomains.isNotEmpty()
+    val verifiedCount: Int get() = verifiedDomains.size
+    val totalCount: Int get() = verifiedDomains.size + unverifiedDomains.size
+}
+
+@Serializable
+data class ResolvePoolResponse(
+    val ok: Boolean = true,
+    val dex: String? = null,
+    val pool: String? = null,
+    val poolAddress: String? = null,
+    val resolvedBy: String? = null,
+    val originalUrl: String? = null,
+    val mint: String? = null,
+    val baseTokenMint: String? = null,
+    val quoteMint: String? = null,
+    val quoteTokenMint: String? = null,
+    val quoteSymbol: String? = null,
+    val poolName: String? = null,
+    val symbol: String? = null,
+    val name: String? = null,
+    val cluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
+    val decimals: Int? = null,
+    val tokenProgram: String? = null,
+    val existingTokenPermissions: List<PermissionItem> = emptyList(),
+    val warnings: List<String> = emptyList(),
+    val tokenReview: TokenReviewResponse? = null,
+    val review: TokenReviewResponse? = null,
+    val marketQuality: MarketQualityInfo? = null,
+    val attribution: CoinGeckoAttribution = CoinGeckoAttribution(),
+) {
+    val resolvedMint: String?
+        get() = mint?.takeIf { it.isNotBlank() }
+            ?: baseTokenMint?.takeIf { it.isNotBlank() }
+            ?: tokenReview?.mint?.takeIf { it.isNotBlank() }
+            ?: review?.mint?.takeIf { it.isNotBlank() }
+            ?: marketQuality?.mint?.takeIf { it.isNotBlank() }
+
+    val resolvedTokenReview: TokenReviewResponse?
+        get() {
+            if (tokenReview != null) return tokenReview
+            if (review != null) return review
+            val m = resolvedMint ?: return null
+            val mq = marketQuality ?: return null
+            return TokenReviewResponse(
+                ok = ok,
+                mint = m,
+                cluster = cluster,
+                decimals = decimals,
+                tokenProgram = tokenProgram?.takeIf { it.isNotBlank() } ?: "unknown",
+                existingTokenPermissions = existingTokenPermissions,
+                marketQuality = mq,
+                warnings = warnings,
+                attribution = attribution,
+            )
+        }
+}

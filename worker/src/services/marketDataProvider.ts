@@ -116,6 +116,57 @@ export interface PoolTradesResult {
   attribution: CoinGeckoAttribution;
 }
 
+export type SupportedPoolDex = 'dexscreener' | 'geckoterminal';
+export type PoolResolutionSource = 'coingecko-pro' | 'geckoterminal' | 'dexscreener';
+
+export interface ParsedPoolUrlInput {
+  dex: SupportedPoolDex;
+  poolAddress: string;
+  originalUrl: string;
+}
+
+export interface ResolvedPoolMapping {
+  dex: SupportedPoolDex;
+  poolAddress: string;
+  baseMint: string;
+  symbol: string | null;
+  name: string | null;
+  quoteMint: string | null;
+  quoteSymbol: string | null;
+  quoteName: string | null;
+  poolName: string | null;
+  dexId: string | null;
+  resolvedBy: PoolResolutionSource;
+}
+
+export interface PoolResolveOptions {
+  dex?: SupportedPoolDex;
+  poolAddress?: string;
+  url?: string;
+  includePoolDetails?: boolean;
+  includeHolderAnalytics?: boolean;
+}
+
+export interface PoolResolveResult {
+  found: boolean;
+  dex: SupportedPoolDex;
+  poolAddress: string;
+  resolvedBy: PoolResolutionSource | null;
+  cached: boolean;
+  mint: string | null;
+  symbol: string | null;
+  name: string | null;
+  quoteMint: string | null;
+  quoteSymbol: string | null;
+  poolName: string | null;
+  tier: MarketDataTier;
+  marketQuality: MarketQualityInfo | null;
+  token: EnrichedMarketQualityInfo | null;
+  degraded: boolean;
+  warnings: string[];
+  attribution: CoinGeckoAttribution;
+}
+
 export interface TokenLookupOptions {
   /** Fetch `/tokens/:mint/info` for extra metadata / CoinGecko ID resolution. */
   includeTokenInfo?: boolean;
@@ -157,7 +208,9 @@ export interface MarketDataProviderOptions {
 const COINGECKO_PUBLIC_BASE = 'https://api.coingecko.com/api/v3';
 const GECKOTERMINAL_PUBLIC_BASE = 'https://api.geckoterminal.com/api/v2';
 const COINGECKO_PRO_BASE = 'https://pro-api.coingecko.com/api/v3';
+const DEXSCREENER_PUBLIC_BASE = 'https://api.dexscreener.com/latest/dex';
 
+const BASE58_SOLANA_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
 const NATIVE_SOL_SYSTEM_MINT = '11111111111111111111111111111111';
 
@@ -173,6 +226,8 @@ const TTL_POOL_OHLCV_SEC = 180;
 const TTL_POOL_TRADES_SEC = 30;
 const TTL_SEARCH_POOLS_SEC = 60;
 const TTL_HOLDERS_SEC = 300;
+const TTL_POOL_RESOLUTION_SEC = 3600;
+const STALE_TTL_POOL_RESOLUTION_SEC = 86400;
 
 interface CanonicalTokenMeta {
   coinId: string;
@@ -319,6 +374,55 @@ interface GeckoSearchPoolsResponse {
   data?: GeckoPoolResource[];
 }
 
+interface GeckoPoolDetailResource extends GeckoPoolResource {
+  relationships?: {
+    base_token?: {
+      data?: { id?: string; type?: string } | null;
+    };
+    quote_token?: {
+      data?: { id?: string; type?: string } | null;
+    };
+    dex?: {
+      data?: { id?: string; type?: string } | null;
+    };
+  };
+}
+
+interface GeckoIncludedTokenResource {
+  id?: string;
+  type?: string;
+  attributes?: {
+    address?: string;
+    name?: string | null;
+    symbol?: string | null;
+    decimals?: number | null;
+  };
+}
+
+interface GeckoPoolDetailResponse {
+  data?: GeckoPoolDetailResource;
+  included?: GeckoIncludedTokenResource[];
+}
+
+interface DexScreenerToken {
+  address?: string | null;
+  name?: string | null;
+  symbol?: string | null;
+}
+
+interface DexScreenerPair {
+  chainId?: string | null;
+  dexId?: string | null;
+  pairAddress?: string | null;
+  baseToken?: DexScreenerToken | null;
+  quoteToken?: DexScreenerToken | null;
+}
+
+interface DexScreenerPairResponse {
+  pair?: DexScreenerPair | null;
+  pairs?: DexScreenerPair[] | null;
+}
+
 interface ProTopHoldersResponse {
   data?:
     | {
@@ -409,6 +513,70 @@ function parseNonEmptyString(raw: unknown): string | null {
   }
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+export function isValidSolanaAddress(value: string): boolean {
+  return BASE58_SOLANA_ADDRESS_RE.test(value.trim());
+}
+
+/**
+ * Parses supported Solana pool URLs into `{ dex, poolAddress, originalUrl }`:
+ *   - `https://dexscreener.com/solana/<pair>` (and `www.dexscreener.com`)
+ *   - `https://geckoterminal.com/solana/pools/<pool>` (and `www.geckoterminal.com`)
+ */
+export function parsePoolUrl(rawUrl: string): ParsedPoolUrlInput | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split('/').filter((segment) => segment.length > 0);
+
+  if (host === 'dexscreener.com' || host === 'www.dexscreener.com') {
+    if (segments.length === 2 && segments[0]?.toLowerCase() === 'solana') {
+      const poolAddress = segments[1]!.trim();
+      if (isValidSolanaAddress(poolAddress)) {
+        return {
+          dex: 'dexscreener',
+          poolAddress,
+          originalUrl: trimmed,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (host === 'geckoterminal.com' || host === 'www.geckoterminal.com') {
+    if (
+      segments.length === 3 &&
+      segments[0]?.toLowerCase() === 'solana' &&
+      segments[1]?.toLowerCase() === 'pools'
+    ) {
+      const poolAddress = segments[2]!.trim();
+      if (isValidSolanaAddress(poolAddress)) {
+        return {
+          dex: 'geckoterminal',
+          poolAddress,
+          originalUrl: trimmed,
+        };
+      }
+    }
+    return null;
+  }
+
+  return null;
 }
 
 function computePoolAge(
@@ -570,7 +738,9 @@ export class MarketDataProvider {
     return { ...DEFAULT_COINGECKO_ATTRIBUTION };
   }
 
-  private buildHeaders(target: 'coingecko-pro' | 'coingecko-public' | 'geckoterminal'): Record<string, string> {
+  private buildHeaders(
+    target: 'coingecko-pro' | 'coingecko-public' | 'geckoterminal' | 'dexscreener'
+  ): Record<string, string> {
     if (target === 'coingecko-pro') {
       const headers: Record<string, string> = {
         Accept: 'application/json',
@@ -595,6 +765,7 @@ export class MarketDataProvider {
       | 'simple-price'
       | 'tokens-multi'
       | 'token-info'
+      | 'pool-detail'
       | 'pool-ohlcv'
       | 'pool-trades'
       | 'search-pools'
@@ -621,6 +792,11 @@ export class MarketDataProvider {
         case 'token-info':
           return {
             url: `${COINGECKO_PRO_BASE}/onchain/networks/solana/tokens/${encodeURIComponent(params.mint ?? '')}/info`,
+            target: 'coingecko-pro',
+          };
+        case 'pool-detail':
+          return {
+            url: `${COINGECKO_PRO_BASE}/onchain/networks/solana/pools/${encodeURIComponent(params.pool ?? '')}?include=base_token,quote_token`,
             target: 'coingecko-pro',
           };
         case 'pool-ohlcv':
@@ -671,6 +847,11 @@ export class MarketDataProvider {
           url: `${GECKOTERMINAL_PUBLIC_BASE}/networks/solana/tokens/${encodeURIComponent(params.mint ?? '')}/info`,
           target: 'geckoterminal',
         };
+      case 'pool-detail':
+        return {
+          url: `${GECKOTERMINAL_PUBLIC_BASE}/networks/solana/pools/${encodeURIComponent(params.pool ?? '')}?include=base_token,quote_token`,
+          target: 'geckoterminal',
+        };
       case 'pool-ohlcv':
         return {
           url: `${GECKOTERMINAL_PUBLIC_BASE}/networks/solana/pools/${encodeURIComponent(params.pool ?? '')}/ohlcv/hour?aggregate=1&limit=24&currency=usd`,
@@ -694,7 +875,7 @@ export class MarketDataProvider {
 
   private async fetchJsonWithResilience<T>(
     url: string,
-    target: 'coingecko-pro' | 'coingecko-public' | 'geckoterminal'
+    target: 'coingecko-pro' | 'coingecko-public' | 'geckoterminal' | 'dexscreener'
   ): Promise<UpstreamFetchResult<T>> {
     let host = target as string;
     try {
@@ -1496,6 +1677,339 @@ export class MarketDataProvider {
       pools: [],
       degraded: true,
       warnings: res.errorMessage ? [res.errorMessage] : ['Pool search temporarily unavailable.'],
+      attribution: this.attribution,
+    };
+  }
+
+  private parseGeckoPoolDetail(
+    payload: GeckoPoolDetailResponse,
+    dex: SupportedPoolDex,
+    requestedPool: string,
+    resolvedBy: 'coingecko-pro' | 'geckoterminal'
+  ): { mapping: ResolvedPoolMapping; poolSummary: MarketPoolSummary | null } | null {
+    const pool = payload.data;
+    if (!pool) {
+      return null;
+    }
+
+    const includedById = new Map<string, GeckoIncludedTokenResource>();
+    for (const item of payload.included ?? []) {
+      if (item.id) {
+        includedById.set(item.id, item);
+      }
+      const addr = parseNonEmptyString(item.attributes?.address);
+      if (addr) {
+        includedById.set(addr, item);
+        includedById.set(`solana_${addr}`, item);
+      }
+    }
+
+    const baseRefId = pool.relationships?.base_token?.data?.id;
+    const baseToken = baseRefId
+      ? includedById.get(baseRefId) ?? includedById.get(stripSolanaPrefix(baseRefId) ?? '')
+      : undefined;
+    const baseMint =
+      parseNonEmptyString(baseToken?.attributes?.address) ?? stripSolanaPrefix(baseRefId);
+    if (!baseMint || !isValidSolanaAddress(baseMint)) {
+      return null;
+    }
+
+    const quoteRefId = pool.relationships?.quote_token?.data?.id;
+    const quoteToken = quoteRefId
+      ? includedById.get(quoteRefId) ?? includedById.get(stripSolanaPrefix(quoteRefId) ?? '')
+      : undefined;
+    const rawQuoteMint =
+      parseNonEmptyString(quoteToken?.attributes?.address) ?? stripSolanaPrefix(quoteRefId);
+    const quoteMint = rawQuoteMint && isValidSolanaAddress(rawQuoteMint) ? rawQuoteMint : null;
+
+    const poolSummary = parsePoolResource(pool, this.now());
+    const canonicalPool =
+      parseNonEmptyString(pool.attributes?.address) ??
+      stripSolanaPrefix(pool.id) ??
+      requestedPool;
+
+    return {
+      mapping: {
+        dex,
+        poolAddress: canonicalPool,
+        baseMint,
+        symbol: parseNonEmptyString(baseToken?.attributes?.symbol),
+        name: parseNonEmptyString(baseToken?.attributes?.name),
+        quoteMint,
+        quoteSymbol: parseNonEmptyString(quoteToken?.attributes?.symbol),
+        quoteName: parseNonEmptyString(quoteToken?.attributes?.name),
+        poolName: parseNonEmptyString(pool.attributes?.name),
+        dexId: parseNonEmptyString(pool.relationships?.dex?.data?.id),
+        resolvedBy,
+      },
+      poolSummary,
+    };
+  }
+
+  private parseDexScreenerPair(
+    payload: DexScreenerPairResponse,
+    requestedPool: string
+  ): ResolvedPoolMapping | null {
+    const candidates: DexScreenerPair[] = [];
+    if (payload.pair) {
+      candidates.push(payload.pair);
+    }
+    if (Array.isArray(payload.pairs)) {
+      candidates.push(...payload.pairs);
+    }
+
+    const match = candidates.find((pair) => {
+      if (!pair) {
+        return false;
+      }
+      const chain = parseNonEmptyString(pair.chainId)?.toLowerCase();
+      if (chain && chain !== 'solana') {
+        return false;
+      }
+      const baseAddr = parseNonEmptyString(pair.baseToken?.address);
+      return Boolean(baseAddr && isValidSolanaAddress(baseAddr));
+    });
+
+    if (!match) {
+      return null;
+    }
+
+    const baseMint = parseNonEmptyString(match.baseToken?.address)!;
+    const rawQuoteMint = parseNonEmptyString(match.quoteToken?.address);
+    const quoteMint = rawQuoteMint && isValidSolanaAddress(rawQuoteMint) ? rawQuoteMint : null;
+    const symbol = parseNonEmptyString(match.baseToken?.symbol);
+    const name = parseNonEmptyString(match.baseToken?.name);
+    const quoteSymbol = parseNonEmptyString(match.quoteToken?.symbol);
+    const quoteName = parseNonEmptyString(match.quoteToken?.name);
+    const poolName = symbol && quoteSymbol ? `${symbol} / ${quoteSymbol}` : null;
+
+    return {
+      dex: 'dexscreener',
+      poolAddress: parseNonEmptyString(match.pairAddress) ?? requestedPool,
+      baseMint,
+      symbol,
+      name,
+      quoteMint,
+      quoteSymbol,
+      quoteName,
+      poolName,
+      dexId: parseNonEmptyString(match.dexId),
+      resolvedBy: 'dexscreener',
+    };
+  }
+
+  /**
+   * Resolve a DexScreener or GeckoTerminal Solana pool address / URL to its exact
+   * base token mint and immediately return normalized CoinGecko Market Quality.
+   *
+   * Upstream priority:
+   *   1. Tiered cache (`memory` -> `caches.default` -> `KV`) for pool -> mint mapping
+   *   2. CoinGecko Pro `/onchain/networks/solana/pools/:pool` (when `COINGECKO_API_KEY` set)
+   *      or GeckoTerminal Public `/networks/solana/pools/:pool`
+   *   3. DexScreener Public `/latest/dex/pairs/solana/:pair` ONLY if step 2 returns 404
+   *      for a DexScreener pair.
+   *
+   * Never coerces missing/zero prices to `$0.00` and always attaches CoinGecko attribution.
+   */
+  async resolvePoolToToken(options: PoolResolveOptions): Promise<PoolResolveResult> {
+    let dex: SupportedPoolDex;
+    let poolAddress: string;
+
+    if (options.url && options.url.trim().length > 0) {
+      const parsed = parsePoolUrl(options.url);
+      if (!parsed) {
+        throw new Error(
+          'Unsupported pool URL. Expected https://dexscreener.com/solana/<pair> or https://geckoterminal.com/solana/pools/<pool>.'
+        );
+      }
+      dex = parsed.dex;
+      poolAddress = parsed.poolAddress;
+    } else {
+      const trimmedPool = (options.poolAddress ?? '').trim();
+      if (!isValidSolanaAddress(trimmedPool)) {
+        throw new Error('Pool address must be a valid Base58 Solana public key.');
+      }
+      dex = options.dex ?? 'geckoterminal';
+      poolAddress = trimmedPool;
+    }
+
+    const cacheKey = `${this.tier}:pool_resolve:${dex}:${poolAddress}`;
+    const cached = await this.cache.get<ResolvedPoolMapping | null>(cacheKey, true);
+
+    let mapping: ResolvedPoolMapping | null = null;
+    let geckoPoolSummary: MarketPoolSummary | null = null;
+    let fromCache = false;
+    let degraded = false;
+    const warnings: string[] = [];
+
+    if (cached.hit && !cached.stale) {
+      fromCache = true;
+      mapping = cached.value;
+      if (!mapping) {
+        return {
+          found: false,
+          dex,
+          poolAddress,
+          resolvedBy: null,
+          cached: true,
+          mint: null,
+          symbol: null,
+          name: null,
+          quoteMint: null,
+          quoteSymbol: null,
+          poolName: null,
+          tier: this.tier,
+          marketQuality: null,
+          token: null,
+          degraded: false,
+          warnings: [],
+          attribution: this.attribution,
+        };
+      }
+    } else {
+      const { url, target } = this.endpointUrl('pool-detail', { pool: poolAddress });
+      const geckoRes = await this.fetchJsonWithResilience<GeckoPoolDetailResponse>(url, target);
+      const geckoSource: 'coingecko-pro' | 'geckoterminal' =
+        this.tier === 'pro' ? 'coingecko-pro' : 'geckoterminal';
+
+      if (geckoRes.ok && geckoRes.data) {
+        const parsed = this.parseGeckoPoolDetail(geckoRes.data, dex, poolAddress, geckoSource);
+        if (parsed) {
+          mapping = parsed.mapping;
+          geckoPoolSummary = parsed.poolSummary;
+          await this.cache.set(cacheKey, mapping, {
+            ttlSeconds: TTL_POOL_RESOLUTION_SEC,
+            staleTtlSeconds: STALE_TTL_POOL_RESOLUTION_SEC,
+          });
+        } else {
+          await this.cache.set(cacheKey, null, { ttlSeconds: TTL_UNTRACKED_TOKEN_SEC });
+        }
+      } else if (geckoRes.notFound) {
+        // DexScreener public fallback ONLY when GeckoTerminal/CoinGecko returns 404 for a DexScreener pair
+        if (dex === 'dexscreener') {
+          const dexUrl = `${DEXSCREENER_PUBLIC_BASE}/pairs/solana/${encodeURIComponent(poolAddress)}`;
+          const dexRes = await this.fetchJsonWithResilience<DexScreenerPairResponse>(
+            dexUrl,
+            'dexscreener'
+          );
+
+          if (dexRes.ok && dexRes.data) {
+            const parsed = this.parseDexScreenerPair(dexRes.data, poolAddress);
+            if (parsed) {
+              mapping = parsed;
+              await this.cache.set(cacheKey, mapping, {
+                ttlSeconds: TTL_POOL_RESOLUTION_SEC,
+                staleTtlSeconds: STALE_TTL_POOL_RESOLUTION_SEC,
+              });
+            } else {
+              await this.cache.set(cacheKey, null, { ttlSeconds: TTL_UNTRACKED_TOKEN_SEC });
+            }
+          } else if (dexRes.notFound) {
+            await this.cache.set(cacheKey, null, { ttlSeconds: TTL_UNTRACKED_TOKEN_SEC });
+          } else {
+            degraded = true;
+            if (cached.hit && cached.stale && cached.value) {
+              mapping = cached.value;
+              fromCache = true;
+              warnings.push(
+                `${dexRes.errorMessage ?? 'DexScreener fallback failed'}; using cached pool mapping.`
+              );
+            } else if (dexRes.errorMessage) {
+              warnings.push(dexRes.errorMessage);
+            }
+          }
+        } else {
+          await this.cache.set(cacheKey, null, { ttlSeconds: TTL_UNTRACKED_TOKEN_SEC });
+        }
+      } else {
+        degraded = true;
+        if (cached.hit && cached.stale && cached.value) {
+          mapping = cached.value;
+          fromCache = true;
+          warnings.push(
+            `${geckoRes.errorMessage ?? 'Pool resolution refresh failed'}; using cached pool mapping.`
+          );
+        } else if (geckoRes.errorMessage) {
+          warnings.push(geckoRes.errorMessage);
+        }
+      }
+    }
+
+    if (!mapping) {
+      return {
+        found: false,
+        dex,
+        poolAddress,
+        resolvedBy: null,
+        cached: fromCache,
+        mint: null,
+        symbol: null,
+        name: null,
+        quoteMint: null,
+        quoteSymbol: null,
+        poolName: null,
+        tier: this.tier,
+        marketQuality: null,
+        token: null,
+        degraded,
+        warnings,
+        attribution: this.attribution,
+      };
+    }
+
+    const enrichedToken = await this.getTokenMarketQuality(mapping.baseMint, {
+      includeTokenInfo: true,
+      includePoolDetails: options.includePoolDetails ?? false,
+      includeHolderAnalytics: options.includeHolderAnalytics ?? this.tier === 'pro',
+    });
+
+    // Preserve missing-price honesty: only fill missing market metrics from CoinGecko/GeckoTerminal
+    // pool data (never fabricating $0.00 and never attributing third-party DexScreener prices as CoinGecko).
+    const mergedToken = this.assembleMarketQuality({
+      mint: mapping.baseMint,
+      symbol: enrichedToken.symbol ?? mapping.symbol,
+      name: enrichedToken.name ?? mapping.name,
+      referencePriceUsd:
+        enrichedToken.referencePriceUsd ?? geckoPoolSummary?.baseTokenPriceUsd ?? null,
+      priceChange24hPct:
+        enrichedToken.priceChange24hPct ?? geckoPoolSummary?.priceChange24hPct ?? null,
+      largestPoolAddress:
+        enrichedToken.largestPoolAddress ?? geckoPoolSummary?.poolAddress ?? null,
+      largestPoolLiquidityUsd:
+        enrichedToken.largestPoolLiquidityUsd ?? geckoPoolSummary?.liquidityUsd ?? null,
+      poolCreatedAtIso:
+        enrichedToken.poolCreatedAtIso ?? geckoPoolSummary?.poolCreatedAtIso ?? null,
+      volume24hUsd: enrichedToken.volume24hUsd ?? geckoPoolSummary?.volume24hUsd ?? null,
+      top10HolderSharePct: enrichedToken.top10HolderSharePct,
+      recentTradeCount24h:
+        enrichedToken.recentTradeCount24h ?? geckoPoolSummary?.recentTradeCount24h ?? null,
+      recentTrades: enrichedToken.recentTrades,
+      ohlcv24h: enrichedToken.ohlcv24h,
+      holdersChart: enrichedToken.holdersChart,
+      degraded: degraded || enrichedToken.degraded,
+      warnings: [...warnings, ...enrichedToken.warnings],
+      sourceCluster: 'mainnet-beta',
+    });
+
+    const contractMarketQuality = toContractMarketQuality(mergedToken);
+
+    return {
+      found: true,
+      dex,
+      poolAddress: mapping.poolAddress,
+      resolvedBy: mapping.resolvedBy,
+      cached: fromCache,
+      mint: mapping.baseMint,
+      symbol: mergedToken.symbol,
+      name: mergedToken.name,
+      quoteMint: mapping.quoteMint,
+      quoteSymbol: mapping.quoteSymbol,
+      poolName: mapping.poolName,
+      tier: this.tier,
+      marketQuality: contractMarketQuality,
+      token: mergedToken,
+      degraded: mergedToken.degraded,
+      warnings: mergedToken.warnings,
       attribution: this.attribution,
     };
   }

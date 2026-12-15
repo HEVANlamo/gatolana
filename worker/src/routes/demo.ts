@@ -21,7 +21,6 @@
 import { Buffer } from 'node:buffer';
 import { Hono } from 'hono';
 import {
-  Connection,
   Keypair,
   PublicKey,
   SystemProgram,
@@ -43,9 +42,16 @@ import {
   getMintLen,
   getPermanentDelegate,
   getTransferFeeConfig,
+  unpackAccount,
   unpackMint,
 } from '@solana/spl-token';
 import * as sqds from '@sqds/multisig';
+import {
+  DEFAULT_DEVNET_PRIMARY_RPC_URL,
+  ResilientSolanaRpcPool,
+  sanitizeErrorText,
+  type RpcPoolDiagnostics,
+} from '../services/rpcPool';
 import type {
   ApiErrorBody,
   ApiErrorResponse,
@@ -59,7 +65,8 @@ import type {
 
 export const DEVNET_GENESIS_HASH = 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG';
 export const MAINNET_GENESIS_HASH = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147Dw2N9d';
-export const DEFAULT_DEVNET_RPC_URL = 'https://api.devnet.solana.com';
+export const DEFAULT_DEVNET_RPC_URL = DEFAULT_DEVNET_PRIMARY_RPC_URL;
+export const SHARED_TRAP_MINT_KV_KEY = 'demo:shared_trap_mint_v2';
 
 export const DEMO_PROVISION_STAGES: readonly DemoProvisionStage[] = [
   'SESSION_CREATED',
@@ -88,10 +95,30 @@ export const DEMO_JUDGE_TOPUP_LAMPORTS = 20_000_000; // 0.02 SOL
 export const DEMO_CLEAN_TRANSFER_LAMPORTS = 50_000_000; // 0.05 SOL
 
 export type DemoWorkerEnv = WorkerEnv & {
+  SOLANA_DEVNET_RPC_FALLBACK_URLS?: string;
   DEMO_KV?: KVNamespace;
   GATOLANA_KV?: KVNamespace;
   DEMO_TRAP_MINT?: string;
 };
+
+export interface DemoRpcDiagnostics {
+  activeRpcHost: string;
+  poolSize: number;
+  failoverCount: number;
+  retryCount: number;
+  totalAttempts: number;
+}
+
+export type DemoSessionStatusWithDiagnostics = DemoSessionStatus & {
+  lastCompletedStage?: DemoProvisionStage;
+  rpcDiagnostics?: DemoRpcDiagnostics;
+};
+
+export interface CreateOrResumeDemoSessionRequest extends Partial<CreateDemoSessionRequest> {
+  resumeSessionId?: string;
+  resume?: boolean;
+  forceNew?: boolean;
+}
 
 export interface DemoKvStore {
   get(key: string): Promise<string | null>;
@@ -143,7 +170,7 @@ export class InMemoryKvStore implements DemoKvStore {
 const defaultFallbackKvStore = new InMemoryKvStore();
 
 export function createDemoKvStore(env?: DemoWorkerEnv): DemoKvStore {
-  const kv = env?.DEMO_KV ?? env?.GATOLANA_KV;
+  const kv = env?.GATOLANA_KV ?? env?.DEMO_KV;
   if (kv) {
     return {
       get: (key) => kv.get(key),
@@ -215,6 +242,7 @@ export interface PersistedDemoSession {
   activationSig: string | null;
   firstVoteSig: string | null;
   attempts: number;
+  rpcDiagnostics?: DemoRpcDiagnostics;
 }
 
 export interface MultisigProvisionResult {
@@ -250,6 +278,7 @@ export interface VerificationResult {
 export interface DevnetProvisioningAdapter {
   getProposerPublicKey(): string;
   getGenesisHash(): Promise<string>;
+  getRpcDiagnostics?(): RpcPoolDiagnostics;
   createMultisig2of2(params: {
     judgeWallet: string;
   }): Promise<MultisigProvisionResult>;
@@ -261,6 +290,7 @@ export interface DevnetProvisioningAdapter {
     vaultPda: string;
     existingTrapMint: string | null;
     trapRecipient: string;
+    onTrapMintResolved?: (trapMint: string) => Promise<void>;
   }): Promise<DemoAssetsResult>;
   createDemoProposals(params: {
     multisigPda: string;
@@ -439,11 +469,14 @@ export function buildDemoProposalSummaries(multisigPda: string): DemoProposalSum
 }
 
 export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapter {
-  private readonly connection: Connection;
+  private readonly rpcPool: ResilientSolanaRpcPool;
   private readonly proposer: Keypair;
 
-  constructor(rpcUrl: string, proposer: Keypair) {
-    this.connection = new Connection(rpcUrl, 'confirmed');
+  constructor(rpcPoolOrUrl: ResilientSolanaRpcPool | string, proposer: Keypair) {
+    this.rpcPool =
+      typeof rpcPoolOrUrl === 'string'
+        ? new ResilientSolanaRpcPool({ urls: [rpcPoolOrUrl] })
+        : rpcPoolOrUrl;
     this.proposer = proposer;
   }
 
@@ -451,8 +484,12 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     return this.proposer.publicKey.toBase58();
   }
 
+  getRpcDiagnostics(): RpcPoolDiagnostics {
+    return this.rpcPool.getDiagnostics();
+  }
+
   async getGenesisHash(): Promise<string> {
-    return this.connection.getGenesisHash();
+    return this.rpcPool.getGenesisHash();
   }
 
   private async sendAndConfirmInstructions(
@@ -460,7 +497,7 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     extraSigners: Keypair[] = []
   ): Promise<string> {
     const { blockhash, lastValidBlockHeight } =
-      await this.connection.getLatestBlockhash('confirmed');
+      await this.rpcPool.getLatestBlockhash('confirmed');
     const messageV0 = new TransactionMessage({
       payerKey: this.proposer.publicKey,
       recentBlockhash: blockhash,
@@ -470,17 +507,20 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     const tx = new VersionedTransaction(messageV0);
     tx.sign([this.proposer, ...extraSigners]);
 
-    const signature = await this.connection.sendTransaction(tx, {
+    const signature = await this.rpcPool.sendRawTransaction(tx.serialize(), {
       skipPreflight: false,
-      maxRetries: 3,
+      preflightCommitment: 'confirmed',
+      maxRetries: 2,
     });
-    const confirmation = await this.connection.confirmTransaction(
-      { signature, blockhash, lastValidBlockHeight },
-      'confirmed'
-    );
-    if (confirmation.value.err) {
+    const confirmation = await this.rpcPool.confirmTransaction({
+      signature,
+      blockhash,
+      lastValidBlockHeight,
+      commitment: 'confirmed',
+    });
+    if (!confirmation.confirmed || confirmation.err) {
       throw new Error(
-        `Transaction ${signature} failed on Devnet: ${JSON.stringify(confirmation.value.err)}`
+        `Transaction ${signature} failed on Devnet (rpc=${confirmation.rpcHost}): ${JSON.stringify(confirmation.err)}`
       );
     }
     return signature;
@@ -494,11 +534,16 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     const [multisigPda] = sqds.getMultisigPda({ createKey: createKey.publicKey });
     const [vaultPda] = sqds.getVaultPda({ multisigPda, index: 0 });
     const [programConfigPda] = sqds.getProgramConfigPda({});
-    const programConfig = await sqds.accounts.ProgramConfig.fromAccountAddress(
-      this.connection,
+    const programConfigInfo = await this.rpcPool.getAccountInfo(
       programConfigPda,
       'confirmed'
     );
+    if (!programConfigInfo) {
+      throw new Error(
+        `Squads v4 ProgramConfig account ${programConfigPda.toBase58()} not found on Devnet`
+      );
+    }
+    const [programConfig] = sqds.accounts.ProgramConfig.fromAccountInfo(programConfigInfo);
 
     const createIx = sqds.instructions.multisigCreateV2({
       treasury: programConfig.treasury,
@@ -544,8 +589,8 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     const vaultPubkey = new PublicKey(params.vaultPda);
     const judgePubkey = new PublicKey(params.judgeWallet);
     const [vaultBalance, judgeBalance] = await Promise.all([
-      this.connection.getBalance(vaultPubkey, 'confirmed'),
-      this.connection.getBalance(judgePubkey, 'confirmed'),
+      this.rpcPool.getBalance(vaultPubkey, 'confirmed'),
+      this.rpcPool.getBalance(judgePubkey, 'confirmed'),
     ]);
 
     const instructions: TransactionInstruction[] = [];
@@ -573,14 +618,30 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
       return { signatures: [] };
     }
 
-    const sig = await this.sendAndConfirmInstructions(instructions);
-    return { signatures: [sig] };
+    try {
+      const sig = await this.sendAndConfirmInstructions(instructions);
+      return { signatures: [sig] };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/insufficient (?:lamports|funds)/i.test(message)) {
+        const airdrop = await this.rpcPool.requestAirdrop(
+          this.proposer.publicKey,
+          500_000_000,
+          { commitment: 'confirmed', confirm: true }
+        );
+        if (airdrop.ok) {
+          const sig = await this.sendAndConfirmInstructions(instructions);
+          return { signatures: [sig] };
+        }
+      }
+      throw err;
+    }
   }
 
   private async isReusableTrapMint(mintAddress: string): Promise<boolean> {
     try {
       const mintPubkey = new PublicKey(mintAddress);
-      const info = await this.connection.getAccountInfo(mintPubkey, 'confirmed');
+      const info = await this.rpcPool.getAccountInfo(mintPubkey, 'confirmed');
       if (!info || !info.owner.equals(TOKEN_2022_PROGRAM_ID)) {
         return false;
       }
@@ -604,6 +665,7 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     vaultPda: string;
     existingTrapMint: string | null;
     trapRecipient: string;
+    onTrapMintResolved?: (trapMint: string) => Promise<void>;
   }): Promise<DemoAssetsResult> {
     const vaultPubkey = new PublicKey(params.vaultPda);
     const trapRecipientPubkey = new PublicKey(params.trapRecipient);
@@ -619,7 +681,7 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
         ExtensionType.TransferFeeConfig,
         ExtensionType.PermanentDelegate,
       ]);
-      const rentLamports = await this.connection.getMinimumBalanceForRentExemption(mintLen);
+      const rentLamports = await this.rpcPool.getMinimumBalanceForRentExemption(mintLen);
 
       const createMintTxSig = await this.sendAndConfirmInstructions(
         [
@@ -654,6 +716,7 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
         [mintKeypair]
       );
       signatures.push(createMintTxSig);
+      await params.onTrapMintResolved?.(trapMintPubkey.toBase58());
     }
 
     const vaultTrapAta = getAssociatedTokenAddressSync(
@@ -669,31 +732,61 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
       TOKEN_2022_PROGRAM_ID
     );
 
-    const setupAtaAndMintSig = await this.sendAndConfirmInstructions([
-      createAssociatedTokenAccountIdempotentInstruction(
-        this.proposer.publicKey,
-        vaultTrapAta,
-        vaultPubkey,
-        trapMintPubkey,
-        TOKEN_2022_PROGRAM_ID
-      ),
-      createAssociatedTokenAccountIdempotentInstruction(
-        this.proposer.publicKey,
-        trapRecipientAta,
-        trapRecipientPubkey,
-        trapMintPubkey,
-        TOKEN_2022_PROGRAM_ID
-      ),
-      createMintToInstruction(
-        trapMintPubkey,
-        vaultTrapAta,
-        this.proposer.publicKey,
-        DEMO_TRAP_INITIAL_MINT_RAW,
-        [],
-        TOKEN_2022_PROGRAM_ID
-      ),
-    ]);
-    signatures.push(setupAtaAndMintSig);
+    const [vaultAtaInfo, recipientAtaInfo] = await this.rpcPool.getMultipleAccountsInfo(
+      [vaultTrapAta, trapRecipientAta],
+      'confirmed'
+    );
+
+    let vaultHasEnoughTokens = false;
+    if (vaultAtaInfo && vaultAtaInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) {
+      try {
+        const unpackedAta = unpackAccount(vaultTrapAta, vaultAtaInfo, TOKEN_2022_PROGRAM_ID);
+        vaultHasEnoughTokens = unpackedAta.amount >= DEMO_TRAP_INITIAL_MINT_RAW;
+      } catch {
+        vaultHasEnoughTokens = false;
+      }
+    }
+
+    const assetInstructions: TransactionInstruction[] = [];
+    if (!vaultAtaInfo) {
+      assetInstructions.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          this.proposer.publicKey,
+          vaultTrapAta,
+          vaultPubkey,
+          trapMintPubkey,
+          TOKEN_2022_PROGRAM_ID
+        )
+      );
+    }
+    if (!recipientAtaInfo) {
+      assetInstructions.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          this.proposer.publicKey,
+          trapRecipientAta,
+          trapRecipientPubkey,
+          trapMintPubkey,
+          TOKEN_2022_PROGRAM_ID
+        )
+      );
+    }
+    if (!vaultHasEnoughTokens) {
+      assetInstructions.push(
+        createMintToInstruction(
+          trapMintPubkey,
+          vaultTrapAta,
+          this.proposer.publicKey,
+          DEMO_TRAP_INITIAL_MINT_RAW,
+          [],
+          TOKEN_2022_PROGRAM_ID
+        )
+      );
+    }
+
+    if (assetInstructions.length > 0) {
+      const setupAtaAndMintSig = await this.sendAndConfirmInstructions(assetInstructions);
+      signatures.push(setupAtaAndMintSig);
+    }
 
     return {
       trapMint: trapMintPubkey.toBase58(),
@@ -721,82 +814,133 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     const trapRecipientAtaPubkey = new PublicKey(params.trapRecipientAta);
     const cleanRecipientPubkey = new PublicKey(params.cleanRecipient);
 
-    const { blockhash } = await this.connection.getLatestBlockhash('confirmed');
-
-    // Proposal A (index 1): Token-2022 risk trap (TransferChecked + Approve delegate)
-    const trapInnerMsg = new TransactionMessage({
-      payerKey: vaultPubkey,
-      recentBlockhash: blockhash,
-      instructions: [
-        createTransferCheckedInstruction(
-          vaultTrapAtaPubkey,
-          trapMintPubkey,
-          trapRecipientAtaPubkey,
-          vaultPubkey,
-          DEMO_TRAP_TRANSFER_RAW,
-          DEMO_TRAP_DECIMALS,
-          [],
-          TOKEN_2022_PROGRAM_ID
-        ),
-        createApproveInstruction(
-          vaultTrapAtaPubkey,
-          trapRecipientPubkey,
-          vaultPubkey,
-          DEMO_TRAP_APPROVE_RAW,
-          [],
-          TOKEN_2022_PROGRAM_ID
-        ),
-      ],
+    const [proposalPdaA] = sqds.getProposalPda({
+      multisigPda: multisigPubkey,
+      transactionIndex: PROPOSAL_A_INDEX,
+    });
+    const [vaultTxPdaA] = sqds.getTransactionPda({
+      multisigPda: multisigPubkey,
+      index: PROPOSAL_A_INDEX,
+    });
+    const [proposalPdaB] = sqds.getProposalPda({
+      multisigPda: multisigPubkey,
+      transactionIndex: PROPOSAL_B_INDEX,
+    });
+    const [vaultTxPdaB] = sqds.getTransactionPda({
+      multisigPda: multisigPubkey,
+      index: PROPOSAL_B_INDEX,
     });
 
-    const proposalASig = await this.sendAndConfirmInstructions([
-      sqds.instructions.vaultTransactionCreate({
-        multisigPda: multisigPubkey,
-        transactionIndex: PROPOSAL_A_INDEX,
-        creator: this.proposer.publicKey,
-        vaultIndex: 0,
-        ephemeralSigners: 0,
-        transactionMessage: trapInnerMsg,
-        memo: 'Gatolana Demo Proposal A: Token-2022 Transfer & Delegate Trap',
-      }),
-      sqds.instructions.proposalCreate({
-        multisigPda: multisigPubkey,
-        creator: this.proposer.publicKey,
-        transactionIndex: PROPOSAL_A_INDEX,
-        isDraft: true,
-      }),
-    ]);
+    const [existingPropA, existingTxA, existingPropB, existingTxB] =
+      await this.rpcPool.getMultipleAccountsInfo(
+        [proposalPdaA, vaultTxPdaA, proposalPdaB, vaultTxPdaB],
+        'confirmed'
+      );
 
-    // Proposal B (index 2): Clean Devnet SOL transfer
-    const cleanInnerMsg = new TransactionMessage({
-      payerKey: vaultPubkey,
-      recentBlockhash: blockhash,
-      instructions: [
-        SystemProgram.transfer({
-          fromPubkey: vaultPubkey,
-          toPubkey: cleanRecipientPubkey,
-          lamports: DEMO_CLEAN_TRANSFER_LAMPORTS,
-        }),
-      ],
-    });
+    const needsProposalA = !existingPropA || !existingTxA;
+    const needsProposalB = !existingPropB || !existingTxB;
 
-    const proposalBSig = await this.sendAndConfirmInstructions([
-      sqds.instructions.vaultTransactionCreate({
-        multisigPda: multisigPubkey,
-        transactionIndex: PROPOSAL_B_INDEX,
-        creator: this.proposer.publicKey,
-        vaultIndex: 0,
-        ephemeralSigners: 0,
-        transactionMessage: cleanInnerMsg,
-        memo: 'Gatolana Demo Proposal B: Clean Devnet SOL Transfer',
-      }),
-      sqds.instructions.proposalCreate({
-        multisigPda: multisigPubkey,
-        creator: this.proposer.publicKey,
-        transactionIndex: PROPOSAL_B_INDEX,
-        isDraft: true,
-      }),
-    ]);
+    let innerBlockhash = '';
+    if (needsProposalA || needsProposalB) {
+      innerBlockhash = (await this.rpcPool.getLatestBlockhash('confirmed')).blockhash;
+    }
+
+    let proposalASig = 'already_exists_on_chain';
+    if (needsProposalA) {
+      // Proposal A (index 1): Token-2022 risk trap (TransferChecked + Approve delegate)
+      const trapInnerMsg = new TransactionMessage({
+        payerKey: vaultPubkey,
+        recentBlockhash: innerBlockhash,
+        instructions: [
+          createTransferCheckedInstruction(
+            vaultTrapAtaPubkey,
+            trapMintPubkey,
+            trapRecipientAtaPubkey,
+            vaultPubkey,
+            DEMO_TRAP_TRANSFER_RAW,
+            DEMO_TRAP_DECIMALS,
+            [],
+            TOKEN_2022_PROGRAM_ID
+          ),
+          createApproveInstruction(
+            vaultTrapAtaPubkey,
+            trapRecipientPubkey,
+            vaultPubkey,
+            DEMO_TRAP_APPROVE_RAW,
+            [],
+            TOKEN_2022_PROGRAM_ID
+          ),
+        ],
+      });
+
+      const ixListA: TransactionInstruction[] = [];
+      if (!existingTxA) {
+        ixListA.push(
+          sqds.instructions.vaultTransactionCreate({
+            multisigPda: multisigPubkey,
+            transactionIndex: PROPOSAL_A_INDEX,
+            creator: this.proposer.publicKey,
+            vaultIndex: 0,
+            ephemeralSigners: 0,
+            transactionMessage: trapInnerMsg,
+            memo: 'Gatolana Demo Proposal A: Token-2022 Transfer & Delegate Trap',
+          })
+        );
+      }
+      if (!existingPropA) {
+        ixListA.push(
+          sqds.instructions.proposalCreate({
+            multisigPda: multisigPubkey,
+            creator: this.proposer.publicKey,
+            transactionIndex: PROPOSAL_A_INDEX,
+            isDraft: true,
+          })
+        );
+      }
+      proposalASig = await this.sendAndConfirmInstructions(ixListA);
+    }
+
+    let proposalBSig = 'already_exists_on_chain';
+    if (needsProposalB) {
+      // Proposal B (index 2): Clean Devnet SOL transfer
+      const cleanInnerMsg = new TransactionMessage({
+        payerKey: vaultPubkey,
+        recentBlockhash: innerBlockhash,
+        instructions: [
+          SystemProgram.transfer({
+            fromPubkey: vaultPubkey,
+            toPubkey: cleanRecipientPubkey,
+            lamports: DEMO_CLEAN_TRANSFER_LAMPORTS,
+          }),
+        ],
+      });
+
+      const ixListB: TransactionInstruction[] = [];
+      if (!existingTxB) {
+        ixListB.push(
+          sqds.instructions.vaultTransactionCreate({
+            multisigPda: multisigPubkey,
+            transactionIndex: PROPOSAL_B_INDEX,
+            creator: this.proposer.publicKey,
+            vaultIndex: 0,
+            ephemeralSigners: 0,
+            transactionMessage: cleanInnerMsg,
+            memo: 'Gatolana Demo Proposal B: Clean Devnet SOL Transfer',
+          })
+        );
+      }
+      if (!existingPropB) {
+        ixListB.push(
+          sqds.instructions.proposalCreate({
+            multisigPda: multisigPubkey,
+            creator: this.proposer.publicKey,
+            transactionIndex: PROPOSAL_B_INDEX,
+            isDraft: true,
+          })
+        );
+      }
+      proposalBSig = await this.sendAndConfirmInstructions(ixListB);
+    }
 
     return {
       proposals: buildDemoProposalSummaries(params.multisigPda),
@@ -810,7 +954,28 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     transactionIndexes: bigint[];
   }): Promise<{ signature: string }> {
     const multisigPubkey = new PublicKey(params.multisigPda);
-    const instructions = params.transactionIndexes.map((transactionIndex) =>
+    const proposalPdas = params.transactionIndexes.map(
+      (transactionIndex) =>
+        sqds.getProposalPda({ multisigPda: multisigPubkey, transactionIndex })[0]
+    );
+    const infos = await this.rpcPool.getMultipleAccountsInfo(proposalPdas, 'confirmed');
+
+    const indexesToActivate = params.transactionIndexes.filter((_idx, i) => {
+      const info = infos[i];
+      if (!info) return true;
+      try {
+        const [proposal] = sqds.accounts.Proposal.fromAccountInfo(info);
+        return proposal.status.__kind === 'Draft';
+      } catch {
+        return true;
+      }
+    });
+
+    if (indexesToActivate.length === 0) {
+      return { signature: 'already_activated_on_chain' };
+    }
+
+    const instructions = indexesToActivate.map((transactionIndex) =>
       sqds.instructions.proposalActivate({
         multisigPda: multisigPubkey,
         transactionIndex,
@@ -826,7 +991,29 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
     transactionIndexes: bigint[];
   }): Promise<{ signature: string }> {
     const multisigPubkey = new PublicKey(params.multisigPda);
-    const instructions = params.transactionIndexes.map((transactionIndex) =>
+    const proposalPdas = params.transactionIndexes.map(
+      (transactionIndex) =>
+        sqds.getProposalPda({ multisigPda: multisigPubkey, transactionIndex })[0]
+    );
+    const infos = await this.rpcPool.getMultipleAccountsInfo(proposalPdas, 'confirmed');
+    const proposerBase58 = this.proposer.publicKey.toBase58();
+
+    const indexesNeedingVote = params.transactionIndexes.filter((_idx, i) => {
+      const info = infos[i];
+      if (!info) return true;
+      try {
+        const [proposal] = sqds.accounts.Proposal.fromAccountInfo(info);
+        return !proposal.approved.some((pk) => pk.toBase58() === proposerBase58);
+      } catch {
+        return true;
+      }
+    });
+
+    if (indexesNeedingVote.length === 0) {
+      return { signature: 'already_voted_on_chain' };
+    }
+
+    const instructions = indexesNeedingVote.map((transactionIndex) =>
       sqds.instructions.proposalApprove({
         multisigPda: multisigPubkey,
         transactionIndex,
@@ -852,7 +1039,7 @@ export class SolanaDevnetProvisioningAdapter implements DevnetProvisioningAdapte
       (index) => sqds.getTransactionPda({ multisigPda: multisigPubkey, index })[0]
     );
 
-    const accounts = await this.connection.getMultipleAccountsInfo(
+    const accounts = await this.rpcPool.getMultipleAccountsInfo(
       [...proposalPdas, ...vaultTxPdas],
       'confirmed'
     );
@@ -906,8 +1093,8 @@ export interface DemoVaultServiceOptions {
 
 const SESSION_KEY_PREFIX = 'demo:session:';
 const WALLET_ACTIVE_SESSION_PREFIX = 'demo:wallet_session:';
-const SHARED_TRAP_MINT_KEY = 'demo:shared_trap_mint';
 const SESSION_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+const SHARED_TRAP_MINT_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 function stageOrder(stage: DemoProvisionStage): number {
   const idx = DEMO_PROVISION_STAGES.indexOf(stage);
@@ -946,16 +1133,46 @@ export class DemoVaultService {
     this.onStageChange = options.onStageChange;
   }
 
+  private captureRpcDiagnostics(): DemoRpcDiagnostics | undefined {
+    const diag = this.adapter.getRpcDiagnostics?.();
+    if (!diag) return undefined;
+    return {
+      activeRpcHost: diag.activeRpcHost,
+      poolSize: diag.poolSize,
+      failoverCount: diag.failoverCount,
+      retryCount: diag.retryCount,
+      totalAttempts: diag.totalAttempts,
+    };
+  }
+
+  private formatSessionResponse(
+    record: PersistedDemoSession
+  ): DemoSessionStatusWithDiagnostics {
+    const ready =
+      record.status.stage === 'READY_FOR_JUDGE' &&
+      record.status.proposals.length >= 2;
+    const rpcDiagnostics = this.captureRpcDiagnostics() ?? record.rpcDiagnostics;
+    return {
+      ...record.status,
+      ready,
+      lastCompletedStage: record.lastCompletedStage,
+      ...(rpcDiagnostics ? { rpcDiagnostics } : {}),
+    };
+  }
+
   private async enforceDevnetGenesisHash(): Promise<void> {
     let genesisHash: string;
     try {
       genesisHash = (await this.adapter.getGenesisHash()).trim();
     } catch (err) {
+      const safeMsg = sanitizeErrorText(err instanceof Error ? err.message : String(err));
+      const diag = this.captureRpcDiagnostics();
       throw new DemoVaultError({
         statusCode: 503,
         code: 'RPC_UNAVAILABLE',
-        message: `Unable to verify Solana Devnet genesis hash: ${err instanceof Error ? err.message : String(err)}`,
+        message: `Unable to verify Solana Devnet genesis hash: ${safeMsg}`,
         retryable: true,
+        ...(diag ? { details: { activeRpcHost: diag.activeRpcHost } } : {}),
       });
     }
 
@@ -1038,6 +1255,11 @@ export class DemoVaultService {
       record.status.stage === 'READY_FOR_JUDGE' &&
       record.status.proposals.length >= 2;
 
+    const diag = this.captureRpcDiagnostics();
+    if (diag) {
+      record.rpcDiagnostics = diag;
+    }
+
     await this.kv.put(
       `${SESSION_KEY_PREFIX}${record.status.sessionId}`,
       JSON.stringify(record),
@@ -1051,30 +1273,44 @@ export class DemoVaultService {
     this.onStageChange?.(record.status.stage, { ...record.status });
   }
 
-  async getSessionStatus(sessionId: string): Promise<DemoSessionStatus | null> {
+  async getSessionStatus(
+    sessionId: string
+  ): Promise<DemoSessionStatusWithDiagnostics | null> {
     const record = await this.loadRecord(sessionId);
     if (!record) return null;
-    return {
-      ...record.status,
-      ready:
-        record.status.stage === 'READY_FOR_JUDGE' &&
-        record.status.proposals.length >= 2,
-    };
+    return this.formatSessionResponse(record);
   }
 
-  async resumeSession(sessionId: string): Promise<DemoSessionStatus> {
-    const record = await this.loadRecord(sessionId);
+  async resumeSession(
+    sessionId: string,
+    options: { expectedJudgeWallet?: string } = {}
+  ): Promise<DemoSessionStatusWithDiagnostics> {
+    const trimmedId = sessionId.trim();
+    const record = await this.loadRecord(trimmedId);
     if (!record) {
       throw new DemoVaultError({
         statusCode: 404,
         code: 'NOT_FOUND',
-        message: `Demo session '${sessionId}' was not found.`,
+        message: `Demo session '${trimmedId}' was not found.`,
         retryable: false,
       });
     }
 
+    if (
+      options.expectedJudgeWallet &&
+      record.status.judgeWallet !== options.expectedJudgeWallet
+    ) {
+      throw new DemoVaultError({
+        statusCode: 403,
+        code: 'INVALID_REQUEST',
+        message: `Demo session '${trimmedId}' does not belong to the specified judgeWallet.`,
+        retryable: false,
+        details: { field: 'resumeSessionId' },
+      });
+    }
+
     if (record.status.stage === 'READY_FOR_JUDGE' && record.status.ready) {
-      return record.status;
+      return this.formatSessionResponse(record);
     }
 
     await this.enforceDevnetGenesisHash();
@@ -1082,11 +1318,13 @@ export class DemoVaultService {
   }
 
   async createOrResumeSession(params: {
-    judgeWallet: string;
+    judgeWallet?: string;
+    resumeSessionId?: string;
+    resume?: boolean;
     cluster?: SolanaCluster;
     clientIp: string;
     forceNew?: boolean;
-  }): Promise<DemoSessionStatus> {
+  }): Promise<DemoSessionStatusWithDiagnostics> {
     const requestedCluster = params.cluster ?? 'devnet';
     if (requestedCluster !== 'devnet') {
       throw new DemoVaultError({
@@ -1099,7 +1337,15 @@ export class DemoVaultService {
       });
     }
 
-    const judgePubkey = validatePublicKeyString(params.judgeWallet, 'judgeWallet');
+    const explicitResumeSessionId = params.resumeSessionId?.trim();
+    if (explicitResumeSessionId) {
+      const expectedJudgeWallet = params.judgeWallet?.trim()
+        ? validatePublicKeyString(params.judgeWallet, 'judgeWallet').toBase58()
+        : undefined;
+      return this.resumeSession(explicitResumeSessionId, { expectedJudgeWallet });
+    }
+
+    const judgePubkey = validatePublicKeyString(params.judgeWallet ?? '', 'judgeWallet');
     const judgeWallet = judgePubkey.toBase58();
     const proposerWallet = this.adapter.getProposerPublicKey();
 
@@ -1118,7 +1364,8 @@ export class DemoVaultService {
     await this.enforceDevnetGenesisHash();
 
     // Check if an existing session for this judgeWallet can be returned or resumed
-    if (!params.forceNew) {
+    const shouldAllowResume = params.resume === true || !params.forceNew;
+    if (shouldAllowResume) {
       const existingSessionId = await this.kv.get(
         `${WALLET_ACTIVE_SESSION_PREFIX}${judgeWallet}`
       );
@@ -1129,7 +1376,7 @@ export class DemoVaultService {
             existingRecord.status.stage === 'READY_FOR_JUDGE' &&
             existingRecord.status.ready
           ) {
-            return existingRecord.status;
+            return this.formatSessionResponse(existingRecord);
           }
           // Resume interrupted/failed session from lastCompletedStage without double-counting rate limit
           return this.advanceStateMachine(existingRecord);
@@ -1193,7 +1440,7 @@ export class DemoVaultService {
 
   private async advanceStateMachine(
     record: PersistedDemoSession
-  ): Promise<DemoSessionStatus> {
+  ): Promise<DemoSessionStatusWithDiagnostics> {
     record.attempts += 1;
     record.status.errorMessage = null;
 
@@ -1241,12 +1488,18 @@ export class DemoVaultService {
         const cachedMint =
           record.trapMint ??
           this.configuredTrapMint ??
-          (await this.kv.get(SHARED_TRAP_MINT_KEY));
+          (await this.kv.get(SHARED_TRAP_MINT_KV_KEY));
 
         const res = await this.adapter.ensureDemoAssets({
           vaultPda: record.status.vaultPda,
           existingTrapMint: cachedMint,
           trapRecipient: record.trapRecipient,
+          onTrapMintResolved: async (resolvedMint) => {
+            record.trapMint = resolvedMint;
+            await this.kv.put(SHARED_TRAP_MINT_KV_KEY, resolvedMint, {
+              expirationTtl: SHARED_TRAP_MINT_TTL_SECONDS,
+            });
+          },
         });
         record.trapMint = res.trapMint;
         record.vaultTrapAta = res.vaultTrapAta;
@@ -1257,8 +1510,8 @@ export class DemoVaultService {
             record.status.fundingSignatures.push(sig);
           }
         }
-        await this.kv.put(SHARED_TRAP_MINT_KEY, res.trapMint, {
-          expirationTtl: 60 * 60 * 24 * 30,
+        await this.kv.put(SHARED_TRAP_MINT_KV_KEY, res.trapMint, {
+          expirationTtl: SHARED_TRAP_MINT_TTL_SECONDS,
         });
         record.status.stage = 'DEMO_ASSETS_READY';
         record.status.ready = false;
@@ -1352,25 +1605,25 @@ export class DemoVaultService {
         await this.saveRecord(record);
       }
 
-      return record.status;
+      return this.formatSessionResponse(record);
     } catch (err) {
       if (err instanceof DemoVaultError) {
         throw err;
       }
-      const message = err instanceof Error ? err.message : String(err);
+      const message = sanitizeErrorText(err instanceof Error ? err.message : String(err));
       record.status.stage = 'FAILED';
       record.status.ready = false;
       record.status.errorMessage = `Failed after ${record.lastCompletedStage}: ${message}`;
       await this.saveRecord(record);
-      return record.status;
+      return this.formatSessionResponse(record);
     }
   }
 }
 
 export function createDemoVaultService(env?: DemoWorkerEnv): DemoVaultService {
   const proposer = parseProposerKeypair(env?.DEMO_PROPOSER_SECRET_KEY);
-  const rpcUrl = env?.SOLANA_DEVNET_RPC_URL?.trim() || DEFAULT_DEVNET_RPC_URL;
-  const adapter = new SolanaDevnetProvisioningAdapter(rpcUrl, proposer);
+  const rpcPool = ResilientSolanaRpcPool.fromDevnetEnv(env);
+  const adapter = new SolanaDevnetProvisioningAdapter(rpcPool, proposer);
   const kv = createDemoKvStore(env);
   return new DemoVaultService({
     kv,
@@ -1417,11 +1670,14 @@ export function createDemoRoutes(
 
   /**
    * POST /v1/demo/session
+   * Supports:
+   *   - { judgeWallet, cluster?: 'devnet', resume?: boolean, forceNew?: boolean }
+   *   - { resumeSessionId, judgeWallet?, cluster?: 'devnet' }
    */
   router.post('/session', async (c) => {
-    let payload: Partial<CreateDemoSessionRequest>;
+    let payload: CreateOrResumeDemoSessionRequest;
     try {
-      payload = (await c.req.json()) as Partial<CreateDemoSessionRequest>;
+      payload = (await c.req.json()) as CreateOrResumeDemoSessionRequest;
     } catch {
       return c.json(
         demoErrorResponse('INVALID_REQUEST', 'Request body must be valid JSON.', false),
@@ -1429,16 +1685,7 @@ export function createDemoRoutes(
       );
     }
 
-    if (!payload || typeof payload.judgeWallet !== 'string') {
-      return c.json(
-        demoErrorResponse('INVALID_REQUEST', 'judgeWallet is required.', false, {
-          field: 'judgeWallet',
-        }),
-        400
-      );
-    }
-
-    const cluster = payload.cluster ?? 'devnet';
+    const cluster = payload?.cluster ?? 'devnet';
     if (cluster !== 'devnet') {
       return c.json(
         demoErrorResponse(
@@ -1451,14 +1698,47 @@ export function createDemoRoutes(
       );
     }
 
+    const resumeSessionId =
+      (typeof payload?.resumeSessionId === 'string' ? payload.resumeSessionId : undefined)
+        ?.trim() ||
+      c.req.query('resumeSessionId')?.trim() ||
+      undefined;
+
+    const judgeWallet =
+      typeof payload?.judgeWallet === 'string' ? payload.judgeWallet.trim() : undefined;
+
+    const queryResume = ['1', 'true'].includes(
+      (c.req.query('resume') ?? '').trim().toLowerCase()
+    );
+    const resume = payload?.resume === true || queryResume;
+    const forceNew = payload?.forceNew === true && !resume;
+
+    if (!resumeSessionId && !judgeWallet) {
+      return c.json(
+        demoErrorResponse(
+          'INVALID_REQUEST',
+          'Either judgeWallet or resumeSessionId is required.',
+          false,
+          { field: 'judgeWallet' }
+        ),
+        400
+      );
+    }
+
     try {
       const service = resolveService(c.env ?? {});
       const status = await service.createOrResumeSession({
-        judgeWallet: payload.judgeWallet,
+        judgeWallet,
+        resumeSessionId,
+        resume,
+        forceNew,
         cluster: 'devnet',
         clientIp: extractClientIp(c.req.raw.headers),
       });
       c.header('Cache-Control', 'no-store');
+      if (status.rpcDiagnostics?.activeRpcHost) {
+        c.header('X-Gatolana-Rpc-Host', status.rpcDiagnostics.activeRpcHost);
+      }
       return c.json(status, status.ready ? 200 : 202);
     } catch (err) {
       if (err instanceof DemoVaultError) {
@@ -1470,7 +1750,9 @@ export function createDemoRoutes(
       return c.json(
         demoErrorResponse(
           'PROVISIONING_FAILED',
-          err instanceof Error ? err.message : 'Unexpected Demo Vault error.',
+          sanitizeErrorText(
+            err instanceof Error ? err.message : 'Unexpected Demo Vault error.'
+          ),
           true
         ),
         500
@@ -1512,6 +1794,9 @@ export function createDemoRoutes(
       }
 
       c.header('Cache-Control', 'no-store');
+      if (status.rpcDiagnostics?.activeRpcHost) {
+        c.header('X-Gatolana-Rpc-Host', status.rpcDiagnostics.activeRpcHost);
+      }
       return c.json(status, 200);
     } catch (err) {
       if (err instanceof DemoVaultError) {
@@ -1523,7 +1808,9 @@ export function createDemoRoutes(
       return c.json(
         demoErrorResponse(
           'PROVISIONING_FAILED',
-          err instanceof Error ? err.message : 'Unexpected Demo Vault status error.',
+          sanitizeErrorText(
+            err instanceof Error ? err.message : 'Unexpected Demo Vault status error.'
+          ),
           true
         ),
         500

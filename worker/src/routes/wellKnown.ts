@@ -1,7 +1,8 @@
 /**
- * Well-known, health, and legal routes for Gatolana Worker:
+ * Well-known, health, static favicon fallback, and legal routes for Gatolana Worker:
  *   - GET /health
  *   - GET /.well-known/assetlinks.json
+ *   - GET /favicon.png
  *   - GET /privacy
  *   - GET /terms
  */
@@ -15,6 +16,9 @@ import {
 
 export type WellKnownEnv = WorkerEnv & {
   ANDROID_APP_SHA256?: string;
+  ASSETS?: {
+    fetch: typeof fetch;
+  };
 };
 
 export interface DigitalAssetLinkEntry {
@@ -30,10 +34,45 @@ export const GATOLANA_PACKAGE_NAME = 'app.gatolana.mobile';
 export const GATOLANA_WORKER_SERVICE = 'gatolana-worker';
 export const GATOLANA_WORKER_VERSION = '0.1.0';
 
+// Exact 64x64 PNG bytes matching worker/public/favicon.png (809 bytes) for reliable
+// Worker-level fallback when static ASSETS binding is bypassed or unavailable.
+const FAVICON_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAC8ElEQVR42u1bPWscMRB16R9xldk/ccR/49jC/yDgwPUBVwEX5gzu3AQSksZlCG5SuLu4MKmDXR5sCBiTOI4vh52MeWsv2WxGsqSVtNqTBh637Ie072l20I1GKyvJkilblhfDLC8mWV4cZHlBgeHg4d2GLoiPs7yYBUhaBLzr2AbxQZYX0x4RbwLvPjAlP+ox8SZGMZPXE+HB7WlJMVARYLrEAkxVoj0tOcYyAWYRCDCTTXIoEgw5ASY+X+LF6+/06XRRAseeBZhwAjif3q4//Uov31/Rl/NbahrO4Rru8TFt5gRw1uHm7kU50qqGe/GMy3dyLoBstFXNpVc4E2D0/JwOP87JtqFNtB2sAAhkuqN9c3sPXa9AX229wooAGBG4qI79/kM0XxB9+0F0cXkPHOMcrukY+jb1CisC6I729a+/pEXAPbpeEbQAGNnLn48TbwLPzBc9FQCujJGsu7kp0Abakn0eQQlgMto6XhG8AK7IV0gCxCLAq5PjElEKMHq7R6tbGyVwHJUAdfIVohGAI7+2sxmHABx5oBkHeifAs3dv6Mn+VvnblnzvBNg+OvyHUDOg6ZLvnQAcuboIuuR7J8CHz2csQRA3IR+cAFwC5Or6/wkNR9SEPNrmEiSdCcAlQxY3/KyuLXkAbXNJkU4zQqr/CGUiqJAX/RPsNCMEcOluZHRE83sT8gCXJULfnSdFRV7AfQpVYMS8AMCxCnnO9duMvvWssCgx2gyIJuACX5tv31laXLQW0EYEEXn0Fdy6APL0onUBExFE5NGHjZUiJytDMhFEMUHnm7dF3unSWFsRfJB3vjgqEwHpbS5djnOi1Ldt8l5Wh2WBEUTrkyUci8jbCHidCSAToQqOomDnkrxXAaoCCV3rfYEEN2NUWT7HPTbrAIIRoAqOslIZXPNUI0SdFEnJps5tp7Y2iqS8lsnV44Lr7121TM57oSTc3ZfLP1ooGX2pbCqWTuXyacNE2jKTNk2lbXNp42TaOpssMrsD8E9nAa3WB9sAAAAASUVORK5CYII=';
+
+let cachedFaviconBytes: Uint8Array<ArrayBuffer> | null = null;
+
+function getFallbackFaviconBytes(): Uint8Array<ArrayBuffer> {
+  if (!cachedFaviconBytes) {
+    const binary = atob(FAVICON_PNG_BASE64);
+    const buffer = new ArrayBuffer(binary.length);
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    cachedFaviconBytes = bytes;
+  }
+  return cachedFaviconBytes;
+}
+
+/**
+ * Normalizes a SHA-256 certificate fingerprint into Android Digital Asset Links
+ * uppercase colon-separated form (`XX:XX:...`, 32 byte pairs).
+ * Accepts colon-separated, hyphen-separated, or contiguous 64-hex-char inputs.
+ */
+export function normalizeSha256Fingerprint(raw: string): string | null {
+  const compact = raw.trim().replace(/[:-]/g, '').toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(compact)) {
+    return null;
+  }
+  const pairs = compact.match(/.{2}/g);
+  return pairs ? pairs.join(':') : null;
+}
+
 /**
  * Parses configured SHA-256 Android signing certificate fingerprints from
  * `ANDROID_APP_SHA256` (primary) and `ANDROID_RELEASE_SHA256` (Wave 0 contract fallback).
- * Supports single or comma/whitespace-separated fingerprints and deduplicates entries.
+ * Supports single or comma/whitespace-separated fingerprints, normalizes to uppercase
+ * colon-separated format, and deduplicates entries while preserving order.
  */
 export function resolveAndroidSha256Fingerprints(env?: WellKnownEnv): string[] {
   const sources = [env?.ANDROID_APP_SHA256, env?.ANDROID_RELEASE_SHA256];
@@ -42,9 +81,9 @@ export function resolveAndroidSha256Fingerprints(env?: WellKnownEnv): string[] {
 
   for (const raw of sources) {
     if (!raw) continue;
-    for (const part of raw.split(/[,\s]+/)) {
-      const normalized = part.trim().toUpperCase();
-      if (normalized.length > 0 && !seen.has(normalized)) {
+    for (const part of raw.split(/[,;\s]+/)) {
+      const normalized = normalizeSha256Fingerprint(part);
+      if (normalized && !seen.has(normalized)) {
         seen.add(normalized);
         fingerprints.push(normalized);
       }
@@ -175,9 +214,42 @@ export function createWellKnownRoutes(): Hono<{ Bindings: WellKnownEnv }> {
   });
 
   router.get('/.well-known/assetlinks.json', (c) => {
-    c.header('Cache-Control', 'public, max-age=300');
-    c.header('Content-Type', 'application/json; charset=utf-8');
-    return c.json(buildAssetLinksPayload(c.env));
+    const payload = JSON.stringify(buildAssetLinksPayload(c.env));
+    return c.body(payload, 200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'public, max-age=300',
+    });
+  });
+
+  router.get('/favicon.png', async (c) => {
+    if (c.env?.ASSETS && typeof c.env.ASSETS.fetch === 'function') {
+      try {
+        const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+        if (assetRes.ok) {
+          const headers = new Headers(assetRes.headers);
+          if (!headers.get('Content-Type')) {
+            headers.set('Content-Type', 'image/png');
+          }
+          headers.set('Cache-Control', 'public, max-age=86400');
+          return new Response(assetRes.body, {
+            status: 200,
+            headers,
+          });
+        }
+      } catch {
+        // Fall through to embedded PNG bytes
+      }
+    }
+
+    const bytes = getFallbackFaviconBytes();
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/png',
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'public, max-age=86400',
+      },
+    });
   });
 
   router.get('/privacy', (c) => {

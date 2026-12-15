@@ -214,7 +214,8 @@ fun SunlitPillBadge(
                     fontWeight = FontWeight.SemiBold,
                 ),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
             )
         }
     }
@@ -285,7 +286,7 @@ fun ClusterBadge(
         cluster == SolanaCluster.DEVNET && isDevnetDemo -> "DEVNET DEMO"
         cluster == SolanaCluster.DEVNET -> "DEVNET"
         isReferenceOnly -> "MAINNET REF"
-        else -> "MAINNET-BETA"
+        else -> "MAINNET"
     }
     val (fg, bg) = when (cluster) {
         SolanaCluster.DEVNET -> SunlitPalette.Warning to SunlitPalette.WarningSoft
@@ -295,11 +296,38 @@ fun ClusterBadge(
             SunlitPalette.Positive to SunlitPalette.PositiveSoft
         }
     }
-    SunlitPillBadge(
-        text = label,
-        textColor = fg,
-        containerColor = bg,
+    Surface(
         modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = bg,
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.25f)),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = fg,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+fun NetworkBadge(
+    cluster: SolanaCluster,
+    modifier: Modifier = Modifier,
+    isDevnetDemo: Boolean = false,
+    isReferenceOnly: Boolean = false,
+) {
+    ClusterBadge(
+        cluster = cluster,
+        modifier = modifier,
+        isDevnetDemo = isDevnetDemo,
+        isReferenceOnly = isReferenceOnly,
     )
 }
 
@@ -475,12 +503,12 @@ fun AssetChangesCard(
 ) {
     SunlitCard(modifier = modifier) {
         SunlitSectionHeader(
-            title = "A. Asset Changes",
+            title = "Asset changes",
             subtitle = when (category) {
-                TransactionCategory.TRANSFER -> "Outgoing transfer to recipient — not calculated as a trade loss"
-                TransactionCategory.SWAP -> "Swap inputs and outputs with separated valuation figures"
-                TransactionCategory.PERMISSION_CHANGE -> "Authority / delegate update (no direct token swap)"
-                else -> "Requested, simulated, reference, and confirmed values shown separately"
+                TransactionCategory.TRANSFER -> "Outgoing transfer"
+                TransactionCategory.SWAP -> "Swap"
+                TransactionCategory.PERMISSION_CHANGE -> "Authority update"
+                else -> null
             },
             icon = Icons.Rounded.AccountBalanceWallet,
             iconTint = SunlitPalette.Action,
@@ -495,7 +523,7 @@ fun AssetChangesCard(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "No direct token balance movements decoded from these instructions.",
+                    text = "No token balance changes detected.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SunlitPalette.TextSecondary,
                     modifier = Modifier.padding(12.dp),
@@ -748,8 +776,7 @@ fun MarketQualityCard(
 ) {
     SunlitCard(modifier = modifier) {
         SunlitSectionHeader(
-            title = "B. Market Quality (CoinGecko)",
-            subtitle = "Reference price, pool depth, age, volume & holder concentration",
+            title = "Market data",
             icon = Icons.Rounded.QueryStats,
             iconTint = SunlitPalette.Positive,
         )
@@ -824,7 +851,11 @@ fun MarketQualityTokenBlock(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+            ) {
                 Text(
                     text = displayTitle,
                     style = MaterialTheme.typography.titleMedium,
@@ -834,6 +865,8 @@ fun MarketQualityTokenBlock(
                 Text(
                     text = truncateAddress(info.mint, 8, 6),
                     style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             ClusterBadge(
@@ -1029,17 +1062,16 @@ fun PermissionChangesCard(
         },
     ) {
         SunlitSectionHeader(
-            title = "C. Permission Changes",
-            subtitle = "Strictly separated between existing mint properties and new proposal actions",
+            title = "Risks & permissions",
             icon = Icons.Rounded.Security,
             iconTint = if (hasCriticalOrHigh) SunlitPalette.Critical else SunlitPalette.Positive,
         )
 
-        // Subsection 1: Changes in this proposal
+        // Subsection 1: Changes in this transaction
         PermissionSubsection(
-            heading = "Changes in this proposal",
+            heading = "Changes in this transaction",
             count = proposalPermissionChanges.size,
-            emptyText = "No delegate approvals or authority changes proposed by this transaction.",
+            emptyText = "No delegate approvals or authority changes.",
             items = proposalPermissionChanges,
         )
 
@@ -1049,7 +1081,7 @@ fun PermissionChangesCard(
         PermissionSubsection(
             heading = "Existing token permissions",
             count = existingTokenPermissions.size,
-            emptyText = "No active mint/freeze authority or elevated Token-2022 extensions detected.",
+            emptyText = "No active mint/freeze authority or elevated Token-2022 extensions.",
             items = existingTokenPermissions,
         )
     }
@@ -1243,8 +1275,13 @@ fun TokenInspectionSummaryCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Token Inspection Result",
+                text = "Token details",
                 style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
             )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),

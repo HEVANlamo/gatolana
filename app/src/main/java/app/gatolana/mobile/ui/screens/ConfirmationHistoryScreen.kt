@@ -173,7 +173,7 @@ fun ConfirmationHistoryScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Confirmation & History",
+                        text = "History",
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -239,8 +239,8 @@ fun ConfirmationHistoryScreen(
             // 2. Recent Locally Persisted Review & Decision History
             SunlitCard {
                 SunlitSectionHeader(
-                    title = "Local Review & Decision History",
-                    subtitle = "${state.historyItems.size} item(s) stored on device (zero secrets)",
+                    title = "Activity",
+                    subtitle = "${state.historyItems.size} item(s) stored locally",
                     icon = Icons.Rounded.History,
                     iconTint = SunlitPalette.Action,
                 )
@@ -284,11 +284,11 @@ fun ConfirmationHistoryScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = "No recorded decisions yet",
+                                text = "No activity yet",
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                text = "Signed Squads votes, executions, and token inspections appear here with direct Solana Explorer links.",
+                                text = "Reviewed transactions and token checks appear here.",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -337,49 +337,49 @@ private fun LiveSubmissionCard(
             SunlitPalette.TextSecondary,
             SunlitPalette.SurfaceSubtle,
             Icons.Rounded.HourglassTop,
-            "Ready to Submit",
-            "Select Approve, Reject, or Execute from Transaction Review to sign via MWA / Seeker Connect.",
+            "Ready to submit",
+            "Review a transaction and continue to your connected wallet to sign.",
         )
         SubmissionState.AWAITING_WALLET -> SubmissionVisual(
             SunlitPalette.Action,
             SunlitPalette.ActionSoft,
             Icons.Rounded.HourglassTop,
-            "Awaiting Wallet Signature",
-            "Review the transaction prompt in your connected wallet app (FakeWallet or Seed Vault).",
+            "Awaiting wallet signature",
+            "Confirm the transaction in your connected wallet.",
         )
         SubmissionState.SUBMITTED -> SubmissionVisual(
             SunlitPalette.Action,
             SunlitPalette.ActionSoft,
             Icons.Rounded.HourglassTop,
-            "Transaction Submitted",
-            "Waiting for Solana RPC confirmation on ${active.cluster.name}.",
+            "Transaction submitted",
+            "Waiting for Solana RPC confirmation.",
         )
         SubmissionState.CONFIRMED -> SubmissionVisual(
             SunlitPalette.Positive,
             SunlitPalette.PositiveSoft,
             Icons.Rounded.CheckCircle,
-            "Confirmed On-Chain",
-            "Your decision has been confirmed on Solana. Verify the transaction on Solana Explorer below.",
+            "Confirmed on-chain",
+            "Transaction confirmed on Solana. Verify on Explorer below.",
         )
         SubmissionState.USER_CANCELLED -> SubmissionVisual(
             SunlitPalette.Warning,
             SunlitPalette.WarningSoft,
             Icons.Rounded.WarningAmber,
-            "Signing Cancelled in Wallet",
-            "No transaction was broadcast. You can return to review or retry signing anytime.",
+            "Signing cancelled",
+            "No transaction was broadcast.",
         )
         SubmissionState.CONFIRMATION_UNKNOWN -> SubmissionVisual(
             SunlitPalette.Warning,
             SunlitPalette.WarningSoft,
             Icons.Rounded.WarningAmber,
-            "Confirmation Status Unknown",
-            "The transaction may still land on-chain. Check Solana Explorer before resubmitting.",
+            "Status unknown",
+            "Check Solana Explorer before resubmitting.",
         )
         SubmissionState.FAILED -> SubmissionVisual(
             SunlitPalette.Critical,
             SunlitPalette.CriticalSoft,
             Icons.Rounded.ErrorOutline,
-            "Submission Failed",
+            "Submission failed",
             active.errorMessage ?: "The transaction failed to sign or confirm.",
         )
     }
@@ -398,6 +398,9 @@ private fun LiveSubmissionCard(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
             ) {
                 if (isInFlight) {
                     CircularProgressIndicator(
@@ -416,6 +419,8 @@ private fun LiveSubmissionCard(
                 Text(
                     text = headline,
                     style = MaterialTheme.typography.titleMedium.copy(color = accent),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             ClusterBadge(cluster = active.cluster)

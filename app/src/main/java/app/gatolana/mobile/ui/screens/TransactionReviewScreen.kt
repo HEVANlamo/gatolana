@@ -82,6 +82,7 @@ data class TransactionReviewUiState(
     val connectedWalletAddress: String? = null,
     val canCombineApproveAndExecute: Boolean? = null,
     val localValidationWarnings: List<String> = emptyList(),
+    val isSquadsProposal: Boolean? = null,
 )
 
 /**
@@ -111,6 +112,9 @@ fun TransactionReviewScreen(
     modifier: Modifier = Modifier,
 ) {
     val review = state.review
+    val isSquadsFlow = state.isSquadsProposal ?: (
+        review != null && (review.transactionIndex != "0" || review.multisigPda != review.proposalPda)
+        )
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -119,7 +123,7 @@ fun TransactionReviewScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Transaction Review",
+                        text = "Review transaction",
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -166,9 +170,10 @@ fun TransactionReviewScreen(
             if (review != null) {
                 DecisionActionBar(
                     review = review,
+                    isSquadsFlow = isSquadsFlow,
                     connectedWalletAddress = state.connectedWalletAddress,
                     canCombineApproveAndExecute = state.canCombineApproveAndExecute
-                        ?: isApproveAndExecuteEligible(review.lifecycle),
+                        ?: (isSquadsFlow && isApproveAndExecuteEligible(review.lifecycle)),
                     onReject = onReject,
                     onApprove = onApprove,
                     onExecuteOnly = onExecuteOnly,
@@ -190,13 +195,8 @@ fun TransactionReviewScreen(
                     CircularProgressIndicator(color = SunlitPalette.Action)
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = "Independently verifying proposal on-chain...",
+                        text = "Verifying on-chain...",
                         style = MaterialTheme.typography.titleMedium,
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Decoding Squads accounts, Token-2022 extensions & CoinGecko market quality.",
-                        style = MaterialTheme.typography.bodySmall,
                     )
                 }
             }
@@ -221,13 +221,13 @@ fun TransactionReviewScreen(
                                 tint = if (state.errorMessage != null) SunlitPalette.Critical else SunlitPalette.TextSecondary,
                             )
                             Text(
-                                text = if (state.errorMessage != null) "Unable to Load Proposal" else "No Proposal Selected",
+                                text = if (state.errorMessage != null) "Unable to load transaction" else "No transaction selected",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                         }
                         Text(
                             text = state.errorMessage
-                                ?: "Scan a Desktop Companion QR code or launch Proposal A / B from your Devnet Demo Session.",
+                                ?: "Scan a QR code or open a transaction from Home.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = SunlitPalette.TextSecondary,
                         )
@@ -236,7 +236,7 @@ fun TransactionReviewScreen(
                                 onClick = onBack,
                                 shape = RoundedCornerShape(12.dp),
                             ) {
-                                Text("Back to Home")
+                                Text("Back")
                             }
                             if (state.errorMessage != null) {
                                 Button(
@@ -309,58 +309,60 @@ fun TransactionReviewScreen(
                             color = SunlitPalette.TextSecondary,
                         )
 
-                        HorizontalDivider(color = SunlitPalette.Border)
+                        if (isSquadsFlow) {
+                            HorizontalDivider(color = SunlitPalette.Border)
 
-                        // Independent Squads v4 lifecycle badges
-                        val lc = review.lifecycle
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            ProposalStatusBadge(status = lc.proposalStatus)
-                            ExecutionStateBadge(state = lc.executionState)
-                            SunlitPillBadge(
-                                text = "Approvals ${lc.approvalsCount}/${lc.threshold}",
-                                textColor = SunlitPalette.TextPrimary,
-                                containerColor = SunlitPalette.SurfaceSubtle,
-                                borderColor = SunlitPalette.Border,
-                            )
-                            if (lc.rejectionsCount > 0) {
+                            // Independent Squads v4 lifecycle badges
+                            val lc = review.lifecycle
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ProposalStatusBadge(status = lc.proposalStatus)
+                                ExecutionStateBadge(state = lc.executionState)
                                 SunlitPillBadge(
-                                    text = "Rejections ${lc.rejectionsCount}",
-                                    textColor = SunlitPalette.Critical,
-                                    containerColor = SunlitPalette.CriticalSoft,
+                                    text = "Approvals ${lc.approvalsCount}/${lc.threshold}",
+                                    textColor = SunlitPalette.TextPrimary,
+                                    containerColor = SunlitPalette.SurfaceSubtle,
+                                    borderColor = SunlitPalette.Border,
                                 )
+                                if (lc.rejectionsCount > 0) {
+                                    SunlitPillBadge(
+                                        text = "Rejections ${lc.rejectionsCount}",
+                                        textColor = SunlitPalette.Critical,
+                                        containerColor = SunlitPalette.CriticalSoft,
+                                    )
+                                }
+                                if (lc.isStale) {
+                                    SunlitPillBadge(
+                                        text = "STALE",
+                                        textColor = SunlitPalette.Warning,
+                                        containerColor = SunlitPalette.WarningSoft,
+                                    )
+                                }
+                                if (lc.timeLockSeconds > 0L) {
+                                    SunlitPillBadge(
+                                        text = "Timelock ${lc.timeLockSeconds}s",
+                                        textColor = SunlitPalette.Warning,
+                                        containerColor = SunlitPalette.WarningSoft,
+                                        icon = Icons.Rounded.Schedule,
+                                    )
+                                }
+                                if (!lc.memberPermissions.canExecute && lc.memberPermissions.canVote) {
+                                    SunlitPillBadge(
+                                        text = "Vote-Only Member",
+                                        textColor = SunlitPalette.Warning,
+                                        containerColor = SunlitPalette.WarningSoft,
+                                    )
+                                }
                             }
-                            if (lc.isStale) {
-                                SunlitPillBadge(
-                                    text = "STALE",
-                                    textColor = SunlitPalette.Warning,
-                                    containerColor = SunlitPalette.WarningSoft,
-                                )
-                            }
-                            if (lc.timeLockSeconds > 0L) {
-                                SunlitPillBadge(
-                                    text = "Timelock ${lc.timeLockSeconds}s",
-                                    textColor = SunlitPalette.Warning,
-                                    containerColor = SunlitPalette.WarningSoft,
-                                    icon = Icons.Rounded.Schedule,
-                                )
-                            }
-                            if (!lc.memberPermissions.canExecute && lc.memberPermissions.canVote) {
-                                SunlitPillBadge(
-                                    text = "Vote-Only Member",
-                                    textColor = SunlitPalette.Warning,
-                                    containerColor = SunlitPalette.WarningSoft,
-                                )
-                            }
+
+                            CopyableAddressRow(label = "Multisig PDA", address = review.multisigPda)
+                            CopyableAddressRow(label = "Proposal #${review.transactionIndex}", address = review.proposalPda)
                         }
-
-                        CopyableAddressRow(label = "Multisig PDA", address = review.multisigPda)
-                        CopyableAddressRow(label = "Proposal #${review.transactionIndex}", address = review.proposalPda)
                     }
 
-                    // Warning Callout Card (Review warnings + Local validation warnings)
+                    // Risks Callout Card (Review warnings + Local validation warnings)
                     val combinedWarnings = (state.localValidationWarnings + review.warnings).distinct()
                     if (combinedWarnings.isNotEmpty()) {
                         Surface(
@@ -384,7 +386,7 @@ fun TransactionReviewScreen(
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Text(
-                                        text = "Review Warnings (${combinedWarnings.size})",
+                                        text = "Risks (${combinedWarnings.size})",
                                         style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.Critical),
                                     )
                                 }
@@ -447,11 +449,11 @@ fun TransactionReviewScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = "Technical Details",
+                                        text = "Technical details",
                                         style = MaterialTheme.typography.titleMedium,
                                     )
                                     Text(
-                                        text = "Decoded instructions, accounts, Squads state & copyable JSON",
+                                        text = "Instructions, accounts & JSON",
                                         style = MaterialTheme.typography.bodySmall,
                                     )
                                 }
@@ -475,6 +477,7 @@ fun TransactionReviewScreen(
 @Composable
 private fun DecisionActionBar(
     review: NormalizedReviewModel,
+    isSquadsFlow: Boolean,
     connectedWalletAddress: String?,
     canCombineApproveAndExecute: Boolean,
     onReject: () -> Unit,
@@ -491,7 +494,7 @@ private fun DecisionActionBar(
         lc.memberPermissions.canVote &&
         !lc.isStale &&
         !isSubmitting
-    val canExecuteStandalone = isWalletConnected &&
+    val canExecuteStandalone = isSquadsFlow && isWalletConnected &&
         lc.executionState == ExecutionState.EXECUTABLE &&
         lc.memberPermissions.canExecute &&
         !isSubmitting
@@ -518,6 +521,7 @@ private fun DecisionActionBar(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
                         if (isSubmitting) {
                             CircularProgressIndicator(
@@ -528,11 +532,11 @@ private fun DecisionActionBar(
                         }
                         Text(
                             text = when (lc.submissionState) {
-                                SubmissionState.AWAITING_WALLET -> "Waiting for MWA wallet signature..."
-                                SubmissionState.SUBMITTED -> "Transaction submitted — awaiting confirmation..."
+                                SubmissionState.AWAITING_WALLET -> "Waiting for wallet signature..."
+                                SubmissionState.SUBMITTED -> "Submitted — awaiting confirmation..."
                                 SubmissionState.CONFIRMED -> "Confirmed on chain"
-                                SubmissionState.USER_CANCELLED -> "Signing cancelled in wallet"
-                                SubmissionState.CONFIRMATION_UNKNOWN -> "Confirmation uncertain — check Explorer"
+                                SubmissionState.USER_CANCELLED -> "Cancelled in wallet"
+                                SubmissionState.CONFIRMATION_UNKNOWN -> "Status unknown — check Explorer"
                                 SubmissionState.FAILED -> "Submission failed"
                                 SubmissionState.IDLE -> ""
                             },
@@ -560,7 +564,46 @@ private fun DecisionActionBar(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Connect Wallet to Approve or Reject")
+                    Text("Connect wallet")
+                }
+            } else if (!isSquadsFlow) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onReject,
+                        enabled = !isSubmitting,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 13.dp),
+                        border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = SunlitPalette.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    Button(
+                        onClick = { onApprove(false) },
+                        enabled = !isSubmitting,
+                        modifier = Modifier.weight(1.4f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(vertical = 13.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SunlitPalette.Action,
+                            contentColor = Color.White,
+                            disabledContainerColor = SunlitPalette.Border,
+                            disabledContentColor = SunlitPalette.TextSecondary,
+                        ),
+                    ) {
+                        Text(
+                            text = "Continue to wallet",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             } else {
                 // Helper notice when actions are constrained by Squads v4 rules

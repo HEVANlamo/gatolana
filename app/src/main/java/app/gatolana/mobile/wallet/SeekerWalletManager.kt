@@ -7,6 +7,7 @@ import app.gatolana.mobile.BuildConfig
 import app.gatolana.mobile.data.ApiResult
 import app.gatolana.mobile.data.BuildVoteRequest
 import app.gatolana.mobile.data.ConfirmationOutcome
+import app.gatolana.mobile.data.DirectTransferDraft
 import app.gatolana.mobile.data.NormalizedReviewModel
 import app.gatolana.mobile.data.ProxyApiClient
 import app.gatolana.mobile.data.SolanaCluster
@@ -28,6 +29,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.ByteArrayOutputStream
+import java.math.BigDecimal
+import java.math.BigInteger
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
 
 data class WalletSessionState(
@@ -40,6 +47,14 @@ data class WalletSessionState(
     val isConnecting: Boolean = false,
     val deviceRunningAppLabel: String = defaultDeviceLabel(),
     val lastError: String? = null,
+    val walletName: String? = null,
+    val capabilities: WalletCapabilities = WalletCapabilities(
+        supportsLegacy = true,
+        supportsV0 = true,
+        supportsSignAndSend = supportsSignAndSendTransactions,
+        activeCluster = activeCluster,
+    ),
+    val detectedWallets: List<DetectedWalletInfo> = emptyList(),
 ) {
     val isConnected: Boolean get() = !connectedAddress.isNullOrBlank()
     val mwaChainId: String get() = activeCluster.toMwaChainId()
@@ -71,8 +86,9 @@ data class SigningOutcome(
 )
 
 /**
- * Abstraction over Seeker Connect / MWA 2.0 wallet operations so all signing,
- * combine-vs-2-step, verification refusal, cancellation, and confirmation flows
+ * Abstraction over MWA 2.0 / Seeker Connect wallet operations so multi-wallet connection,
+ * wallet switching, combine-vs-2-step Squads rules, direct SOL/SPL/Token-2022 transfers,
+ * raw transaction signing, verification refusal, cancellation, and confirmation flows
  * are deterministically testable on the JVM.
  */
 interface WalletAdapterBridge {
@@ -91,39 +107,85 @@ interface WalletAdapterBridge {
         cluster: SolanaCluster,
         unsignedTxBytes: ByteArray,
     ): ByteArray
+
+    /**
+     * Clears persisted authorization tokens and cached wallet URI bindings for [cluster].
+     */
+    suspend fun clearAuthorizationCache(cluster: SolanaCluster) {
+        disconnect(cluster)
+    }
+
+    /**
+     * Initiates a fresh MWA session forcing the OS `solana-wallet://` chooser so the user
+     * can switch freely across all installed MWA wallets.
+     */
+    suspend fun connectWithPicker(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+    ): StoredAuthorization = connect(host, cluster)
+
+    /**
+     * Lists installed `solana-wallet://` handlers reported by [WalletRegistry].
+     */
+    fun detectedWallets(): List<DetectedWalletInfo> = emptyList()
 }
 
 class SeekerConnectWalletBridge(
     application: Application,
     val dialogs: SeekerConnectDialogState,
     identityUri: String = BuildConfig.DAPP_IDENTITY_URI,
+    private val walletRegistry: WalletRegistry = WalletRegistry(application),
 ) : WalletAdapterBridge {
 
-    private val identity = DappIdentity(
-        name = "Gatolana",
-        uri = identityUri.trimEnd('/'),
-        icon = "favicon.png",
-    )
+    val dappIdentity: DappIdentity = buildDappIdentity(identityUri)
 
     private val mwaLink = MwaSeekerLink(application)
 
+    private val devnetAuthCache = SharedPreferencesAuthorizationCache(application, AUTH_CACHE_DEVNET)
+    private val mainnetAuthCache = SharedPreferencesAuthorizationCache(application, AUTH_CACHE_MAINNET)
+
     private val devnetClient = SeekerConnect(
         SeekerConnectConfig(
-            identity = identity,
+            identity = dappIdentity,
             chain = SolanaCluster.DEVNET.toMwaChainId(),
         ),
         mwaLink,
-        SharedPreferencesAuthorizationCache(application, "gatolana_mwa_auth_devnet"),
+        devnetAuthCache,
         dialogs,
     )
 
     private val mainnetClient = SeekerConnect(
         SeekerConnectConfig(
-            identity = identity,
+            identity = dappIdentity,
             chain = SolanaCluster.MAINNET_BETA.toMwaChainId(),
         ),
         mwaLink,
-        SharedPreferencesAuthorizationCache(application, "gatolana_mwa_auth_mainnet"),
+        mainnetAuthCache,
+        dialogs,
+    )
+
+    // Uses an unroutable firstConnectWalletBaseUri sentinel so MwaSeekerLink falls through
+    // to the generic `solana-wallet:/v1/associate/local` chooser even when a certified wallet
+    // handles `https://connect.solanamobile.com`.
+    private val devnetPickerClient = SeekerConnect(
+        SeekerConnectConfig(
+            identity = dappIdentity,
+            chain = SolanaCluster.DEVNET.toMwaChainId(),
+            firstConnectWalletBaseUri = FORCE_PICKER_SENTINEL_URI,
+        ),
+        mwaLink,
+        devnetAuthCache,
+        dialogs,
+    )
+
+    private val mainnetPickerClient = SeekerConnect(
+        SeekerConnectConfig(
+            identity = dappIdentity,
+            chain = SolanaCluster.MAINNET_BETA.toMwaChainId(),
+            firstConnectWalletBaseUri = FORCE_PICKER_SENTINEL_URI,
+        ),
+        mwaLink,
+        mainnetAuthCache,
         dialogs,
     )
 
@@ -132,8 +194,21 @@ class SeekerConnectWalletBridge(
         SolanaCluster.MAINNET_BETA -> mainnetClient
     }
 
+    private fun pickerClientFor(cluster: SolanaCluster): SeekerConnect<ComponentActivity> = when (cluster) {
+        SolanaCluster.DEVNET -> devnetPickerClient
+        SolanaCluster.MAINNET_BETA -> mainnetPickerClient
+    }
+
+    private fun authCacheFor(cluster: SolanaCluster): SharedPreferencesAuthorizationCache = when (cluster) {
+        SolanaCluster.DEVNET -> devnetAuthCache
+        SolanaCluster.MAINNET_BETA -> mainnetAuthCache
+    }
+
     override fun walletAvailability(cluster: SolanaCluster): WalletAvailability =
         clientFor(cluster).walletAvailability()
+
+    override fun detectedWallets(): List<DetectedWalletInfo> =
+        walletRegistry.detectInstalledWallets()
 
     override suspend fun restore(cluster: SolanaCluster): StoredAuthorization? =
         clientFor(cluster).restore()
@@ -145,6 +220,26 @@ class SeekerConnectWalletBridge(
 
     override suspend fun disconnect(cluster: SolanaCluster) {
         clientFor(cluster).disconnect()
+        pickerClientFor(cluster).disconnect()
+        authCacheFor(cluster).clear()
+    }
+
+    override suspend fun clearAuthorizationCache(cluster: SolanaCluster) {
+        runCatching { clientFor(cluster).disconnect() }
+        runCatching { pickerClientFor(cluster).disconnect() }
+        runCatching { authCacheFor(cluster).clear() }
+    }
+
+    override suspend fun connectWithPicker(
+        host: ComponentActivity?,
+        cluster: SolanaCluster,
+    ): StoredAuthorization {
+        val activity = requireNotNull(host) { "ComponentActivity host is required for MWA wallet switching" }
+        clearAuthorizationCache(cluster)
+        val auth = pickerClientFor(cluster).connect(activity)
+        // Synchronize the newly selected authorization back into the cluster's primary client.
+        runCatching { clientFor(cluster).restore() }
+        return auth
     }
 
     override suspend fun signAndSendTransaction(
@@ -174,12 +269,50 @@ class SeekerConnectWalletBridge(
             payloads = listOf(unsignedTxBytes),
         ).single()
     }
+
+    companion object {
+        const val DAPP_IDENTITY_NAME = "Gatolana"
+        const val DEFAULT_DAPP_IDENTITY_URI = "https://gatolana-worker.hiehie3829.workers.dev"
+        const val DAPP_IDENTITY_ICON_RELATIVE_URI = "/favicon.png"
+        const val AUTH_CACHE_DEVNET = "gatolana_mwa_auth_devnet"
+        const val AUTH_CACHE_MAINNET = "gatolana_mwa_auth_mainnet"
+        private const val FORCE_PICKER_SENTINEL_URI = "gatolana-wallet-picker://choose"
+
+        /**
+         * Builds the verified MWA dApp identity matching `/.well-known/assetlinks.json`:
+         * - Exact origin URI with no trailing slash or path
+         * - Relative icon path `/favicon.png` starting with `/`
+         */
+        fun buildDappIdentity(identityUri: String = BuildConfig.DAPP_IDENTITY_URI): DappIdentity {
+            val normalizedOrigin = normalizeOriginUri(identityUri)
+            return DappIdentity(
+                name = DAPP_IDENTITY_NAME,
+                uri = normalizedOrigin,
+                icon = DAPP_IDENTITY_ICON_RELATIVE_URI,
+            )
+        }
+
+        fun normalizeOriginUri(rawUri: String?): String {
+            val candidate = rawUri?.trim().orEmpty().trimEnd('/')
+            if (candidate.isEmpty()) return DEFAULT_DAPP_IDENTITY_URI
+            val parsed = runCatching { URI(candidate) }.getOrNull()
+            val scheme = parsed?.scheme?.takeIf { it.equals("https", ignoreCase = true) || it.equals("http", ignoreCase = true) }
+            val host = parsed?.host?.takeIf { it.isNotBlank() }
+            return if (scheme != null && host != null) {
+                val portPart = if (parsed.port != -1) ":${parsed.port}" else ""
+                "${scheme.lowercase()}://$host$portPart"
+            } else {
+                candidate
+            }
+        }
+    }
 }
 
 /**
- * Manages MWA 2.0 / Seeker Connect sessions (supporting FakeWallet, Seed Vault, Devnet & Mainnet),
- * enforces the Amendment v1.1 Independent Verification Gate before every signature,
- * executes strict combine-vs-2-step Squads rules, and tracks SubmissionState honestly.
+ * Manages wallet-agnostic MWA 2.0 sessions across any installed `solana-wallet://` handler,
+ * tracks capabilities and active cluster, supports `switchWallet(...)` with full auth-cache reset,
+ * enforces [IndependentVerificationGate] before every signature (Squads proposals, direct SOL/SPL/
+ * Token-2022 transfers, and arbitrary reviewed wire transactions), and tracks [SubmissionState].
  */
 class SeekerWalletManager(
     private val bridge: WalletAdapterBridge,
@@ -189,6 +322,7 @@ class SeekerWalletManager(
     val dialogs: SeekerConnectDialogState = SeekerConnectDialogState(),
     private val confirmationMaxAttempts: Int = 20,
     private val confirmationPollDelayMs: Long = 1_500L,
+    private val walletRegistry: WalletRegistry? = null,
 ) {
     constructor(
         application: Application,
@@ -196,11 +330,16 @@ class SeekerWalletManager(
         proxyApiClient: ProxyApiClient,
         dialogs: SeekerConnectDialogState = SeekerConnectDialogState(),
     ) : this(
-        bridge = SeekerConnectWalletBridge(application, dialogs),
+        bridge = SeekerConnectWalletBridge(
+            application = application,
+            dialogs = dialogs,
+            walletRegistry = WalletRegistry(application),
+        ),
         rpcClient = rpcClient,
         proxyApiClient = proxyApiClient,
         verificationGate = IndependentVerificationGate(rpcClient),
         dialogs = dialogs,
+        walletRegistry = WalletRegistry(application),
     )
 
     private val _walletState = MutableStateFlow(
@@ -208,12 +347,33 @@ class SeekerWalletManager(
             activeCluster = SolanaCluster.DEVNET,
             walletAvailability = runCatching { bridge.walletAvailability(SolanaCluster.DEVNET) }
                 .getOrDefault(WalletAvailability.NONE),
+            detectedWallets = queryDetectedWallets(),
         ),
     )
     val walletState: StateFlow<WalletSessionState> = _walletState.asStateFlow()
 
     private val _submissionState = MutableStateFlow(SubmissionState.IDLE)
     val submissionState: StateFlow<SubmissionState> = _submissionState.asStateFlow()
+
+    fun refreshDetectedWallets(): List<DetectedWalletInfo> {
+        val detected = queryDetectedWallets()
+        _walletState.update { current ->
+            val updatedName = if (current.isConnected) {
+                WalletRegistry.resolveWalletDisplayName(
+                    walletUriBase = current.walletUriBase,
+                    accountLabel = current.accountLabel,
+                    detectedWallets = detected,
+                ) ?: current.walletName
+            } else {
+                current.walletName
+            }
+            current.copy(
+                detectedWallets = detected,
+                walletName = updatedName,
+            )
+        }
+        return detected
+    }
 
     suspend fun restoreSession(cluster: SolanaCluster = _walletState.value.activeCluster) {
         val availability = runCatching { bridge.walletAvailability(cluster) }
@@ -231,7 +391,14 @@ class SeekerWalletManager(
         host: ComponentActivity?,
         cluster: SolanaCluster = _walletState.value.activeCluster,
     ): Boolean {
-        _walletState.update { it.copy(isConnecting = true, lastError = null, activeCluster = cluster) }
+        _walletState.update {
+            it.copy(
+                isConnecting = true,
+                lastError = null,
+                activeCluster = cluster,
+                detectedWallets = queryDetectedWallets(),
+            )
+        }
         return try {
             val auth = bridge.connect(host, cluster)
             val availability = runCatching { bridge.walletAvailability(cluster) }
@@ -250,15 +417,77 @@ class SeekerWalletManager(
         }
     }
 
+    /**
+     * Disconnects the active wallet session, clears cached MWA auth tokens across the
+     * authorization store, and launches the MWA wallet picker so the user can choose
+     * any installed `solana-wallet://` wallet.
+     */
+    suspend fun switchWallet(
+        host: ComponentActivity?,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+    ): Boolean {
+        val previousCluster = _walletState.value.activeCluster
+        _submissionState.value = SubmissionState.IDLE
+        runCatching { bridge.clearAuthorizationCache(previousCluster) }
+        if (cluster != previousCluster) {
+            runCatching { bridge.clearAuthorizationCache(cluster) }
+        }
+        val detected = queryDetectedWallets()
+        _walletState.update {
+            it.copy(
+                activeCluster = cluster,
+                connectedAddress = null,
+                accountLabel = null,
+                walletName = null,
+                walletUriBase = null,
+                capabilities = WalletCapabilities(
+                    supportsLegacy = true,
+                    supportsV0 = true,
+                    supportsSignAndSend = true,
+                    activeCluster = cluster,
+                ),
+                supportsSignAndSendTransactions = true,
+                detectedWallets = detected,
+                isConnecting = true,
+                lastError = null,
+            )
+        }
+        return try {
+            val auth = bridge.connectWithPicker(host, cluster)
+            val availability = runCatching { bridge.walletAvailability(cluster) }
+                .getOrDefault(WalletAvailability.OTHER)
+            applyAuthorization(cluster, auth, availability)
+            true
+        } catch (e: SeekerConnectException) {
+            val errMsg = formatSeekerError(e)
+            _walletState.update { it.copy(isConnecting = false, lastError = errMsg) }
+            false
+        } catch (e: Exception) {
+            _walletState.update {
+                it.copy(isConnecting = false, lastError = e.message ?: "Wallet switch failed")
+            }
+            false
+        }
+    }
+
     suspend fun disconnect() {
         val cluster = _walletState.value.activeCluster
-        runCatching { bridge.disconnect(cluster) }
+        runCatching { bridge.clearAuthorizationCache(cluster) }
         _submissionState.value = SubmissionState.IDLE
         _walletState.update {
             it.copy(
                 connectedAddress = null,
                 accountLabel = null,
+                walletName = null,
                 walletUriBase = null,
+                capabilities = WalletCapabilities(
+                    supportsLegacy = true,
+                    supportsV0 = true,
+                    supportsSignAndSend = true,
+                    activeCluster = cluster,
+                ),
+                supportsSignAndSendTransactions = true,
+                detectedWallets = queryDetectedWallets(),
                 isConnecting = false,
                 lastError = null,
             )
@@ -292,7 +521,7 @@ class SeekerWalletManager(
             _submissionState.value = SubmissionState.FAILED
             return SigningOutcome(
                 submissionState = SubmissionState.FAILED,
-                message = "Connect an MWA wallet (FakeWallet or Seed Vault) before signing.",
+                message = "Connect an MWA wallet before signing.",
             )
         }
 
@@ -313,11 +542,9 @@ class SeekerWalletManager(
         var effectiveCombinedExecute = false
         var requiresSecondStepExecute = false
 
-        // Build or obtain unsigned transaction bytes
         val unsignedTxBytes: ByteArray = try {
             when {
                 wantsCombinedExecute -> {
-                    // Request combined Approve + Execute from Worker; fall back cleanly to 2-step if >1,232B
                     val built = proxyApiClient.buildVoteTransaction(
                         BuildVoteRequest(
                             multisigPda = reviewedModel.multisigPda,
@@ -338,13 +565,11 @@ class SeekerWalletManager(
                                 effectiveCombinedExecute = true
                                 raw
                             } else {
-                                // Oversized (> 1,232 bytes) or server could not combine -> explicit 2-step
                                 requiresSecondStepExecute = true
                                 buildLocalVoteTx(cluster, reviewedModel.multisigPda, txIndex, memberWallet, VoteAction.APPROVE)
                             }
                         }
                         is ApiResult.Failure -> {
-                            // Worker unavailable for combined execute -> safe local Approve first (2-step)
                             requiresSecondStepExecute = true
                             buildLocalVoteTx(cluster, reviewedModel.multisigPda, txIndex, memberWallet, VoteAction.APPROVE)
                         }
@@ -375,7 +600,6 @@ class SeekerWalletManager(
                 }
 
                 else -> {
-                    // Amendment v1.1 P0: Prefer local Kotlin construction for APPROVE / REJECT / CANCEL!
                     if (action == VoteAction.APPROVE &&
                         reviewedModel.lifecycle.memberPermissions.canExecute &&
                         (reviewedModel.lifecycle.approvalsCount + 1) >= reviewedModel.lifecycle.threshold
@@ -393,7 +617,6 @@ class SeekerWalletManager(
             )
         }
 
-        // Amendment v1.1 P0: Independent Verification Gate BEFORE MWA signing!
         val gateResult = verificationGate.verifyBeforeSigning(
             cluster = cluster,
             reviewedModel = reviewedModel,
@@ -412,6 +635,13 @@ class SeekerWalletManager(
             )
         }
 
+        val verified = gateResult as VerificationGateResult.Verified
+        val versionFailure = checkTransactionVersionSupport(verified.decodedWireTx.isVersionedV0)
+        if (versionFailure != null) {
+            _submissionState.value = SubmissionState.FAILED
+            return versionFailure
+        }
+
         return signBroadcastAndConfirm(
             host = host,
             cluster = cluster,
@@ -422,7 +652,308 @@ class SeekerWalletManager(
     }
 
     /**
-     * Priority C Fallback: Review and sign a locally constructed Devnet SOL transfer through MWA.
+     * Builds, independently verifies, signs, broadcasts, and confirms a direct non-Squads
+     * SOL, SPL Token, or Token-2022 transfer on either Devnet or Mainnet.
+     */
+    suspend fun buildAndSignDirectTransfer(
+        host: ComponentActivity?,
+        draft: DirectTransferDraft,
+        reviewedModel: NormalizedReviewModel? = null,
+    ): SigningOutcome = buildAndSignDirectTransfer(
+        host = host,
+        recipientAddress = draft.toAddress,
+        amountUi = draft.amount,
+        cluster = draft.cluster,
+        mintAddress = draft.mint,
+        memo = draft.memo,
+        reviewedModel = reviewedModel,
+    )
+
+    /**
+     * Builds, independently verifies via [IndependentVerificationGate], and signs a direct
+     * SOL, SPL Token, or Token-2022 transfer transaction on Devnet or Mainnet.
+     */
+    suspend fun buildAndSignDirectTransfer(
+        host: ComponentActivity?,
+        recipientAddress: String,
+        amountUi: String,
+        cluster: SolanaCluster = _walletState.value.activeCluster,
+        mintAddress: String? = null,
+        memo: String? = null,
+        reviewedModel: NormalizedReviewModel? = null,
+    ): SigningOutcome {
+        val fromWallet = _walletState.value.connectedAddress
+        if (fromWallet.isNullOrBlank()) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Connect an MWA wallet before sending a transfer.",
+            )
+        }
+
+        val cleanRecipient = recipientAddress.trim()
+        if (runCatching { LocalSolanaPrimitives.decodePubkey32(cleanRecipient) }.isFailure) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Invalid recipient Solana address.",
+            )
+        }
+
+        val cleanMint = mintAddress?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("SOL", ignoreCase = true)
+        }
+        val isNativeSol = cleanMint == null || cleanMint == LocalSolanaPrimitives.WRAPPED_SOL_MINT
+        if (!isNativeSol && runCatching { LocalSolanaPrimitives.decodePubkey32(cleanMint) }.isFailure) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Invalid token mint address.",
+            )
+        }
+
+        val cleanMemo = memo?.trim()?.takeIf { it.isNotEmpty() }
+
+        var expectedDecimals = 9
+        var expectedTokenProgram = LocalSolanaPrimitives.SYSTEM_PROGRAM_ID
+        val expectedRawAmount: ULong
+
+        val unsignedTxBytes: ByteArray = try {
+            val blockhash = rpcClient.getLatestBlockhash(cluster).blockhash
+            if (isNativeSol) {
+                expectedRawAmount = parseUiAmountToRawUnits(amountUi, decimals = 9)
+                require(expectedRawAmount <= Long.MAX_VALUE.toULong()) {
+                    "SOL lamports amount exceeds signed 64-bit range."
+                }
+                val instructions = ArrayList<LocalSolanaPrimitives.InstructionSpec>()
+                instructions.add(
+                    buildSystemTransferInstruction(
+                        fromWallet = fromWallet,
+                        toWallet = cleanRecipient,
+                        lamports = expectedRawAmount.toLong(),
+                    ),
+                )
+                if (cleanMemo != null) {
+                    instructions.add(buildMemoInstruction(fromWallet, cleanMemo))
+                }
+                LocalSolanaPrimitives.compileUnsignedLegacyTransaction(
+                    feePayer = fromWallet,
+                    recentBlockhash = blockhash,
+                    instructions = instructions,
+                )
+            } else {
+                val mintInfo = rpcClient.getAccountInfo(cluster, cleanMint)
+                    ?: throw IllegalStateException("Token mint $cleanMint was not found on $cluster.")
+                val tokenProgramId = when (mintInfo.owner) {
+                    LocalSolanaPrimitives.SPL_TOKEN_PROGRAM_ID,
+                    LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID -> mintInfo.owner
+                    else -> throw IllegalStateException(
+                        "Account $cleanMint is owned by ${mintInfo.owner}, not SPL Token or Token-2022.",
+                    )
+                }
+                val decodedMint = LocalSolanaPrimitives.decodeTokenMint(mintInfo.data)
+                if (decodedMint.nonTransferable) {
+                    throw IllegalStateException("This Token-2022 mint is non-transferable.")
+                }
+
+                expectedDecimals = decodedMint.decimals
+                expectedTokenProgram = tokenProgramId
+                expectedRawAmount = parseUiAmountToRawUnits(amountUi, decimals = decodedMint.decimals)
+
+                val senderAta = IndependentVerificationGate.deriveAssociatedTokenAddress(
+                    owner = fromWallet,
+                    mint = cleanMint,
+                    tokenProgramId = tokenProgramId,
+                )
+                val recipientAta = IndependentVerificationGate.deriveAssociatedTokenAddress(
+                    owner = cleanRecipient,
+                    mint = cleanMint,
+                    tokenProgramId = tokenProgramId,
+                )
+
+                val recipientAtaInfo = runCatching { rpcClient.getAccountInfo(cluster, recipientAta) }.getOrNull()
+                val instructions = ArrayList<LocalSolanaPrimitives.InstructionSpec>()
+                if (recipientAtaInfo == null) {
+                    instructions.add(
+                        buildCreateAtaIdempotentInstruction(
+                            payer = fromWallet,
+                            associatedTokenAddress = recipientAta,
+                            owner = cleanRecipient,
+                            mint = cleanMint,
+                            tokenProgramId = tokenProgramId,
+                        ),
+                    )
+                }
+
+                val transferFeeBps = decodedMint.transferFeeBps
+                val hasActiveTransferFee = tokenProgramId == LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID &&
+                    transferFeeBps != null &&
+                    transferFeeBps > 0
+                if (hasActiveTransferFee) {
+                    val expectedFee = IndependentVerificationGate.calculateTransferFee(
+                        rawAmount = expectedRawAmount,
+                        feeBps = transferFeeBps,
+                        maximumFeeRaw = decodedMint.transferFeeMaximumRaw ?: ULong.MAX_VALUE,
+                    )
+                    instructions.add(
+                        buildTransferCheckedWithFeeInstruction(
+                            sourceAta = senderAta,
+                            mint = cleanMint,
+                            destinationAta = recipientAta,
+                            authority = fromWallet,
+                            rawAmount = expectedRawAmount,
+                            decimals = decodedMint.decimals,
+                            feeRaw = expectedFee,
+                        ),
+                    )
+                } else {
+                    instructions.add(
+                        buildTransferCheckedInstruction(
+                            tokenProgramId = tokenProgramId,
+                            sourceAta = senderAta,
+                            mint = cleanMint,
+                            destinationAta = recipientAta,
+                            authority = fromWallet,
+                            rawAmount = expectedRawAmount,
+                            decimals = decodedMint.decimals,
+                        ),
+                    )
+                }
+
+                if (cleanMemo != null) {
+                    instructions.add(buildMemoInstruction(fromWallet, cleanMemo))
+                }
+
+                LocalSolanaPrimitives.compileUnsignedLegacyTransaction(
+                    feePayer = fromWallet,
+                    recentBlockhash = blockhash,
+                    instructions = instructions,
+                )
+            }
+        } catch (e: Exception) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Failed to prepare transfer transaction: ${e.message ?: "unknown error"}",
+            )
+        }
+
+        val gateResult = verificationGate.verifyDirectTransferBeforeSigning(
+            cluster = cluster,
+            fromWallet = fromWallet,
+            recipientAddress = cleanRecipient,
+            expectedRawAmount = expectedRawAmount,
+            unsignedTxBytes = unsignedTxBytes,
+            mintAddress = if (isNativeSol) null else cleanMint,
+            expectedDecimals = expectedDecimals,
+            expectedTokenProgramId = expectedTokenProgram,
+            expectedMemo = cleanMemo,
+            reviewedModel = reviewedModel,
+        )
+        if (gateResult is VerificationGateResult.Refused) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Signing refused by local verification gate:\n${gateResult.summaryMessage()}",
+                discrepancies = gateResult.discrepancies,
+            )
+        }
+
+        val verified = gateResult as VerificationGateResult.Verified
+        val versionFailure = checkTransactionVersionSupport(verified.decodedWireTx.isVersionedV0)
+        if (versionFailure != null) {
+            _submissionState.value = SubmissionState.FAILED
+            return versionFailure
+        }
+
+        return signBroadcastAndConfirm(
+            host = host,
+            cluster = cluster,
+            unsignedTxBytes = unsignedTxBytes,
+            combinedApproveAndExecute = false,
+            requiresSecondStepExecute = false,
+        )
+    }
+
+    /**
+     * Verifies and signs an arbitrary serialized unsigned transaction (Legacy or Versioned v0,
+     * e.g. from `gatolana://review-tx`) enforcing [IndependentVerificationGate] against
+     * [reviewedModel] BEFORE MWA is invoked.
+     */
+    suspend fun signReviewedRawTransaction(
+        host: ComponentActivity?,
+        unsignedTxBase64: String,
+        reviewedModel: NormalizedReviewModel,
+        cluster: SolanaCluster = reviewedModel.cluster,
+    ): SigningOutcome {
+        val rawBytes = decodeBase64Flexible(unsignedTxBase64)
+        if (rawBytes == null || rawBytes.isEmpty()) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Invalid base64 unsigned transaction payload.",
+            )
+        }
+        return signReviewedRawTransaction(
+            host = host,
+            unsignedTxBytes = rawBytes,
+            reviewedModel = reviewedModel,
+            cluster = cluster,
+        )
+    }
+
+    /**
+     * Verifies and signs arbitrary serialized unsigned transaction bytes (Legacy or Versioned v0)
+     * against [reviewedModel] via [IndependentVerificationGate] BEFORE passing to MWA.
+     */
+    suspend fun signReviewedRawTransaction(
+        host: ComponentActivity?,
+        unsignedTxBytes: ByteArray,
+        reviewedModel: NormalizedReviewModel,
+        cluster: SolanaCluster = reviewedModel.cluster,
+    ): SigningOutcome {
+        val signerWallet = _walletState.value.connectedAddress
+        if (signerWallet.isNullOrBlank()) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Connect an MWA wallet before signing.",
+            )
+        }
+
+        val gateResult = verificationGate.verifyRawTransactionBeforeSigning(
+            cluster = cluster,
+            reviewedModel = reviewedModel,
+            signerWallet = signerWallet,
+            unsignedTxBytes = unsignedTxBytes,
+        )
+        if (gateResult is VerificationGateResult.Refused) {
+            _submissionState.value = SubmissionState.FAILED
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = "Signing refused by local verification gate:\n${gateResult.summaryMessage()}",
+                discrepancies = gateResult.discrepancies,
+            )
+        }
+
+        val verified = gateResult as VerificationGateResult.Verified
+        val versionFailure = checkTransactionVersionSupport(verified.decodedWireTx.isVersionedV0)
+        if (versionFailure != null) {
+            _submissionState.value = SubmissionState.FAILED
+            return versionFailure
+        }
+
+        return signBroadcastAndConfirm(
+            host = host,
+            cluster = cluster,
+            unsignedTxBytes = unsignedTxBytes,
+            combinedApproveAndExecute = false,
+            requiresSecondStepExecute = false,
+        )
+    }
+
+    /**
+     * Backward-compatible Devnet SOL transfer entry point retained for existing callers.
      */
     suspend fun submitDevnetTransfer(
         host: ComponentActivity?,
@@ -479,6 +1010,23 @@ class SeekerWalletManager(
         )
     }
 
+    private fun checkTransactionVersionSupport(isVersionedV0: Boolean): SigningOutcome? {
+        val caps = _walletState.value.capabilities
+        if (!caps.supportsTransactionVersion(isVersionedV0)) {
+            val label = if (isVersionedV0) "Versioned v0" else "Legacy"
+            val discrepancy = VerificationDiscrepancy(
+                code = "UNSUPPORTED_TX_VERSION",
+                message = "Connected wallet does not advertise support for $label transactions.",
+            )
+            return SigningOutcome(
+                submissionState = SubmissionState.FAILED,
+                message = discrepancy.message,
+                discrepancies = listOf(discrepancy),
+            )
+        }
+        return null
+    }
+
     private suspend fun buildLocalVoteTx(
         cluster: SolanaCluster,
         multisigPda: String,
@@ -512,8 +1060,11 @@ class SeekerWalletManager(
     ): SigningOutcome {
         _submissionState.value = SubmissionState.AWAITING_WALLET
 
+        val useSignAndSend = _walletState.value.capabilities.supportsSignAndSend &&
+            _walletState.value.supportsSignAndSendTransactions
+
         val signatureBase58: String = try {
-            if (_walletState.value.supportsSignAndSendTransactions) {
+            if (useSignAndSend) {
                 val sigBytes = bridge.signAndSendTransaction(host, cluster, unsignedTxBytes)
                 Base58.encodeToString(sigBytes)
             } else {
@@ -530,9 +1081,7 @@ class SeekerWalletManager(
                 )
             }
             // Fallback to signTransaction + local RPC broadcast if wallet rejected signAndSendTransactions
-            if (_walletState.value.supportsSignAndSendTransactions &&
-                e.code == SeekerConnectException.Code.WALLET_ERROR
-            ) {
+            if (useSignAndSend && e.code == SeekerConnectException.Code.WALLET_ERROR) {
                 try {
                     val signedTx = bridge.signTransaction(host, cluster, unsignedTxBytes)
                     val base64Signed = Base64.getEncoder().encodeToString(signedTx)
@@ -618,20 +1167,42 @@ class SeekerWalletManager(
         }
     }
 
+    private fun queryDetectedWallets(): List<DetectedWalletInfo> =
+        runCatching {
+            walletRegistry?.detectInstalledWallets() ?: bridge.detectedWallets()
+        }.getOrDefault(emptyList())
+
     private fun applyAuthorization(
         cluster: SolanaCluster,
         auth: StoredAuthorization?,
         availability: WalletAvailability,
     ) {
         val account = auth?.accounts?.firstOrNull()
+        val detected = queryDetectedWallets()
+        val capabilities = WalletRegistry.detectCapabilities(
+            capabilities = auth?.capabilities,
+            activeCluster = cluster,
+        )
+        val resolvedName = if (auth != null) {
+            WalletRegistry.resolveWalletDisplayName(
+                walletUriBase = auth.walletUriBase,
+                accountLabel = account?.label,
+                detectedWallets = detected,
+            )
+        } else {
+            null
+        }
         _walletState.update {
             it.copy(
                 activeCluster = cluster,
                 connectedAddress = account?.address,
                 accountLabel = account?.label,
+                walletName = resolvedName,
                 walletUriBase = auth?.walletUriBase,
                 walletAvailability = availability,
-                supportsSignAndSendTransactions = auth?.capabilities?.supportsSignAndSendTransactions ?: true,
+                supportsSignAndSendTransactions = capabilities.supportsSignAndSend,
+                capabilities = capabilities,
+                detectedWallets = detected,
                 isConnecting = false,
                 lastError = null,
             )
@@ -647,7 +1218,7 @@ class SeekerWalletManager(
 
     private fun formatSeekerError(e: SeekerConnectException): String = when (e.code) {
         SeekerConnectException.Code.NO_WALLET_FOUND ->
-            "No MWA wallet installed. Install FakeWallet or Seed Vault to sign."
+            "No MWA wallet installed. Install a compatible Solana wallet to sign."
         SeekerConnectException.Code.AUTHORIZATION_DECLINED ->
             "Wallet authorization was declined."
         SeekerConnectException.Code.REQUEST_DECLINED ->
@@ -660,5 +1231,147 @@ class SeekerWalletManager(
             "Wallet session closed before completion."
         SeekerConnectException.Code.WALLET_ERROR ->
             e.message?.takeIf { it.isNotBlank() } ?: "Wallet returned an error."
+    }
+
+    companion object {
+        private val MAX_U64 = BigInteger("18446744073709551615")
+
+        fun buildDappIdentity(identityUri: String = BuildConfig.DAPP_IDENTITY_URI): DappIdentity =
+            SeekerConnectWalletBridge.buildDappIdentity(identityUri)
+
+        internal fun parseUiAmountToRawUnits(amountUi: String, decimals: Int): ULong {
+            val clean = amountUi.trim()
+            require(clean.isNotEmpty()) { "Enter a valid positive amount." }
+            val bd = clean.toBigDecimalOrNull() ?: throw IllegalArgumentException("Invalid numeric amount: $amountUi")
+            require(bd > BigDecimal.ZERO) { "Transfer amount must be positive." }
+            val scaled = bd.movePointRight(decimals).stripTrailingZeros()
+            require(scaled.scale() <= 0) { "Amount $amountUi exceeds $decimals decimal place(s)." }
+            val rawBigInt = scaled.toBigIntegerExact()
+            require(rawBigInt > BigInteger.ZERO && rawBigInt <= MAX_U64) {
+                "Transfer amount is out of range."
+            }
+            return rawBigInt.toString().toULong()
+        }
+
+        internal fun decodeBase64Flexible(raw: String): ByteArray? {
+            val compact = raw.trim().replace(' ', '+').filterNot { it.isWhitespace() }
+            if (compact.isEmpty()) return null
+            val padded = when (compact.length % 4) {
+                0 -> compact
+                2 -> "$compact=="
+                3 -> "$compact="
+                else -> return null
+            }
+            val isUrlSafe = padded.contains('-') || padded.contains('_')
+            return runCatching {
+                if (isUrlSafe) Base64.getUrlDecoder().decode(padded) else Base64.getDecoder().decode(padded)
+            }.getOrElse {
+                runCatching { Base64.getUrlDecoder().decode(padded) }.getOrNull()
+            }
+        }
+
+        internal fun buildSystemTransferInstruction(
+            fromWallet: String,
+            toWallet: String,
+            lamports: Long,
+        ): LocalSolanaPrimitives.InstructionSpec {
+            require(lamports > 0L) { "Transfer amount must be positive" }
+            val data = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(2)
+                .putLong(lamports)
+                .array()
+            return LocalSolanaPrimitives.InstructionSpec(
+                programId = LocalSolanaPrimitives.SYSTEM_PROGRAM_ID,
+                accounts = listOf(
+                    LocalSolanaPrimitives.AccountMeta(pubkey = fromWallet, isSigner = true, isWritable = true),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = toWallet, isSigner = false, isWritable = true),
+                ),
+                data = data,
+            )
+        }
+
+        internal fun buildCreateAtaIdempotentInstruction(
+            payer: String,
+            associatedTokenAddress: String,
+            owner: String,
+            mint: String,
+            tokenProgramId: String,
+        ): LocalSolanaPrimitives.InstructionSpec = LocalSolanaPrimitives.InstructionSpec(
+            programId = IndependentVerificationGate.ASSOCIATED_TOKEN_PROGRAM_ID,
+            accounts = listOf(
+                LocalSolanaPrimitives.AccountMeta(pubkey = payer, isSigner = true, isWritable = true),
+                LocalSolanaPrimitives.AccountMeta(pubkey = associatedTokenAddress, isSigner = false, isWritable = true),
+                LocalSolanaPrimitives.AccountMeta(pubkey = owner, isSigner = false, isWritable = false),
+                LocalSolanaPrimitives.AccountMeta(pubkey = mint, isSigner = false, isWritable = false),
+                LocalSolanaPrimitives.AccountMeta(pubkey = LocalSolanaPrimitives.SYSTEM_PROGRAM_ID, isSigner = false, isWritable = false),
+                LocalSolanaPrimitives.AccountMeta(pubkey = tokenProgramId, isSigner = false, isWritable = false),
+            ),
+            data = byteArrayOf(1), // CreateIdempotent
+        )
+
+        internal fun buildTransferCheckedInstruction(
+            tokenProgramId: String,
+            sourceAta: String,
+            mint: String,
+            destinationAta: String,
+            authority: String,
+            rawAmount: ULong,
+            decimals: Int,
+        ): LocalSolanaPrimitives.InstructionSpec {
+            val data = ByteArrayOutputStream(10).apply {
+                write(12) // TokenInstruction::TransferChecked
+                write(LocalSolanaPrimitives.u64ToLeBytes(rawAmount))
+                write(decimals and 0xFF)
+            }.toByteArray()
+            return LocalSolanaPrimitives.InstructionSpec(
+                programId = tokenProgramId,
+                accounts = listOf(
+                    LocalSolanaPrimitives.AccountMeta(pubkey = sourceAta, isSigner = false, isWritable = true),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = mint, isSigner = false, isWritable = false),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = destinationAta, isSigner = false, isWritable = true),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = authority, isSigner = true, isWritable = false),
+                ),
+                data = data,
+            )
+        }
+
+        internal fun buildTransferCheckedWithFeeInstruction(
+            sourceAta: String,
+            mint: String,
+            destinationAta: String,
+            authority: String,
+            rawAmount: ULong,
+            decimals: Int,
+            feeRaw: ULong,
+        ): LocalSolanaPrimitives.InstructionSpec {
+            val data = ByteArrayOutputStream(19).apply {
+                write(26) // TokenInstruction::TransferFeeExtension
+                write(1) // TransferFeeInstruction::TransferCheckedWithFee
+                write(LocalSolanaPrimitives.u64ToLeBytes(rawAmount))
+                write(decimals and 0xFF)
+                write(LocalSolanaPrimitives.u64ToLeBytes(feeRaw))
+            }.toByteArray()
+            return LocalSolanaPrimitives.InstructionSpec(
+                programId = LocalSolanaPrimitives.TOKEN_2022_PROGRAM_ID,
+                accounts = listOf(
+                    LocalSolanaPrimitives.AccountMeta(pubkey = sourceAta, isSigner = false, isWritable = true),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = mint, isSigner = false, isWritable = false),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = destinationAta, isSigner = false, isWritable = true),
+                    LocalSolanaPrimitives.AccountMeta(pubkey = authority, isSigner = true, isWritable = false),
+                ),
+                data = data,
+            )
+        }
+
+        internal fun buildMemoInstruction(
+            signer: String,
+            memoText: String,
+        ): LocalSolanaPrimitives.InstructionSpec = LocalSolanaPrimitives.InstructionSpec(
+            programId = IndependentVerificationGate.MEMO_PROGRAM_ID,
+            accounts = listOf(
+                LocalSolanaPrimitives.AccountMeta(pubkey = signer, isSigner = true, isWritable = false),
+            ),
+            data = memoText.toByteArray(Charsets.UTF_8),
+        )
     }
 }

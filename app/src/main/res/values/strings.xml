@@ -1,3 +1,16 @@
 <resources>
     <string name="app_name">Gatolana</string>
+    <string name="action_scan_qr">Scan QR</string>
+    <string name="action_review_transaction">Review transaction</string>
+    <string name="action_connect_wallet">Connect wallet</string>
+    <string name="action_switch_wallet">Switch wallet</string>
+    <string name="action_get_started">Get started</string>
+    <string name="action_open_link_settings">Open Android link settings</string>
+    <string name="label_token_details">Token details</string>
+    <string name="label_market_data">Market data</string>
+    <string name="label_risks">Risks</string>
+    <string name="label_signing_key">Signing key</string>
+    <string name="label_connected">Connected</string>
+    <string name="label_link_review">Link review</string>
+    <string name="label_hardware_origin_not_verifiable">Not verifiable via RPC</string>
 </resources>

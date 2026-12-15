@@ -268,7 +268,7 @@ fun TechnicalDetailsScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Technical Details",
+                        text = "Technical details",
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -298,9 +298,9 @@ fun TechnicalDetailsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 SunlitCard {
-                    Text("No Technical Payload Loaded", style = MaterialTheme.typography.titleMedium)
+                    Text("No payload loaded", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "Open a Squads proposal or transaction review first to inspect byte-decoded instructions, signers, and local verification checks.",
+                        text = "Open a transaction review to inspect decoded instructions, accounts, and verification checks.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = SunlitPalette.TextSecondary,
                     )
@@ -369,8 +369,7 @@ fun TechnicalDetailsScreen(
                 val lc = review.lifecycle
                 SunlitCard {
                     SunlitSectionHeader(
-                        title = "Squads v4 Lifecycle & Permissions",
-                        subtitle = "Independent state dimensions (Amendment v1.1)",
+                        title = "Squads v4 state",
                         icon = Icons.Rounded.AccountTree,
                         iconTint = SunlitPalette.Action,
                         trailing = {
