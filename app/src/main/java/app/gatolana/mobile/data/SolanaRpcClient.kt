@@ -118,15 +118,15 @@ interface RpcHttpTransport {
 
 class HttpURLConnectionRpcTransport(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val connectTimeoutMs: Int = 10_000,
-    private val readTimeoutMs: Int = 20_000,
+    private val connectTimeoutMs: Int = SolanaRpcClient.DEFAULT_CONNECT_TIMEOUT_MS,
+    private val readTimeoutMs: Int = SolanaRpcClient.DEFAULT_READ_TIMEOUT_MS,
 ) : RpcHttpTransport {
     override suspend fun postJson(url: String, body: String): RpcHttpResponse =
         withContext(ioDispatcher) {
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = connectTimeoutMs
-                readTimeout = readTimeoutMs
+                connectTimeout = connectTimeoutMs.coerceIn(1, SolanaRpcClient.DEFAULT_CONNECT_TIMEOUT_MS)
+                readTimeout = readTimeoutMs.coerceIn(1, SolanaRpcClient.DEFAULT_READ_TIMEOUT_MS)
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
@@ -181,11 +181,22 @@ class SolanaRpcClient(
         const val MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
         const val SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         const val TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+        const val DEFAULT_CONNECT_TIMEOUT_MS = 5_000
+        const val DEFAULT_READ_TIMEOUT_MS = 8_000
     }
 
-    fun endpointFor(cluster: SolanaCluster): String = when (cluster) {
-        SolanaCluster.DEVNET -> devnetRpcUrl
-        SolanaCluster.MAINNET_BETA -> mainnetRpcUrl
+    fun endpointFor(cluster: SolanaCluster): String = endpointsFor(cluster).first()
+
+    private fun endpointsFor(cluster: SolanaCluster): List<String> {
+        val raw = when (cluster) {
+            SolanaCluster.DEVNET -> devnetRpcUrl
+            SolanaCluster.MAINNET_BETA -> mainnetRpcUrl
+        }
+        return raw.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { listOf(raw) }
     }
 
     suspend fun getGenesisHash(cluster: SolanaCluster): String {
@@ -523,26 +534,55 @@ class SolanaRpcClient(
             put("params", params)
         }.toString()
 
-        val response = transport.postJson(endpointFor(cluster), payload)
-        if (response.statusCode !in 200..299) {
-            throw SolanaRpcException(
-                code = response.statusCode,
-                message = "Solana RPC HTTP ${response.statusCode} for $method",
-            )
+        val endpoints = endpointsFor(cluster)
+        var lastError: SolanaRpcException? = null
+
+        for ((index, endpoint) in endpoints.withIndex()) {
+            val hasFallback = index < endpoints.lastIndex
+            val response = try {
+                transport.postJson(endpoint, payload)
+            } catch (e: SolanaRpcException) {
+                lastError = e
+                if (e.isNetworkError && hasFallback) {
+                    continue
+                }
+                throw e
+            }
+
+            if (response.statusCode !in 200..299) {
+                val httpError = SolanaRpcException(
+                    code = response.statusCode,
+                    message = "Solana RPC HTTP ${response.statusCode} for $method",
+                )
+                lastError = httpError
+                val retryableStatus = response.statusCode == 408 ||
+                    response.statusCode == 429 ||
+                    response.statusCode in 500..599
+                if (retryableStatus && hasFallback) {
+                    continue
+                }
+                throw httpError
+            }
+
+            val root = try {
+                json.parseToJsonElement(response.body).jsonObject
+            } catch (e: Exception) {
+                throw SolanaRpcException(message = "Malformed JSON from Solana RPC ($method)", cause = e)
+            }
+            val errorObj = root["error"]
+            if (errorObj != null && errorObj !is JsonNull) {
+                val err = errorObj.jsonObject
+                val code = err["code"]?.jsonPrimitive?.intOrNull
+                val message = err["message"]?.jsonPrimitive?.contentOrNull ?: errorObj.toString()
+                throw SolanaRpcException(code = code, message = "Solana RPC error ($method): $message")
+            }
+            return root["result"]
+                ?: throw SolanaRpcException(message = "Missing result field in Solana RPC response ($method)")
         }
-        val root = try {
-            json.parseToJsonElement(response.body).jsonObject
-        } catch (e: Exception) {
-            throw SolanaRpcException(message = "Malformed JSON from Solana RPC ($method)", cause = e)
-        }
-        val errorObj = root["error"]
-        if (errorObj != null && errorObj !is JsonNull) {
-            val err = errorObj.jsonObject
-            val code = err["code"]?.jsonPrimitive?.intOrNull
-            val message = err["message"]?.jsonPrimitive?.contentOrNull ?: errorObj.toString()
-            throw SolanaRpcException(code = code, message = "Solana RPC error ($method): $message")
-        }
-        return root["result"]
-            ?: throw SolanaRpcException(message = "Missing result field in Solana RPC response ($method)")
+
+        throw lastError ?: SolanaRpcException(
+            message = "No Solana RPC endpoint available for $method",
+            isNetworkError = true,
+        )
     }
 }

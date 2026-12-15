@@ -1,6 +1,7 @@
 package app.gatolana.mobile.data
 
 import app.gatolana.mobile.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,13 +57,13 @@ interface ProxyHttpTransport {
         method: String,
         url: String,
         jsonBody: String? = null,
-        readTimeoutMs: Int = 25_000,
+        readTimeoutMs: Int = ProxyApiClient.DEFAULT_READ_TIMEOUT_MS,
     ): ProxyHttpResponse
 }
 
 class HttpURLConnectionProxyTransport(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val connectTimeoutMs: Int = 10_000,
+    private val connectTimeoutMs: Int = ProxyApiClient.DEFAULT_CONNECT_TIMEOUT_MS,
 ) : ProxyHttpTransport {
     override suspend fun request(
         method: String,
@@ -72,8 +73,8 @@ class HttpURLConnectionProxyTransport(
     ): ProxyHttpResponse = withContext(ioDispatcher) {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = connectTimeoutMs
-            this.readTimeout = readTimeoutMs
+            connectTimeout = connectTimeoutMs.coerceIn(1, ProxyApiClient.DEFAULT_CONNECT_TIMEOUT_MS)
+            this.readTimeout = readTimeoutMs.coerceIn(1, ProxyApiClient.DEFAULT_READ_TIMEOUT_MS)
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "Gatolana-Android/${BuildConfig.VERSION_NAME}")
             if (jsonBody != null) {
@@ -119,6 +120,8 @@ class ProxyApiClient(
     companion object {
         const val DEFAULT_WORKER_BASE_URL = "https://gatolana-worker.hiehie3829.workers.dev"
         const val MAX_MARKET_BATCH_SIZE = 30
+        const val DEFAULT_CONNECT_TIMEOUT_MS = 5_000
+        const val DEFAULT_READ_TIMEOUT_MS = 8_000
     }
 
     suspend fun getHealth(): ApiResult<HealthResponse> =
@@ -142,7 +145,7 @@ class ProxyApiClient(
             method = "POST",
             url = "$resolvedBaseUrl/v1/demo/session",
             jsonBody = payload,
-            readTimeoutMs = 45_000,
+            readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
         ) { body ->
             json.decodeFromString<DemoSessionStatus>(body)
         }
@@ -265,7 +268,7 @@ class ProxyApiClient(
         method: String,
         url: String,
         jsonBody: String? = null,
-        readTimeoutMs: Int = 25_000,
+        readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
         decoder: (String) -> T,
     ): ApiResult<T> {
         val response = try {
@@ -275,6 +278,8 @@ class ProxyApiClient(
                 jsonBody = jsonBody,
                 readTimeoutMs = readTimeoutMs,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: UnknownHostException) {
             return ApiResult.Failure(
                 ProxyApiError(

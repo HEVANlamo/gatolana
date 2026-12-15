@@ -7,6 +7,7 @@ import app.gatolana.mobile.data.InMemoryKeyValueStorage
 import app.gatolana.mobile.data.RegularWebsiteBehavior
 import app.gatolana.mobile.security.RouteDestination
 import app.gatolana.mobile.security.UnifiedUrlRouter
+import app.gatolana.mobile.security.UrlClassification
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -264,6 +265,65 @@ class DefaultBrowserManagerTest {
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = RouteDestination.EXTERNAL_OR_NORMAL_WEB,
                 url = "javascript:alert(1)",
+            ),
+        )
+    }
+
+    @Test
+    fun isHttpOrHttpsUrlHandlesPlainHttpHttpsAndRejectsUnsafeSchemes() {
+        assertTrue(DefaultBrowserManager.isHttpOrHttpsUrl("http://example.com"))
+        assertTrue(DefaultBrowserManager.isHttpOrHttpsUrl("https://example.com"))
+
+        assertFalse(DefaultBrowserManager.isHttpOrHttpsUrl("javascript:alert(1)"))
+        assertFalse(DefaultBrowserManager.isHttpOrHttpsUrl("javascript:void(0)"))
+        assertFalse(DefaultBrowserManager.isHttpOrHttpsUrl("file:///android_asset/demo_dapp.html"))
+        assertFalse(DefaultBrowserManager.isHttpOrHttpsUrl("file://localhost/etc/hosts"))
+        assertFalse(DefaultBrowserManager.isHttpOrHttpsUrl("content://app.gatolana.mobile/provider"))
+    }
+
+    @Test
+    fun unifiedUrlRouterAndDispatchTargetRouteHttpAndHttpsToMainBrowserWhilePreservingTokenAndSuspiciousGates() {
+        val regularHttp = UnifiedUrlRouter.route("http://example.com")
+        assertEquals(UrlClassification.NORMAL, regularHttp.classification)
+        assertEquals(RouteDestination.EXTERNAL_OR_NORMAL_WEB, regularHttp.destination)
+        assertEquals(
+            RouterDispatchTarget.MAIN_BROWSER,
+            BrowserRouterActivity.resolveDispatchTarget(
+                destination = regularHttp.destination,
+                url = regularHttp.normalizedUrl,
+            ),
+        )
+
+        val regularHttps = UnifiedUrlRouter.route("https://example.com")
+        assertEquals(UrlClassification.NORMAL, regularHttps.classification)
+        assertEquals(RouteDestination.EXTERNAL_OR_NORMAL_WEB, regularHttps.destination)
+        assertEquals(
+            RouterDispatchTarget.MAIN_BROWSER,
+            BrowserRouterActivity.resolveDispatchTarget(
+                destination = regularHttps.destination,
+                url = regularHttps.normalizedUrl,
+            ),
+        )
+
+        val tokenLink = UnifiedUrlRouter.route("https://pump.fun/coin/$USDC_MINT")
+        assertEquals(UrlClassification.TOKEN_LINK, tokenLink.classification)
+        assertEquals(RouteDestination.TOKEN_OR_TX_REVIEW, tokenLink.destination)
+        assertEquals(
+            RouterDispatchTarget.GATE_REVIEW,
+            BrowserRouterActivity.resolveDispatchTarget(
+                destination = tokenLink.destination,
+                url = tokenLink.normalizedUrl,
+            ),
+        )
+
+        val suspiciousSite = UnifiedUrlRouter.route("https://jupiter-rewards.example/claim-airdrop")
+        assertEquals(UrlClassification.SUSPICIOUS, suspiciousSite.classification)
+        assertEquals(RouteDestination.SECURITY_WARNING, suspiciousSite.destination)
+        assertEquals(
+            RouterDispatchTarget.GATE_WARNING,
+            BrowserRouterActivity.resolveDispatchTarget(
+                destination = suspiciousSite.destination,
+                url = suspiciousSite.normalizedUrl,
             ),
         )
     }

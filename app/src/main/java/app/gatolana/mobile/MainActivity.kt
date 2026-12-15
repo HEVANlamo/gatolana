@@ -157,9 +157,7 @@ class MainActivity : ComponentActivity() {
             ),
         )
 
-        val hasExternalBrowserHandoff =
-            intent?.action == BrowserRouterActivity.ACTION_OPEN_BROWSER_URL ||
-                !intent?.getStringExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL).isNullOrBlank()
+        val hasExternalBrowserHandoff = hasExternalBrowserHandoff(intent)
 
         showLaunchOverlay = !hasExternalBrowserHandoff && LaunchIntroPolicy.shouldPlayLaunchIntro(
             context = this,
@@ -233,6 +231,7 @@ class MainActivity : ComponentActivity() {
                         onNavigateBrowserUrl = appViewModel::navigateBrowserUrl,
                         onBrowserGoHome = appViewModel::goBrowserHome,
                         onBrowserPageUrlChanged = appViewModel::onBrowserPageUrlChanged,
+                        onBrowserPageFinished = appViewModel::onBrowserPageFinished,
                         onApproveBrowserRequest = { appViewModel.approvePendingBrowserRequest(this@MainActivity) },
                         onRejectBrowserRequest = appViewModel::rejectPendingBrowserRequest,
                         onDismissSuspiciousSite = appViewModel::dismissSuspiciousSiteSheet,
@@ -272,20 +271,50 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    private fun hasExternalBrowserHandoff(incoming: Intent?): Boolean {
+        if (incoming == null) return false
+        if (incoming.action == BrowserRouterActivity.ACTION_OPEN_BROWSER_URL) return true
+        if (incoming.action == GateHandoffContract.ACTION_OPEN_FROM_GATE) return true
+        val hasBrowserUrl = runCatching {
+            !incoming.getStringExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL).isNullOrBlank()
+        }.getOrDefault(false)
+        if (hasBrowserUrl) return true
+        return runCatching {
+            incoming.getBooleanExtra(DefaultBrowserManager.EXTRA_GATOLANA_FROM_ROUTER, false) ||
+                incoming.getBooleanExtra(DefaultBrowserManager.EXTRA_GATOLANA_BYPASS_ROUTER, false)
+        }.getOrDefault(false)
+    }
+
     private fun handleIncomingIntent(incoming: Intent?) {
-        val browserUrl = incoming?.getStringExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL)
+        if (incoming == null) return
+        val browserUrl = runCatching {
+            incoming.getStringExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL)
+        }.getOrNull()
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
         if (browserUrl != null) {
-            val approvedKey = incoming.getStringExtra(GateHandoffContract.EXTRA_APPROVED_DECISION_KEY)
+            showLaunchOverlay = false
+            val approvedKey = runCatching {
+                incoming.getStringExtra(GateHandoffContract.EXTRA_APPROVED_DECISION_KEY)
+            }.getOrNull()
+            runCatching {
+                incoming.removeExtra(DefaultBrowserManager.EXTRA_OPEN_BROWSER_URL)
+                incoming.removeExtra(GateHandoffContract.EXTRA_APPROVED_DECISION_KEY)
+            }
             appViewModel.openBrowserUrlFromExternalRouter(
                 url = browserUrl,
                 approvedDecisionKey = approvedKey,
             )
             return
         }
-        val payload = GateHandoffContract.extractIncomingPayload(incoming) ?: return
+        val payload = runCatching {
+            GateHandoffContract.extractIncomingPayload(incoming)
+        }.getOrNull() ?: return
+        showLaunchOverlay = false
         val source = GateHandoffContract.extractInvocationSource(incoming).name
+        runCatching {
+            incoming.removeExtra(GateHandoffContract.EXTRA_RAW_INPUT)
+        }
         appViewModel.handleGateInput(payload, source = source)
     }
 
@@ -363,6 +392,7 @@ fun GatolanaNavigationHost(
     onNavigateBrowserUrl: (String) -> Unit = {},
     onBrowserGoHome: () -> Unit = {},
     onBrowserPageUrlChanged: (String?) -> Unit = {},
+    onBrowserPageFinished: (String?) -> Unit = {},
     onApproveBrowserRequest: () -> Unit = {},
     onRejectBrowserRequest: () -> Unit = {},
     onDismissSuspiciousSite: () -> Unit = {},
@@ -456,6 +486,7 @@ fun GatolanaNavigationHost(
                             shortcuts = PRODUCTION_BROWSER_SHORTCUTS,
                             onGoHome = onBrowserGoHome,
                             onPageUrlChanged = onBrowserPageUrlChanged,
+                            onPageFinished = onBrowserPageFinished,
                             onApprovePendingRequest = onApproveBrowserRequest,
                             onRejectPendingRequest = onRejectBrowserRequest,
                             onDismissSuspiciousSite = onDismissSuspiciousSite,

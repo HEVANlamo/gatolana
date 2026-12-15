@@ -71,41 +71,42 @@ class BrowserRouterActivity : ComponentActivity() {
     }
 
     private fun routeIncomingIntent(incomingIntent: Intent?) {
-        val rawUrl = incomingIntent?.dataString?.trim().orEmpty()
-        if (rawUrl.isEmpty()) {
+        try {
+            val rawUrl = incomingIntent?.dataString?.trim().orEmpty()
+            if (rawUrl.isEmpty()) {
+                return
+            }
+
+            val isCustomTab = runCatching {
+                incomingIntent?.hasExtra(CustomTabsIntent.EXTRA_SESSION) == true
+            }.getOrDefault(false)
+
+            val decision = UnifiedUrlRouter.route(rawUrl)
+            val effectiveUrl = decision.normalizedUrl.ifBlank { rawUrl }
+
+            val dispatchTarget = resolveDispatchTarget(
+                destination = decision.destination,
+                url = effectiveUrl,
+            )
+
+            when (dispatchTarget) {
+                RouterDispatchTarget.GATE_WARNING -> {
+                    openInGateActivity(url = effectiveUrl, isCustomTab = isCustomTab)
+                }
+
+                RouterDispatchTarget.GATE_REVIEW -> {
+                    openInGateActivity(url = rawUrl, isCustomTab = isCustomTab)
+                }
+
+                RouterDispatchTarget.MAIN_BROWSER -> {
+                    openInGatolanaBrowser(url = effectiveUrl, isCustomTab = isCustomTab)
+                }
+
+                RouterDispatchTarget.IGNORE -> Unit
+            }
+        } finally {
             finishWithoutAnimation()
-            return
         }
-
-        val isCustomTab = runCatching {
-            incomingIntent?.hasExtra(CustomTabsIntent.EXTRA_SESSION) == true
-        }.getOrDefault(false)
-
-        val decision = UnifiedUrlRouter.route(rawUrl)
-        val effectiveUrl = decision.normalizedUrl.ifBlank { rawUrl }
-
-        val dispatchTarget = resolveDispatchTarget(
-            destination = decision.destination,
-            url = effectiveUrl,
-        )
-
-        when (dispatchTarget) {
-            RouterDispatchTarget.GATE_WARNING -> {
-                openInGateActivity(url = effectiveUrl, isCustomTab = isCustomTab)
-            }
-
-            RouterDispatchTarget.GATE_REVIEW -> {
-                openInGateActivity(url = rawUrl, isCustomTab = isCustomTab)
-            }
-
-            RouterDispatchTarget.MAIN_BROWSER -> {
-                openInGatolanaBrowser(url = effectiveUrl, isCustomTab = isCustomTab)
-            }
-
-            RouterDispatchTarget.IGNORE -> Unit
-        }
-
-        finishWithoutAnimation()
     }
 
     private fun openInGateActivity(url: String, isCustomTab: Boolean) {
@@ -113,6 +114,7 @@ class BrowserRouterActivity : ComponentActivity() {
         val gateIntent = Intent(this, GateActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = parsedUri
+            flags = Intent.FLAG_ACTIVITY_NO_ANIMATION
             putExtra(EXTRA_GATOLANA_FROM_ROUTER, true)
             if (isCustomTab) {
                 putExtra(EXTRA_IS_CUSTOM_TAB, true)
@@ -130,6 +132,7 @@ class BrowserRouterActivity : ComponentActivity() {
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_OPEN_BROWSER_URL, url)
             putExtra(EXTRA_GATOLANA_FROM_ROUTER, true)
+            putExtra(EXTRA_GATOLANA_BYPASS_ROUTER, true)
             if (isCustomTab) {
                 putExtra(EXTRA_IS_CUSTOM_TAB, true)
             }
@@ -138,10 +141,13 @@ class BrowserRouterActivity : ComponentActivity() {
     }
 
     private fun finishWithoutAnimation() {
-        finish()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
-        } else {
+        }
+        if (!isFinishing) {
+            finish()
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
         }

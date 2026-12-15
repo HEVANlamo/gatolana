@@ -65,11 +65,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.net.URI
 import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AppDestination {
     BROWSER,
@@ -204,6 +207,7 @@ class AppViewModel(
 
     private var demoPollJob: Job? = null
     private var tokenInspectJob: Job? = null
+    private val tokenInspectGeneration = AtomicLong(0L)
     private var exposureScanJob: Job? = null
     private var browserImpactJob: Job? = null
     private var lastExposureScanKey: Pair<String, SolanaCluster>? = null
@@ -390,15 +394,29 @@ class AppViewModel(
     }
 
     fun dismissTokenSheet() {
-        pendingTokenContinueUrl = null
-        _uiState.update { it.copy(tokenSheet = it.tokenSheet.copy(isVisible = false)) }
-    }
-
-    fun scanAgainFromTokenSheet() {
+        cancelActiveTokenInspection()
         pendingTokenContinueUrl = null
         _uiState.update {
             it.copy(
-                tokenSheet = it.tokenSheet.copy(isVisible = false),
+                isLoadingTokenReview = false,
+                tokenSheet = it.tokenSheet.copy(
+                    isVisible = false,
+                    isLoading = false,
+                ),
+            )
+        }
+    }
+
+    fun scanAgainFromTokenSheet() {
+        cancelActiveTokenInspection()
+        pendingTokenContinueUrl = null
+        _uiState.update {
+            it.copy(
+                isLoadingTokenReview = false,
+                tokenSheet = it.tokenSheet.copy(
+                    isVisible = false,
+                    isLoading = false,
+                ),
                 scanSuspiciousSiteSheet = null,
                 scanUnsupportedInputError = null,
                 isQrScannerOpen = true,
@@ -475,6 +493,7 @@ class AppViewModel(
         url: String,
         approvedDecisionKey: String? = null,
     ) {
+        cancelActiveTokenInspection()
         val clean = url.trim()
         if (clean.isEmpty()) return
         val cleanDecisionKey = approvedDecisionKey?.trim()?.takeIf { it.isNotEmpty() }
@@ -490,16 +509,19 @@ class AppViewModel(
             _uiState.update { current ->
                 current.copy(
                     currentDestination = AppDestination.BROWSER,
+                    approvedTokenDecisionKey = null,
                     isQrScannerOpen = false,
                     scanSuspiciousSiteSheet = null,
                     scanUnsupportedInputError = null,
-                    tokenSheet = current.tokenSheet.copy(isVisible = false),
+                    isLoadingTokenReview = false,
+                    tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
                     browserState = current.browserState.copy(
                         currentUrl = decision.normalizedUrl,
                         currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
                         domainLabel = analysis.trustLabel.toBrowserLabel(),
                         suspiciousSiteSheet = null,
                         errorMessage = null,
+                        approvedTokenDecisionKey = null,
                     ),
                 )
             }
@@ -508,14 +530,19 @@ class AppViewModel(
         if (cleanDecisionKey != null) {
             approvedTokenDecisionKey = cleanDecisionKey
         }
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val effectiveKey = cleanDecisionKey ?: current.approvedTokenDecisionKey
+            current.copy(
                 currentDestination = AppDestination.BROWSER,
-                approvedTokenDecisionKey = cleanDecisionKey ?: it.approvedTokenDecisionKey,
+                approvedTokenDecisionKey = effectiveKey,
                 isQrScannerOpen = false,
                 scanSuspiciousSiteSheet = null,
                 scanUnsupportedInputError = null,
-                tokenSheet = it.tokenSheet.copy(isVisible = false),
+                isLoadingTokenReview = false,
+                tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
+                browserState = current.browserState.copy(
+                    approvedTokenDecisionKey = effectiveKey,
+                ),
             )
         }
         navigateBrowserUrl(clean)
@@ -1174,11 +1201,14 @@ class AppViewModel(
         }
 
         tokenInspectJob?.cancel()
+        val requestGeneration = tokenInspectGeneration.incrementAndGet()
         tokenInspectJob = scope.launch(workDispatcher) {
+            if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
             // Honest on-chain account-type check for ambiguous explorer/account routes
             // (e.g., solscan.io/account/<ADDR>, explorer.solana.com/address/<ADDR>).
             if (verifyAccountType) {
                 val accountResult = runCatching { rpcClient.getAccountInfo(cluster, cleanMint) }
+                if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
                 if (accountResult.isSuccess) {
                     val account = accountResult.getOrNull()
                     val isMint = account != null && isVerifiedTokenMintAccount(account)
@@ -1189,11 +1219,12 @@ class AppViewModel(
                             IndependentVerificationGate.formatUnits(it.lamports.coerceAtLeast(0L).toULong(), 9)
                         } ?: "0"
                         _uiState.update { current ->
+                            if (tokenInspectGeneration.get() != requestGeneration) return@update current
                             current.copy(
                                 activeTokenReview = null,
                                 isLoadingTokenReview = false,
                                 tokenReviewError = null,
-                                tokenSheet = if (openSheet) {
+                                tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
                                     current.tokenSheet.copy(
                                         isVisible = true,
                                         isLoading = false,
@@ -1221,14 +1252,16 @@ class AppViewModel(
             }
 
             val workerResult = proxyApiClient.reviewToken(cleanMint, cluster)
+            if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
             when (workerResult) {
                 is ApiResult.Success -> {
                     _uiState.update { current ->
+                        if (tokenInspectGeneration.get() != requestGeneration) return@update current
                         current.copy(
                             activeTokenReview = workerResult.data,
                             isLoadingTokenReview = false,
                             tokenReviewError = null,
-                            tokenSheet = if (openSheet) {
+                            tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
                                 current.tokenSheet.copy(
                                     isVisible = true,
                                     isLoading = false,
@@ -1243,18 +1276,22 @@ class AppViewModel(
                             },
                         )
                     }
-                    recordTokenInspection(workerResult.data)
+                    if (isActive && tokenInspectGeneration.get() == requestGeneration) {
+                        recordTokenInspection(workerResult.data)
+                    }
                 }
                 is ApiResult.Failure -> {
                     // Honest local on-chain fallback if Worker is unreachable: NEVER fake $0.00!
                     val fallback = buildOfflineOnChainTokenReview(cleanMint, cluster, workerResult.error.message)
+                    if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
                     if (fallback != null) {
                         _uiState.update { current ->
+                            if (tokenInspectGeneration.get() != requestGeneration) return@update current
                             current.copy(
                                 activeTokenReview = fallback,
                                 isLoadingTokenReview = false,
                                 tokenReviewError = null,
-                                tokenSheet = if (openSheet) {
+                                tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
                                     current.tokenSheet.copy(
                                         isVisible = true,
                                         isLoading = false,
@@ -1269,13 +1306,16 @@ class AppViewModel(
                                 },
                             )
                         }
-                        recordTokenInspection(fallback)
+                        if (isActive && tokenInspectGeneration.get() == requestGeneration) {
+                            recordTokenInspection(fallback)
+                        }
                     } else {
                         _uiState.update { current ->
+                            if (tokenInspectGeneration.get() != requestGeneration) return@update current
                             current.copy(
                                 isLoadingTokenReview = false,
                                 tokenReviewError = workerResult.error.message,
-                                tokenSheet = if (openSheet) {
+                                tokenSheet = if (openSheet && current.tokenSheet.isVisible) {
                                     current.tokenSheet.copy(
                                         isVisible = true,
                                         isLoading = false,
@@ -1324,74 +1364,102 @@ class AppViewModel(
         }
 
         tokenInspectJob?.cancel()
+        val requestGeneration = tokenInspectGeneration.incrementAndGet()
         tokenInspectJob = scope.launch(workDispatcher) {
+            if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
             when (val resolved = proxyApiClient.resolvePoolUrl(dex = dex, pool = pool, originalUrl = originalUrl)) {
                 is ApiResult.Success -> {
+                    if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
                     val data = resolved.data
                     val directReview = data.resolvedTokenReview
                     val resolvedMint = data.resolvedMint
                     when {
                         directReview != null -> {
                             _uiState.update { current ->
+                                if (tokenInspectGeneration.get() != requestGeneration) return@update current
                                 current.copy(
                                     activeTokenReview = directReview,
                                     isLoadingTokenReview = false,
                                     tokenReviewError = null,
-                                    tokenSheet = current.tokenSheet.copy(
-                                        isVisible = true,
-                                        isLoading = false,
-                                        mint = directReview.mint,
-                                        tokenReview = directReview,
-                                        error = null,
-                                        cluster = directReview.cluster,
-                                        isNonMintAccount = false,
-                                    ),
+                                    tokenSheet = if (current.tokenSheet.isVisible) {
+                                        current.tokenSheet.copy(
+                                            isVisible = true,
+                                            isLoading = false,
+                                            mint = directReview.mint,
+                                            tokenReview = directReview,
+                                            error = null,
+                                            cluster = directReview.cluster,
+                                            isNonMintAccount = false,
+                                        )
+                                    } else {
+                                        current.tokenSheet
+                                    },
                                 )
                             }
-                            recordTokenInspection(directReview)
+                            if (isActive && tokenInspectGeneration.get() == requestGeneration) {
+                                recordTokenInspection(directReview)
+                            }
                         }
                         resolvedMint != null && GateIntentParser.isValidSolanaPublicKey(resolvedMint) -> {
                             _uiState.update { current ->
+                                if (tokenInspectGeneration.get() != requestGeneration) return@update current
                                 current.copy(
-                                    tokenSheet = current.tokenSheet.copy(mint = resolvedMint),
+                                    tokenSheet = if (current.tokenSheet.isVisible) {
+                                        current.tokenSheet.copy(mint = resolvedMint)
+                                    } else {
+                                        current.tokenSheet
+                                    },
                                 )
                             }
-                            inspectToken(
-                                mint = resolvedMint,
-                                cluster = SolanaCluster.MAINNET_BETA,
-                                openSheet = true,
-                                originalUrl = originalUrl,
-                                source = source,
-                                decisionKey = decisionKey,
-                                triggeredFromBrowserSpa = triggeredFromBrowserSpa,
-                            )
+                            if (isActive && tokenInspectGeneration.get() == requestGeneration && _uiState.value.tokenSheet.isVisible) {
+                                inspectToken(
+                                    mint = resolvedMint,
+                                    cluster = SolanaCluster.MAINNET_BETA,
+                                    openSheet = true,
+                                    originalUrl = originalUrl,
+                                    source = source,
+                                    decisionKey = decisionKey,
+                                    triggeredFromBrowserSpa = triggeredFromBrowserSpa,
+                                )
+                            }
                         }
                         else -> {
                             val msg = "Could not resolve a Solana token mint from this pool link."
                             _uiState.update { current ->
+                                if (tokenInspectGeneration.get() != requestGeneration) return@update current
                                 current.copy(
                                     isLoadingTokenReview = false,
                                     tokenReviewError = msg,
-                                    tokenSheet = current.tokenSheet.copy(
-                                        isVisible = true,
-                                        isLoading = false,
-                                        error = msg,
-                                    ),
+                                    tokenSheet = if (current.tokenSheet.isVisible) {
+                                        current.tokenSheet.copy(
+                                            isVisible = true,
+                                            isLoading = false,
+                                            error = msg,
+                                        )
+                                    } else {
+                                        current.tokenSheet
+                                    },
                                 )
                             }
                         }
                     }
                 }
                 is ApiResult.Failure -> {
+                    if (!isActive || tokenInspectGeneration.get() != requestGeneration) return@launch
                     _uiState.update { current ->
+                        if (tokenInspectGeneration.get() != requestGeneration) return@update current
                         current.copy(
                             isLoadingTokenReview = false,
                             tokenReviewError = resolved.error.message,
-                            tokenSheet = current.tokenSheet.copy(
-                                isVisible = true,
-                                isLoading = false,
-                                error = resolved.error.message,
-                            ),
+                            tokenSheet = if (current.tokenSheet.isVisible) {
+                                current.tokenSheet.copy(
+                                    isVisible = true,
+                                    isLoading = false,
+                                    error = resolved.error.message,
+                                )
+                            } else {
+                                current.tokenSheet
+                            },
                         )
                     }
                 }
@@ -2509,11 +2577,14 @@ class AppViewModel(
 
         when (decision.destination) {
             RouteDestination.SECURITY_WARNING -> {
+                cancelActiveTokenInspection()
                 clearApprovedTokenDecision()
                 val isBlocklisted = decision.classification == UrlClassification.BLOCKLISTED
                 pendingProceedSuspiciousUrl = if (isBlocklisted) null else decision.normalizedUrl
                 _uiState.update { current ->
                     current.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
                         browserState = current.browserState.copy(
                             suspiciousSiteSheet = SuspiciousWebsiteInfo(
                                 host = analysis.normalizedHost.ifBlank { decision.normalizedHost.ifBlank { trimmed } },
@@ -2530,16 +2601,21 @@ class AppViewModel(
             }
             RouteDestination.TOKEN_OR_TX_REVIEW -> {
                 if (UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)) {
+                    cancelActiveTokenInspection()
                     pendingProceedSuspiciousUrl = null
+                    val activeKey = approvedTokenDecisionKey
                     _uiState.update { current ->
                         current.copy(
-                            tokenSheet = current.tokenSheet.copy(isVisible = false),
+                            approvedTokenDecisionKey = activeKey,
+                            isLoadingTokenReview = false,
+                            tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
                             browserState = current.browserState.copy(
                                 currentUrl = decision.normalizedUrl,
                                 currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
                                 domainLabel = label,
                                 suspiciousSiteSheet = null,
                                 errorMessage = null,
+                                approvedTokenDecisionKey = activeKey,
                             ),
                         )
                     }
@@ -2551,16 +2627,20 @@ class AppViewModel(
             }
             RouteDestination.INTERNAL_DAPP_BROWSER,
             RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
+                cancelActiveTokenInspection()
                 clearApprovedTokenDecision()
                 pendingProceedSuspiciousUrl = null
                 _uiState.update { current ->
                     current.copy(
+                        isLoadingTokenReview = false,
+                        tokenSheet = current.tokenSheet.copy(isVisible = false, isLoading = false),
                         browserState = current.browserState.copy(
                             currentUrl = decision.normalizedUrl,
                             currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
                             domainLabel = label,
                             suspiciousSiteSheet = null,
                             errorMessage = null,
+                            approvedTokenDecisionKey = null,
                         ),
                     )
                 }
@@ -2577,14 +2657,13 @@ class AppViewModel(
         } else {
             analysis.trustLabel.toBrowserLabel()
         }
-        // Clear exact-once token approval immediately once navigating away to a non-token URL
-        // or to a different token decision.
-        if (decision.destination != RouteDestination.TOKEN_OR_TX_REVIEW ||
-            !UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)
+        // Preserve approvedTokenDecisionKey across same-host redirects (http->https, www., ?tab=,
+        // Cloudflare challenges) until onBrowserPageFinished or navigation to a different destination.
+        val activeApprovedKey = approvedTokenDecisionKey
+        if (activeApprovedKey != null &&
+            !shouldPreserveApprovedTokenDecisionOnRedirect(url, decision, activeApprovedKey)
         ) {
-            if (approvedTokenDecisionKey != null) {
-                clearApprovedTokenDecision()
-            }
+            clearApprovedTokenDecision()
         }
         _uiState.update { current ->
             current.copy(
@@ -2603,11 +2682,28 @@ class AppViewModel(
     fun onBrowserPageFinished(url: String?) {
         if (url.isNullOrBlank()) return
         val decision = UnifiedUrlRouter.route(url, GateInvocationSource.LINK_CLICK)
-        if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
-            UnifiedUrlRouter.isSameDecision(approvedTokenDecisionKey, decision.decisionKey)
-        ) {
+        val activeApprovedKey = approvedTokenDecisionKey
+        val shouldClearApproved = activeApprovedKey != null && (
+            (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW &&
+                UnifiedUrlRouter.isSameDecision(activeApprovedKey, decision.decisionKey)) ||
+                !shouldPreserveApprovedTokenDecisionOnRedirect(url, decision, activeApprovedKey)
+            )
+        if (shouldClearApproved) {
             // Exact-once token approval consumed cleanly on page load completion
-            clearApprovedTokenDecision()
+            approvedTokenDecisionKey = null
+            pendingTokenContinueUrl = null
+        }
+        _uiState.update { current ->
+            val clearKey = shouldClearApproved ||
+                (approvedTokenDecisionKey == null &&
+                    (current.approvedTokenDecisionKey != null || current.browserState.approvedTokenDecisionKey != null))
+            current.copy(
+                approvedTokenDecisionKey = if (clearKey) null else current.approvedTokenDecisionKey,
+                browserState = current.browserState.copy(
+                    isLoadingPage = false,
+                    approvedTokenDecisionKey = if (clearKey) null else current.browserState.approvedTokenDecisionKey,
+                ),
+            )
         }
     }
 
@@ -2650,9 +2746,9 @@ class AppViewModel(
             }
             RouteDestination.INTERNAL_DAPP_BROWSER,
             RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
-                if (approvedTokenDecisionKey != null) {
-                    clearApprovedTokenDecision()
-                }
+                // Do not clear approvedTokenDecisionKey on intermediate redirects (http->https,
+                // www., ?tab=, Cloudflare challenges); consume in onBrowserPageFinished() or
+                // clear on brand-new navigateBrowserUrl() / goBrowserHome().
                 true
             }
         }
@@ -2697,7 +2793,10 @@ class AppViewModel(
             }
             RouteDestination.INTERNAL_DAPP_BROWSER,
             RouteDestination.EXTERNAL_OR_NORMAL_WEB -> {
-                if (approvedTokenDecisionKey != null) {
+                val activeApprovedKey = approvedTokenDecisionKey
+                if (activeApprovedKey != null &&
+                    !shouldPreserveApprovedTokenDecisionOnRedirect(clean, decision, activeApprovedKey)
+                ) {
                     clearApprovedTokenDecision()
                 }
             }
@@ -2705,6 +2804,7 @@ class AppViewModel(
     }
 
     fun continueTokenToBrowserWebsite(urlOverride: String? = null) {
+        cancelActiveTokenInspection()
         val sheet = _uiState.value.tokenSheet
         val targetUrl = urlOverride?.trim()?.takeIf { it.isNotEmpty() }
             ?: sheet.originalUrl?.trim()?.takeIf { it.isNotEmpty() }
@@ -2712,7 +2812,7 @@ class AppViewModel(
             ?: return
 
         val decision = UnifiedUrlRouter.route(targetUrl, GateInvocationSource.LINK_CLICK)
-        val decisionKey = sheet.decisionKey ?: decision.decisionKey
+        val decisionKey = decision.decisionKey ?: sheet.decisionKey
         approvedTokenDecisionKey = decisionKey
         pendingTokenContinueUrl = null
 
@@ -2721,13 +2821,18 @@ class AppViewModel(
             current.copy(
                 currentDestination = AppDestination.BROWSER,
                 approvedTokenDecisionKey = decisionKey,
-                tokenSheet = current.tokenSheet.copy(isVisible = false),
+                isLoadingTokenReview = false,
+                tokenSheet = current.tokenSheet.copy(
+                    isVisible = false,
+                    isLoading = false,
+                ),
                 browserState = current.browserState.copy(
                     currentUrl = decision.normalizedUrl,
                     currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
                     domainLabel = analysis.trustLabel.toBrowserLabel(),
                     suspiciousSiteSheet = null,
                     errorMessage = null,
+                    approvedTokenDecisionKey = decisionKey,
                 ),
             )
         }
@@ -2780,12 +2885,63 @@ class AppViewModel(
         }
     }
 
+    private fun cancelActiveTokenInspection() {
+        tokenInspectGeneration.incrementAndGet()
+        tokenInspectJob?.cancel()
+        tokenInspectJob = null
+    }
+
+    private fun shouldPreserveApprovedTokenDecisionOnRedirect(
+        url: String,
+        decision: RoutedUrlDecision,
+        activeApprovedKey: String,
+    ): Boolean {
+        if (decision.destination == RouteDestination.SECURITY_WARNING) {
+            return false
+        }
+        if (decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) {
+            return UnifiedUrlRouter.isSameDecision(activeApprovedKey, decision.decisionKey)
+        }
+        val trimmed = url.trim()
+        if (trimmed.equals("about:blank", ignoreCase = true)) {
+            return true
+        }
+        val lowerUrl = trimmed.lowercase()
+        val host = decision.normalizedHost.lowercase().removePrefix("www.")
+        val isChallengeRedirect = host.endsWith("cloudflare.com") ||
+            lowerUrl.contains("/cdn-cgi/") ||
+            lowerUrl.contains("__cf_chl") ||
+            lowerUrl.contains("cf_chl_") ||
+            lowerUrl.contains("cf_clearance") ||
+            lowerUrl.contains("turnstile")
+        if (isChallengeRedirect) {
+            return true
+        }
+        val approvedHost = activeApprovedKey.substringBefore(':').lowercase().removePrefix("www.")
+        val isSameHost = approvedHost.isNotEmpty() &&
+            host.isNotEmpty() &&
+            (host == approvedHost || host.endsWith(".$approvedHost") || approvedHost.endsWith(".$host"))
+        if (!isSameHost) {
+            return false
+        }
+        val parsedUri = runCatching { URI(trimmed) }.getOrNull()
+        val path = parsedUri?.rawPath.orEmpty()
+        val query = parsedUri?.rawQuery.orEmpty()
+        val isBareRootHomepage = (path.isEmpty() || path == "/") && query.isEmpty()
+        return !isBareRootHomepage
+    }
+
     private fun clearApprovedTokenDecision() {
         approvedTokenDecisionKey = null
         pendingTokenContinueUrl = null
         _uiState.update { current ->
-            if (current.approvedTokenDecisionKey != null) {
-                current.copy(approvedTokenDecisionKey = null)
+            if (current.approvedTokenDecisionKey != null || current.browserState.approvedTokenDecisionKey != null) {
+                current.copy(
+                    approvedTokenDecisionKey = null,
+                    browserState = current.browserState.copy(
+                        approvedTokenDecisionKey = null,
+                    ),
+                )
             } else {
                 current
             }
@@ -2793,11 +2949,18 @@ class AppViewModel(
     }
 
     fun goBrowserHome() {
+        cancelActiveTokenInspection()
         pendingProceedSuspiciousUrl = null
-        clearApprovedTokenDecision()
+        approvedTokenDecisionKey = null
+        pendingTokenContinueUrl = null
         _uiState.update { current ->
             current.copy(
-                tokenSheet = current.tokenSheet.copy(isVisible = false),
+                approvedTokenDecisionKey = null,
+                isLoadingTokenReview = false,
+                tokenSheet = current.tokenSheet.copy(
+                    isVisible = false,
+                    isLoading = false,
+                ),
                 browserState = current.browserState.copy(
                     currentUrl = null,
                     currentHost = "",
@@ -2805,6 +2968,8 @@ class AppViewModel(
                     suspiciousSiteSheet = null,
                     statusMessage = null,
                     errorMessage = null,
+                    isLoadingPage = false,
+                    approvedTokenDecisionKey = null,
                 ),
             )
         }

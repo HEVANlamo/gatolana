@@ -1,5 +1,6 @@
 package app.gatolana.mobile.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -52,12 +53,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
@@ -151,13 +153,20 @@ fun TokenResultSheet(
         else -> "Token details"
     }
 
-    val isLinkMode = onContinueToWebsite != null || (!originalUrl.isNullOrBlank() && onScanAgain == null)
+    val hasOriginalUrl = !originalUrl.isNullOrBlank()
+    val hasContinueAction = onContinueToWebsite != null || (hasOriginalUrl && onScanAgain == null)
+    val isLinkMode = hasContinueAction || (onGoBack != null && onScanAgain == null)
+
+    val currentOnBack by rememberUpdatedState(onGoBack ?: onDismiss)
+    val handleBack = remember { { currentOnBack() } }
 
     var copiedAddress by remember(effectiveAddress) { mutableStateOf(false) }
     var technicalExpanded by remember(effectiveAddress) { mutableStateOf(false) }
 
+    BackHandler(enabled = true, onBack = handleBack)
+
     ModalBottomSheet(
-        onDismissRequest = onGoBack ?: onDismiss,
+        onDismissRequest = handleBack,
         sheetState = sheetState,
         containerColor = SunlitPalette.Surface,
         scrimColor = Color(0x66111827),
@@ -170,6 +179,8 @@ fun TokenResultSheet(
             )
         },
     ) {
+        BackHandler(enabled = true, onBack = handleBack)
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -241,10 +252,11 @@ fun TokenResultSheet(
 
             HorizontalDivider(color = SunlitPalette.Border)
 
-            // 2. Scroll-safe Body (fits above fold when Technical details is collapsed)
+            // 2. Scroll-safe Body (weight keeps bottom action buttons pinned and clickable on all screens)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 480.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -398,7 +410,7 @@ fun TokenResultSheet(
                 }
             }
 
-            // 3. Bottom Action Row (High-contrast buttons)
+            // 3. Bottom Action Row (High-contrast buttons, always enabled even while isLoading == true)
             if (isLinkMode) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -406,7 +418,8 @@ fun TokenResultSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     OutlinedButton(
-                        onClick = onGoBack ?: onDismiss,
+                        onClick = handleBack,
+                        enabled = true,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(vertical = 12.dp),
@@ -424,30 +437,33 @@ fun TokenResultSheet(
                         )
                     }
 
-                    Button(
-                        onClick = {
-                            if (onContinueToWebsite != null) {
-                                onContinueToWebsite()
-                            } else if (!originalUrl.isNullOrBlank()) {
-                                openExternalUrlSafely(context, uriHandler, originalUrl, onOpenUrl)
-                                onDismiss()
-                            }
-                        },
-                        modifier = Modifier.weight(1.3f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(vertical = 12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SunlitPalette.Action,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Text(
-                            text = "Continue to website",
-                            style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    if (hasContinueAction) {
+                        Button(
+                            onClick = {
+                                if (onContinueToWebsite != null) {
+                                    onContinueToWebsite()
+                                } else if (!originalUrl.isNullOrBlank()) {
+                                    openExternalUrlSafely(context, uriHandler, originalUrl, onOpenUrl)
+                                    onDismiss()
+                                }
+                            },
+                            enabled = true,
+                            modifier = Modifier.weight(1.3f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SunlitPalette.Action,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text(
+                                text = "Continue to website",
+                                style = MaterialTheme.typography.labelLarge.copy(color = Color.White),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             } else {
@@ -591,6 +607,7 @@ private fun NonMintAccountBody(
                 valueColor = SunlitPalette.TextPrimary,
             )
             info.solBalanceUi?.takeIf { it.isNotBlank() }?.let { sol ->
+                val validSolUsdValue = info.solUsdValue?.takeIf { it.isFinite() && it > 0.0 }
                 TabularMetricRow(
                     label = "SOL balance",
                     value = "$sol SOL",
@@ -598,8 +615,8 @@ private fun NonMintAccountBody(
                 )
                 TabularMetricRow(
                     label = "Reference value",
-                    value = info.solUsdValue?.let(::formatUsdPrice) ?: "Reference price unavailable",
-                    valueColor = if (info.solUsdValue != null) SunlitPalette.TextPrimary else SunlitPalette.Warning,
+                    value = validSolUsdValue?.let(::formatUsdPrice) ?: "Reference price unavailable",
+                    valueColor = if (validSolUsdValue != null) SunlitPalette.TextPrimary else SunlitPalette.Warning,
                 )
             }
             info.dataLengthBytes?.let { bytes ->
@@ -669,7 +686,7 @@ private fun NonMintAccountBody(
 @Composable
 private fun TokenSheetSkeleton() {
     val transition = rememberInfiniteTransition(label = "token_sheet_shimmer")
-    val alpha by transition.animateFloat(
+    val shimmerAlpha = transition.animateFloat(
         initialValue = 0.35f,
         targetValue = 0.85f,
         animationSpec = infiniteRepeatable(
@@ -678,16 +695,24 @@ private fun TokenSheetSkeleton() {
         ),
         label = "shimmer_alpha",
     )
+    val alphaProvider = remember(shimmerAlpha) { { shimmerAlpha.value } }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "Loading on-chain details…",
+            style = MaterialTheme.typography.labelSmall.copy(color = SunlitPalette.TextSecondary),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
         // Price skeleton
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ShimmerBox(width = 132.dp, height = 24.dp, alpha = alpha)
-            ShimmerBox(width = 74.dp, height = 20.dp, alpha = alpha)
+            ShimmerBox(width = 132.dp, height = 24.dp, alphaProvider = alphaProvider)
+            ShimmerBox(width = 74.dp, height = 20.dp, alphaProvider = alphaProvider)
         }
 
         // Market data tabular skeleton
@@ -705,9 +730,9 @@ private fun TokenSheetSkeleton() {
                     text = "Market data",
                     style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
                 )
-                SkeletonTableRow("Liquidity", alpha)
-                SkeletonTableRow("24h volume", alpha)
-                SkeletonTableRow("Top 10 holders", alpha)
+                SkeletonTableRow("Liquidity", alphaProvider)
+                SkeletonTableRow("24h volume", alphaProvider)
+                SkeletonTableRow("Top 10 holders", alphaProvider)
             }
         }
 
@@ -726,10 +751,10 @@ private fun TokenSheetSkeleton() {
                     text = "Permissions",
                     style = MaterialTheme.typography.labelMedium.copy(color = SunlitPalette.TextPrimary),
                 )
-                SkeletonTableRow("Mint authority", alpha)
-                SkeletonTableRow("Freeze authority", alpha)
-                SkeletonTableRow("Transfer fee", alpha)
-                SkeletonTableRow("Permanent delegate", alpha)
+                SkeletonTableRow("Mint authority", alphaProvider)
+                SkeletonTableRow("Freeze authority", alphaProvider)
+                SkeletonTableRow("Transfer fee", alphaProvider)
+                SkeletonTableRow("Permanent delegate", alphaProvider)
             }
         }
     }
@@ -739,13 +764,13 @@ private fun TokenSheetSkeleton() {
 private fun ShimmerBox(
     width: Dp,
     height: Dp,
-    alpha: Float,
+    alphaProvider: () -> Float,
 ) {
     Box(
         modifier = Modifier
             .width(width)
             .height(height)
-            .alpha(alpha)
+            .graphicsLayer { alpha = alphaProvider() }
             .clip(RoundedCornerShape(6.dp))
             .background(SunlitPalette.Border),
     )
@@ -754,7 +779,7 @@ private fun ShimmerBox(
 @Composable
 private fun SkeletonTableRow(
     label: String,
-    alpha: Float,
+    alphaProvider: () -> Float,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -765,7 +790,7 @@ private fun SkeletonTableRow(
             text = label,
             style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
         )
-        ShimmerBox(width = 72.dp, height = 14.dp, alpha = alpha)
+        ShimmerBox(width = 72.dp, height = 14.dp, alphaProvider = alphaProvider)
     }
 }
 
@@ -821,15 +846,16 @@ private fun TokenSheetDataBody(
         TokenIdentityMismatchCard(info = tokenMismatch)
     }
 
-    // 1. Reference price + 24h change + Token Program badge (NEVER show $0.00 when null!)
+    // 1. Reference price + 24h change + Token Program badge (NEVER show $0.00 when null or non-positive!)
+    val validReferencePrice = mq.referencePriceUsd?.takeIf { it.isFinite() && it > 0.0 }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (mq.referencePriceUsd != null) {
+        if (validReferencePrice != null) {
             Text(
-                text = formatUsdPrice(mq.referencePriceUsd),
+                text = formatUsdPrice(validReferencePrice),
                 style = MaterialTheme.typography.headlineSmall.copy(
                     fontWeight = FontWeight.Bold,
                     color = SunlitPalette.TextPrimary,

@@ -17,6 +17,27 @@ object SolanaProviderJs {
     const val ROUTE_CHECK_METHOD = "__gatolana_route_check"
     const val ROUTE_OBSERVER_READY_FLAG = "__gatolanaRouteObserverInjected"
 
+    val SPA_OBSERVER_HOSTS: List<String> = listOf(
+        "pump.fun",
+        "solscan.io",
+        "jup.ag",
+        "dexscreener.com",
+        "birdeye.so",
+        "geckoterminal.com",
+        "gmgn.ai",
+        "raydium.io",
+        "rugcheck.xyz",
+        "explorer.solana.com",
+        "axiom.trade",
+        "photon-sol.tinyastro.io",
+        "solana.fm",
+        "solanabeach.io",
+        "meteora.ag",
+        "orca.so",
+        "bullx.io",
+        "letsbonk.fun",
+    )
+
     fun buildInjectionScript(
         initialPublicKeyBase58: String? = null,
         initialChain: String = "solana:devnet",
@@ -27,137 +48,206 @@ object SolanaProviderJs {
             JsonPrimitive(initialPublicKeyBase58).toString()
         }
         val quotedChain = JsonPrimitive(initialChain).toString()
+        val quotedObserverHosts = SPA_OBSERVER_HOSTS.joinToString(
+            prefix = "[",
+            postfix = "]",
+            separator = ",",
+        ) { JsonPrimitive(it).toString() }
 
         return """
             (function () {
               'use strict';
+              try {
               var NATIVE_NAME = '$NATIVE_BRIDGE_NAME';
+              var SPA_OBSERVER_HOSTS = $quotedObserverHosts;
+
+              function isObservedSolanaHost() {
+                try {
+                  var host = (window.location && window.location.hostname ? String(window.location.hostname) : '').toLowerCase();
+                  if (!host) return false;
+                  for (var idx = 0; idx < SPA_OBSERVER_HOSTS.length; idx++) {
+                    var allowed = SPA_OBSERVER_HOSTS[idx];
+                    if (host === allowed || (host.length > allowed.length && host.slice(-(allowed.length + 1)) === '.' + allowed)) {
+                      return true;
+                    }
+                  }
+                } catch (_) {}
+                return false;
+              }
 
               function installSpaRouteObserver() {
-                if (window['$ROUTE_OBSERVER_READY_FLAG']) {
-                  return;
-                }
                 try {
-                  Object.defineProperty(window, '$ROUTE_OBSERVER_READY_FLAG', {
-                    value: true,
-                    writable: false,
-                    configurable: false
-                  });
-                } catch (_) {
-                  window['$ROUTE_OBSERVER_READY_FLAG'] = true;
-                }
-
-                var routeSeq = 0;
-                var lastSentUrl = '';
-                var lastSentAt = 0;
-
-                function resolveHttpUrl(rawUrl) {
-                  if (typeof rawUrl !== 'string' || !rawUrl) return null;
-                  try {
-                    var parsed = new URL(rawUrl, window.location.href);
-                    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-                      return null;
-                    }
-                    return parsed.href;
-                  } catch (_) {
-                    return null;
-                  }
-                }
-
-                function notifyRouteCandidate(rawUrl, trigger) {
-                  var bridge = window[NATIVE_NAME];
-                  if (!bridge || typeof bridge.postMessage !== 'function') return;
-                  var resolved = resolveHttpUrl(rawUrl);
-                  if (!resolved) return;
-                  var now = Date.now();
-                  if (resolved === lastSentUrl && (now - lastSentAt) < 250) {
+                  if (!isObservedSolanaHost()) {
                     return;
                   }
-                  lastSentUrl = resolved;
-                  lastSentAt = now;
+                  if (window['$ROUTE_OBSERVER_READY_FLAG']) {
+                    return;
+                  }
                   try {
-                    bridge.postMessage(JSON.stringify({
-                      id: '__route_' + (++routeSeq),
-                      method: '$ROUTE_CHECK_METHOD',
-                      params: {
-                        url: resolved,
-                        trigger: trigger || 'spa'
-                      }
-                    }));
-                  } catch (_) {}
-                }
+                    Object.defineProperty(window, '$ROUTE_OBSERVER_READY_FLAG', {
+                      value: true,
+                      writable: false,
+                      configurable: false
+                    });
+                  } catch (_) {
+                    try { window['$ROUTE_OBSERVER_READY_FLAG'] = true; } catch (_) {}
+                  }
 
-                try {
-                  document.addEventListener('click', function (evt) {
+                  var routeSeq = 0;
+                  var lastSentUrl = '';
+                  var lastSentAt = 0;
+
+                  function resolveHttpUrl(rawUrl, baseUrl) {
+                    if (typeof rawUrl !== 'string' || !rawUrl) return null;
                     try {
-                      if (!evt || evt.defaultPrevented) return;
-                      var target = evt.target;
-                      var anchor = target && typeof target.closest === 'function'
-                        ? target.closest('a[href]')
-                        : null;
-                      if (!anchor) return;
-                      var href = anchor.getAttribute('href');
-                      if (!href || href.charAt(0) === '#') return;
-                      var resolved = resolveHttpUrl(href);
+                      var parsed = new URL(rawUrl, baseUrl || window.location.href);
+                      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+                        return null;
+                      }
+                      return parsed.href;
+                    } catch (_) {
+                      return null;
+                    }
+                  }
+
+                  function getRouteKey(rawUrl, baseUrl) {
+                    if (typeof rawUrl !== 'string' || !rawUrl) return null;
+                    try {
+                      var parsed = new URL(rawUrl, baseUrl || window.location.href);
+                      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+                        return null;
+                      }
+                      return parsed.origin + parsed.pathname + parsed.search;
+                    } catch (_) {
+                      return null;
+                    }
+                  }
+
+                  var lastObservedRouteKey = '';
+                  try {
+                    lastObservedRouteKey = getRouteKey(window.location.href, window.location.href) || '';
+                  } catch (_) {}
+
+                  function notifyRouteCandidate(rawUrl, trigger) {
+                    try {
+                      var bridge = window[NATIVE_NAME];
+                      if (!bridge || typeof bridge.postMessage !== 'function') return;
+                      var resolved = resolveHttpUrl(rawUrl, window.location.href);
                       if (!resolved) return;
-                      var cur = new URL(window.location.href);
-                      var next = new URL(resolved);
-                      if (next.origin === cur.origin && next.pathname === cur.pathname && next.search === cur.search) {
+                      var now = Date.now();
+                      if (resolved === lastSentUrl && (now - lastSentAt) < 250) {
                         return;
                       }
-                      notifyRouteCandidate(resolved, 'click');
+                      lastSentUrl = resolved;
+                      lastSentAt = now;
+                      bridge.postMessage(JSON.stringify({
+                        id: '__route_' + (++routeSeq),
+                        method: '$ROUTE_CHECK_METHOD',
+                        params: {
+                          url: resolved,
+                          trigger: trigger || 'spa'
+                        }
+                      }));
                     } catch (_) {}
-                  }, true);
-                } catch (_) {}
-
-                try {
-                  var origPushState = history.pushState;
-                  if (typeof origPushState === 'function') {
-                    history.pushState = function (state, unused, url) {
-                      var ret = origPushState.apply(this, arguments);
-                      try {
-                        if (url !== undefined && url !== null) {
-                          notifyRouteCandidate(String(url), 'pushState');
-                        } else {
-                          notifyRouteCandidate(window.location.href, 'pushState');
-                        }
-                      } catch (_) {}
-                      return ret;
-                    };
                   }
-                  var origReplaceState = history.replaceState;
-                  if (typeof origReplaceState === 'function') {
-                    history.replaceState = function (state, unused, url) {
-                      var ret = origReplaceState.apply(this, arguments);
-                      try {
-                        if (url !== undefined && url !== null) {
-                          notifyRouteCandidate(String(url), 'replaceState');
-                        } else {
-                          notifyRouteCandidate(window.location.href, 'replaceState');
-                        }
-                      } catch (_) {}
-                      return ret;
-                    };
-                  }
-                } catch (_) {}
 
-                try {
-                  window.addEventListener('popstate', function () {
-                    notifyRouteCandidate(window.location.href, 'popstate');
-                  });
+                  try {
+                    document.addEventListener('click', function (evt) {
+                      try {
+                        if (!evt || evt.defaultPrevented) return;
+                        var target = evt.target;
+                        var anchor = target && typeof target.closest === 'function'
+                          ? target.closest('a[href]')
+                          : (target && target.parentElement && typeof target.parentElement.closest === 'function'
+                            ? target.parentElement.closest('a[href]')
+                            : null);
+                        if (!anchor) return;
+                        var href = anchor.getAttribute('href');
+                        if (!href || href.charAt(0) === '#') return;
+                        var resolved = resolveHttpUrl(href, window.location.href);
+                        if (!resolved) return;
+                        var curKey = getRouteKey(window.location.href, window.location.href);
+                        var nextKey = getRouteKey(resolved, window.location.href);
+                        if (curKey && nextKey && nextKey === curKey) {
+                          return;
+                        }
+                        notifyRouteCandidate(resolved, 'click');
+                      } catch (_) {}
+                    }, true);
+                  } catch (_) {}
+
+                  function wrapHistoryMethod(methodName) {
+                    try {
+                      var orig = history && history[methodName];
+                      if (typeof orig !== 'function') return;
+                      history[methodName] = function (state, unused, url) {
+                        var prevHref = '';
+                        try {
+                          prevHref = window.location.href;
+                        } catch (_) {}
+                        var ret = orig.apply(this, arguments);
+                        try {
+                          var afterHref = '';
+                          try {
+                            afterHref = window.location.href;
+                          } catch (_) {}
+                          var candidate = null;
+                          if (afterHref && afterHref !== prevHref) {
+                            candidate = resolveHttpUrl(afterHref, prevHref);
+                          } else if (url !== undefined && url !== null && String(url) !== '') {
+                            candidate = resolveHttpUrl(String(url), prevHref);
+                          } else {
+                            candidate = resolveHttpUrl(afterHref || prevHref, prevHref);
+                          }
+                          if (candidate) {
+                            var prevKey = getRouteKey(prevHref, prevHref);
+                            var nextKey = getRouteKey(candidate, prevHref);
+                            if (nextKey && nextKey !== prevKey) {
+                              lastObservedRouteKey = nextKey;
+                              notifyRouteCandidate(candidate, methodName);
+                            }
+                          }
+                        } catch (_) {}
+                        return ret;
+                      };
+                    } catch (_) {}
+                  }
+
+                  wrapHistoryMethod('pushState');
+                  wrapHistoryMethod('replaceState');
+
+                  try {
+                    window.addEventListener('popstate', function () {
+                      try {
+                        var href = window.location.href;
+                        var nextKey = getRouteKey(href, href);
+                        if (!nextKey || nextKey === lastObservedRouteKey) {
+                          return;
+                        }
+                        lastObservedRouteKey = nextKey;
+                        notifyRouteCandidate(href, 'popstate');
+                      } catch (_) {}
+                    });
+                  } catch (_) {}
                 } catch (_) {}
               }
 
-              installSpaRouteObserver();
+              try {
+                installSpaRouteObserver();
+              } catch (_) {}
 
               if (window['$PROVIDER_READY_FLAG']) {
                 return;
               }
-              Object.defineProperty(window, '$PROVIDER_READY_FLAG', {
-                value: true,
-                writable: false,
-                configurable: false
-              });
+              try {
+                Object.defineProperty(window, '$PROVIDER_READY_FLAG', {
+                  value: true,
+                  writable: false,
+                  configurable: false
+                });
+              } catch (_) {
+                try { window['$PROVIDER_READY_FLAG'] = true; } catch (_) {}
+              }
 
               var INITIAL_PUBKEY = $quotedPubkey;
               var ACTIVE_CHAIN = $quotedChain;
@@ -298,21 +388,25 @@ object SolanaProviderJs {
                 return err;
               }
 
-              Object.defineProperty(window, '$RESPONSE_CALLBACK_FN', {
-                value: function (response) {
-                  if (!response || !response.id) return;
-                  var entry = pending.get(String(response.id));
-                  if (!entry) return;
-                  pending.delete(String(response.id));
-                  if (response.error) {
-                    entry.reject(makeError(response.error.code, response.error.message));
-                  } else {
-                    entry.resolve(response.result || {});
-                  }
-                },
-                writable: false,
-                configurable: false
-              });
+              try {
+                Object.defineProperty(window, '$RESPONSE_CALLBACK_FN', {
+                  value: function (response) {
+                    try {
+                      if (!response || !response.id) return;
+                      var entry = pending.get(String(response.id));
+                      if (!entry) return;
+                      pending.delete(String(response.id));
+                      if (response.error) {
+                        entry.reject(makeError(response.error.code, response.error.message));
+                      } else {
+                        entry.resolve(response.result || {});
+                      }
+                    } catch (_) {}
+                  },
+                  writable: false,
+                  configurable: false
+                });
+              } catch (_) {}
 
               function callNative(method, params) {
                 var bridge = window[NATIVE_NAME];
@@ -480,10 +574,14 @@ object SolanaProviderJs {
                 }
               };
 
-              window.gatolana = provider;
-              if (!window.solana) {
-                window.solana = provider;
-              }
+              try {
+                window.gatolana = provider;
+              } catch (_) {}
+              try {
+                if (!window.solana) {
+                  window.solana = provider;
+                }
+              } catch (_) {}
 
               // Wallet Standard (1.0.0) registration
               var standardListeners = [];
@@ -616,15 +714,18 @@ object SolanaProviderJs {
                 } catch (_) {}
               }
 
-              window.addEventListener('wallet-standard:app-ready', function (event) {
-                try {
-                  if (event && event.detail && typeof event.detail.register === 'function') {
-                    event.detail.register(standardWallet);
-                  }
-                } catch (_) {}
-              });
+              try {
+                window.addEventListener('wallet-standard:app-ready', function (event) {
+                  try {
+                    if (event && event.detail && typeof event.detail.register === 'function') {
+                      event.detail.register(standardWallet);
+                    }
+                  } catch (_) {}
+                });
+              } catch (_) {}
 
               registerWalletStandard();
+              } catch (_) {}
             })();
         """.trimIndent()
     }

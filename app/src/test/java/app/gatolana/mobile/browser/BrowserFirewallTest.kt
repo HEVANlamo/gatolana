@@ -51,6 +51,33 @@ class BrowserFirewallTest {
     }
 
     @Test
+    fun sanitizeMobileUserAgentStripsWebViewTokenAndPreservesMobileChromeTokens() {
+        val webViewUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36"
+        val sanitized = BrowserFirewallBridge.sanitizeMobileUserAgent(webViewUa)
+
+        assertFalse(sanitized.contains("; wv)"))
+        assertFalse(sanitized.contains("; wv"))
+        assertTrue(sanitized.contains("Mozilla/5.0 (Linux; Android 14; Pixel 8)"))
+        assertTrue(sanitized.contains("AppleWebKit/537.36"))
+        assertTrue(sanitized.contains("Chrome/124.0.6367.82"))
+        assertTrue(sanitized.contains("Mobile Safari/537.36"))
+
+        val webViewUaWithBuild =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/124.0.6367.82 Mobile Safari/537.36"
+        val sanitizedWithBuild = BrowserFirewallBridge.sanitizeMobileUserAgent(webViewUaWithBuild)
+
+        assertFalse(sanitizedWithBuild.contains("; wv)"))
+        assertTrue(sanitizedWithBuild.contains("Android 14"))
+        assertTrue(sanitizedWithBuild.contains("Chrome/124.0.6367.82"))
+        assertTrue(sanitizedWithBuild.contains("Mobile Safari/537.36"))
+
+        val chromeMobileUa =
+            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.6367.82 Mobile Safari/537.36"
+        assertEquals(chromeMobileUa, BrowserFirewallBridge.sanitizeMobileUserAgent(chromeMobileUa))
+    }
+
+    @Test
     fun bridgeExposesExactlyOneJavascriptInterfaceMethod() {
         val annotated = BrowserFirewallBridge::class.java.declaredMethods
             .filter { it.isAnnotationPresent(JavascriptInterface::class.java) }

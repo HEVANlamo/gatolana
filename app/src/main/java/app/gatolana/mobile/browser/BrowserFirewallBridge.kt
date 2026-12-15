@@ -3,9 +3,15 @@ package app.gatolana.mobile.browser
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -262,7 +268,41 @@ class BrowserFirewallBridge(
         const val ERROR_INVALID_PARAMS = -32602
         const val ERROR_UNTRUSTED_ORIGIN = -32603
 
+        private const val LOG_TAG = "BrowserFirewallBridge"
+
         private val json = Json { ignoreUnknownKeys = true }
+        private val WV_SEMICOLON_CLOSE_REGEX = Regex(";\\s*wv\\s*\\)", RegexOption.IGNORE_CASE)
+        private val WV_SPACE_CLOSE_REGEX = Regex("\\s+wv\\s*\\)", RegexOption.IGNORE_CASE)
+        private val WV_MIDDLE_TOKEN_REGEX = Regex(";\\s*wv\\s*;", RegexOption.IGNORE_CASE)
+        private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
+
+        /**
+         * Strips Android WebView's `wv` token from a mobile User-Agent string so sites do not
+         * serve degraded or blocked WebView stubs.
+         */
+        fun sanitizeMobileUserAgent(ua: String): String {
+            if (ua.isBlank()) return ua.trim()
+            return ua
+                .replace(WV_SEMICOLON_CLOSE_REGEX, ")")
+                .replace(WV_SPACE_CLOSE_REGEX, ")")
+                .replace(WV_MIDDLE_TOKEN_REGEX, ";")
+                .replace(MULTI_SPACE_REGEX, " ")
+                .trim()
+        }
+
+        internal fun isBenignInPlaceNavigation(currentUrl: String?, targetUrl: String): Boolean {
+            if (
+                targetUrl.equals("about:blank", ignoreCase = true) ||
+                targetUrl.equals("about:srcdoc", ignoreCase = true)
+            ) {
+                return true
+            }
+            val current = currentUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            if (!targetUrl.contains('#')) return false
+            val currentBase = current.substringBefore('#')
+            val targetBase = targetUrl.substringBefore('#')
+            return currentBase.isNotEmpty() && currentBase == targetBase
+        }
 
         internal fun resolveSpaCandidateUrl(baseUrl: String, candidate: String): String? {
             val trimmed = candidate.trim()
@@ -315,18 +355,30 @@ class BrowserFirewallBridge(
             webView: WebView,
             bridge: BrowserFirewallBridge,
         ) {
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(webView, true)
+            }
             webView.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
+                databaseEnabled = true
+                loadWithOverviewMode = true
+                useWideViewPort = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mediaPlaybackRequiresUserGesture = false
                 allowFileAccess = false
                 allowContentAccess = false
                 allowFileAccessFromFileURLs = false
                 allowUniversalAccessFromFileURLs = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 javaScriptCanOpenWindowsAutomatically = false
                 setSupportMultipleWindows(false)
-                databaseEnabled = false
                 safeBrowsingEnabled = true
+                val currentUa = userAgentString
+                if (!currentUa.isNullOrBlank()) {
+                    userAgentString = sanitizeMobileUserAgent(currentUa)
+                }
             }
             webView.removeJavascriptInterface(SolanaProviderJs.NATIVE_BRIDGE_NAME)
             webView.addJavascriptInterface(bridge, SolanaProviderJs.NATIVE_BRIDGE_NAME)
@@ -340,6 +392,8 @@ class BrowserFirewallBridge(
             shouldAllowNavigation: (String) -> Boolean = { url -> extractTrustedOrigin(url) != null },
             onVisitedHistoryUpdated: ((url: String?, isReload: Boolean) -> Unit)? = null,
             onPageFinishedCallback: ((String?) -> Unit)? = null,
+            onPageError: ((url: String?, errorCode: Int, description: String) -> Unit)? = null,
+            onRenderProcessGoneCallback: (() -> Unit)? = null,
         ): WebViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView,
@@ -350,7 +404,24 @@ class BrowserFirewallBridge(
                 view: WebView,
                 request: WebResourceRequest,
             ): Boolean {
-                val targetUrl = request.url.toString()
+                if (!request.isForMainFrame) return false
+                val targetUrl = request.url?.toString()?.trim() ?: return false
+                if (isBenignInPlaceNavigation(runCatching { view.url }.getOrNull(), targetUrl)) {
+                    return false
+                }
+                return !shouldAllowNavigation(targetUrl)
+            }
+
+            @Deprecated("Deprecated in Java")
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                url: String?,
+            ): Boolean {
+                val targetUrl = url?.trim() ?: return false
+                if (isBenignInPlaceNavigation(runCatching { view.url }.getOrNull(), targetUrl)) {
+                    return false
+                }
                 return !shouldAllowNavigation(targetUrl)
             }
 
@@ -366,14 +437,69 @@ class BrowserFirewallBridge(
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 onUrlChanged(url)
-                injectProvider(view)
+                if (extractTrustedOrigin(url) != null) {
+                    injectProvider(view)
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 onUrlChanged(url)
-                injectProvider(view)
+                if (extractTrustedOrigin(url) != null) {
+                    injectProvider(view)
+                }
                 onPageFinishedCallback?.invoke(url)
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request.isForMainFrame) {
+                    onPageError?.invoke(
+                        request.url?.toString(),
+                        error.errorCode,
+                        error.description?.toString().orEmpty(),
+                    )
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: SslError,
+            ) {
+                handler.cancel()
+                val sslReason = when (error.primaryError) {
+                    SslError.SSL_EXPIRED -> "SSL certificate expired"
+                    SslError.SSL_IDMISMATCH -> "SSL hostname mismatch"
+                    SslError.SSL_NOTYETVALID -> "SSL certificate not yet valid"
+                    SslError.SSL_UNTRUSTED -> "SSL certificate untrusted"
+                    SslError.SSL_DATE_INVALID -> "SSL certificate date invalid"
+                    else -> "SSL handshake failed"
+                }
+                onPageError?.invoke(
+                    error.url ?: runCatching { view.url }.getOrNull(),
+                    ERROR_FAILED_SSL_HANDSHAKE,
+                    sslReason,
+                )
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                runCatching {
+                    Log.w(
+                        LOG_TAG,
+                        "WebView render process gone (didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()})",
+                    )
+                }
+                runCatching { view?.stopLoading() }
+                onRenderProcessGoneCallback?.invoke()
+                return true
             }
 
             private fun injectProvider(view: WebView) {
