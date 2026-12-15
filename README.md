@@ -14,10 +14,8 @@
    - Preserves **"The Gate"** brand identity (`#2457E6` / `#1539A8` / `#54C8FF`), `GatolanaLaunchOverlay` cold-launch animation (`LaunchIntroPolicy` skips on external links, QR intents, wallet returns, and reduced motion), edge-to-edge `WindowInsets.safeDrawing`, `64.dp` bottom bar, and high-contrast buttons.
 2. **Android Default Browser (`ROLE_BROWSER`) & Opt-In External Link Firewall:**
    - Declares generic `http`/`https` browser intent filters on `BrowserRouterActivity`, `CATEGORY_APP_BROWSER` on `MainActivity`, and a minimal honest `CustomTabsService` (`GatolanaCustomTabsService` via `androidx.browser:browser`).
-   - **Option A Regular Website Default (User-Selectable in Settings):**
-     - **Open in external browser (Default):** Regular non-suspicious websites (`NORMAL` / `UNKNOWN`) hand off quietly to the user's chosen external browser (queried dynamically excluding `app.gatolana.mobile` with an anti-loop guard) with zero popup.
-     - **Open inside Gatolana (Opt-in in Settings):** Loads regular websites cleanly inside Gatolana's WebView with zero warning prompt.
-   - **Suspicious, Blocklisted & Token Links:** `BLOCKLISTED`, `SUSPICIOUS`, `TOKEN_LINK`, `POOL_LINK`, `SOLANA_PAY`, `SQUADS_PROPOSAL`, and `RAW_TX` links open directly in `GateActivity`'s translucent review sheet over the calling app.
+   - **Regular Websites Open Directly Inside Gatolana:** Non-suspicious regular websites (`NORMAL` / `UNKNOWN`) always open directly inside Gatolana Browser with zero warning prompts (the external-browser toggle and picker have been removed from Settings).
+   - **Suspicious, Blocklisted & Token Links:** `BLOCKLISTED`, `SUSPICIOUS`, `TOKEN_LINK`, `POOL_LINK`, `SOLANA_PAY`, `SQUADS_PROPOSAL`, and `RAW_TX` links open directly in `GateActivity`'s translucent review sheet over the calling app, and tapping `Continue to website` or `Continue anyway` opens directly inside Gatolana Browser without duplicate popups.
 3. **Unified URL Classification (`UnifiedUrlRouter`) & Pre-Navigation + SPA Token Popup (12 Platforms):**
    - Single classification engine shared across `BrowserRouterActivity`, `GateActivity`, `ProtectedBrowserScreen`, `AppViewModel`, QR scanner, `ACTION_SEND`, and `ACTION_PROCESS_TEXT`.
    - Strict precedence invariant: `BLOCKLISTED > SUSPICIOUS > TOKEN_LINK / POOL_LINK > KNOWN_DOMAIN > NORMAL / UNKNOWN`.
@@ -60,8 +58,8 @@ Gatolana intentionally excludes: EVM / MetaMask / Rabby support, `AccessibilityS
         │                               │                               │
  BrowserRouterActivity           ProtectedBrowserScreen         Scan · History · Wallet
  ROLE_BROWSER + CustomTabs       Render-only WebView +          Immediate QR Sheet ·
- Option A external handoff       1-method JS bridge +           SKR Exposure · 4-State SGT
- vs. Inside Gatolana             Pre-Nav & SPA Token Sheet      Optional Squads Co-Signer
+ Direct Gatolana Browser         1-method JS bridge +           SKR Exposure · 4-State SGT
+ & GateActivity Routing          Pre-Nav & SPA Token Sheet      Optional Squads Co-Signer
         │                               │                               │
         └───────────────────────────────┴───────────────────────────────┘
                                         ▼
@@ -85,7 +83,7 @@ Gatolana intentionally excludes: EVM / MetaMask / Rabby support, `AccessibilityS
 - [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) — Current system architecture, release metadata, and toolchain facts
 - [`CURRENT_TASKS.md`](CURRENT_TASKS.md) — Stage 1/2 completion status and Windows `emulator-5554` `TEST 01..18` checklist
 - [`KNOWN_BUGS.md`](KNOWN_BUGS.md) — Verified limitations, platform boundaries, and open QA items
-- [`DECISIONS.md`](DECISIONS.md) — Architectural Decision Records (Option A external handoff, `UnifiedUrlRouter`, `/account/` mint check, P2 SGT deferral)
+- [`DECISIONS.md`](DECISIONS.md) — Architectural Decision Records (direct in-app regular website browsing, `UnifiedUrlRouter`, `/account/` mint check, P2 SGT deferral)
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history from v2.0 through v2.2.0 (`versionCode = 4`)
 
 ---
@@ -106,7 +104,7 @@ Gatolana intentionally excludes: EVM / MetaMask / Rabby support, `AccessibilityS
 Android controls how third-party apps open links:
 
 - **Default Browser (`ROLE_BROWSER`) + Custom Tabs (`CustomTabsService`):** Gatolana declares standard `http`/`https` `ACTION_VIEW` filters, `CATEGORY_APP_BROWSER`, and an honest minimal `GatolanaCustomTabsService` (advertising only actually implemented callbacks—no fabricated warmup/prefetch/side-sheet capabilities).
-- **Regular Website Handoff (`Option A` vs `Inside Gatolana`):** By default, non-suspicious regular websites hand off silently to the user's preferred external browser (discovered dynamically excluding `app.gatolana.mobile`). Users who prefer browsing inside Gatolana can switch to **Open inside Gatolana** in **Settings**.
+- **Regular Website Handling (Always Inside Gatolana):** Non-suspicious regular websites (`NORMAL` / `UNKNOWN`) always open directly inside Gatolana Browser with zero warning prompts, and the external-browser toggle has been removed from **Settings**.
 - **Third-Party Closed In-App Browsers:** Some apps (for example, Telegram, X, Discord, or Gmail when an internal webview or pinned Chrome Custom Tab is forced) open links inside their own closed in-app browser instead of invoking Android's default browser. Gatolana never uses `AccessibilityService` or overlay scraping to force interception inside those apps; instead, users can tap **Open in browser**, use **Share -> Inspect in Gatolana** (`ACTION_SEND`), or **Highlight text -> Check with Gatolana** (`ACTION_PROCESS_TEXT`).
 - **MWA Signing Boundary:** Gatolana reviews flows routed through Gatolana (Gatolana Browser, intercepted links, QR scans, share/text intents, `solana:` URIs, `gatolana://review-tx`, Wallet Exposure `Revoke`, and optional Squads v4 proposals). It cannot silently intercept direct signing sessions between an external browser/dApp and Phantom, Solflare, or Backpack.
 
@@ -125,7 +123,7 @@ Gatolana strictly separates **verified historical builds / unit tests** from **W
 | **Telegram** | In-app browser (default) or external browser (`ROLE_BROWSER`) | `PENDING_DEVICE_QA` (`emulator-5554`) | When Telegram's in-app browser is enabled, users tap **Open in browser** or **Share -> Gatolana**. |
 | **X (Twitter)** | In-app Custom Tab / WebView or external browser | `PENDING_DEVICE_QA` (`emulator-5554`) | Depends on X's Custom Tabs provider binding; fallback via **Open in browser** or **Share -> Gatolana**. |
 | **Discord** | In-app Custom Tab / WebView or external browser | `PENDING_DEVICE_QA` (`emulator-5554`) | Depends on Discord's browser setting; fallback via **Open in browser** or **Share -> Gatolana**. |
-| **Generic `ACTION_VIEW` (`https://` phishing, token, Web2)** | `BrowserRouterActivity` + `UnifiedUrlRouter` | `PENDING_DEVICE_QA` (`emulator-5554`) | Prior v2.1 scoped 6-domain `ACTION_VIEW` was verified on `emulator-5554`; v2.2.0 generic `ROLE_BROWSER` + Option A external handoff awaits live emulator QA (`TEST 01..18`). |
+| **Generic `ACTION_VIEW` (`https://` phishing, token, Web2)** | `BrowserRouterActivity` + `UnifiedUrlRouter` | `PENDING_DEVICE_QA` (`emulator-5554`) | Prior v2.1 scoped 6-domain `ACTION_VIEW` was verified on `emulator-5554`; v2.2.0 generic `ROLE_BROWSER` + direct in-app Web2 routing awaits live emulator QA (`TEST 01..18`). |
 | **Share Sheet (`ACTION_SEND`) & Text Selection (`ACTION_PROCESS_TEXT`)** | `GateActivity` + `UnifiedUrlRouter` | `PENDING_DEVICE_QA` (`emulator-5554`) | Verified on v2.1 (`qa/screenshots/before/09..17`); re-verification under v2.2.0 `UnifiedUrlRouter` pending on emulator. |
 | **Gatolana Browser (`ProtectedBrowserScreen`) — `pump.fun` / `solscan.io` Pre-Nav & SPA** | `shouldOverrideUrlLoading` + injected navigation observer + `doUpdateVisitedHistory` fallback | `PENDING_DEVICE_QA` (`emulator-5554`) | Live Next.js SPA tap-through (`Go back` vs exact-once `Continue to website`) and Solscan `/account/` mint vs wallet test pending on emulator. |
 

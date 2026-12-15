@@ -7,11 +7,11 @@
 
 ---
 
-## ADR-002: Option A Regular Website Default (Silent External Browser Handoff) + Anti-Loop Rule (v2.2.0)
+## ADR-002: Direct In-App Regular Website Routing & Removal of External-Browser Handoff (v2.2.0)
 
-- **Decision:** When Gatolana holds Android `ROLE_BROWSER`, non-suspicious regular Web2 websites (`NORMAL` / `UNKNOWN`) default to **Option A: Open in external browser** (silent dispatch to the user's preferred non-self browser, zero popup), with a user-selectable setting in **Settings** to **Open inside Gatolana** (zero warning prompt).
-- **Anti-Loop Invariant:** Never hardcode `com.android.chrome` when another compatible browser is installed/selected. Dynamically query `ACTION_VIEW` + `CATEGORY_BROWSABLE` `https://` handlers excluding `context.packageName` (`app.gatolana.mobile`) so handoff can never loop back into Gatolana.
-- **Rationale:** Users can keep Chrome, Brave, Firefox, or DuckDuckGo for everyday Web2 browsing while still letting Gatolana screen external links for phishing domains and Solana token links before opening.
+- **Decision:** When Gatolana holds Android `ROLE_BROWSER`, all non-suspicious regular websites (`NORMAL` / `UNKNOWN`) unconditionally open directly inside Gatolana Browser (`MainActivity` Browser tab) with zero warning prompts. The external-browser toggle and browser picker have been removed from **Settings** and routing (`BrowserRouterActivity` and `GateActivity`), and any legacy persisted `"EXTERNAL_BROWSER"` preference resolves to `RegularWebsiteBehavior.INSIDE_GATOLANA`.
+- **Security Precedence Preserved:** `BLOCKLISTED` / `SUSPICIOUS` links still route to `GateActivity`'s translucent warning sheet, `TOKEN_LINK` / `POOL_LINK` / `SOLANA_PAY` / `SQUADS_PROPOSAL` / `RAW_TX` still route to `GateActivity`'s review sheet, and tapping `Continue to website` or `Continue anyway` opens directly inside Gatolana Browser once without triggering a duplicate sheet.
+- **Rationale:** Handing regular websites back off to Chrome or another external browser while Gatolana holds `ROLE_BROWSER` caused confusing redirect loops and non-working link paths during real-world usage and link testing, whereas opening directly inside Gatolana Browser works reliably every time.
 
 ---
 

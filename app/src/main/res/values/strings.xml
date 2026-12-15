@@ -30,9 +30,6 @@
     <string name="label_connected">Connected</string>
     <string name="label_link_review">Link review</string>
     <string name="label_default_browser">Default browser</string>
-    <string name="label_regular_websites">Regular websites</string>
-    <string name="label_open_in_external_browser">Open in external browser</string>
-    <string name="label_open_inside_gatolana">Open inside Gatolana</string>
     <string name="label_third_party_app_links_note">Some apps open links internally. Choose Open in browser to review these links with Gatolana.</string>
     <string name="label_wallet_exposure">Wallet exposure</string>
     <string name="label_save_browsing_history">Save browsing history</string>

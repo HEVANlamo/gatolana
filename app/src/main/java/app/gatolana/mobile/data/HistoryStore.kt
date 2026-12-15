@@ -102,7 +102,6 @@ class HistoryStore(
         private const val KEY_SAVE_BROWSING_HISTORY = "save_browsing_history"
         private const val KEY_RECENT_URLS = "recent_browsing_urls_json"
         private const val KEY_REGULAR_WEBSITE_BEHAVIOR = "regular_website_behavior"
-        private const val KEY_PREFERRED_EXTERNAL_BROWSER_PACKAGE = "preferred_external_browser_package"
         private const val KEY_DISMISSED_DEFAULT_BROWSER_BANNER = "dismissed_default_browser_banner"
         private const val MAX_RECENT_URLS = 40
     }
@@ -119,9 +118,6 @@ class HistoryStore(
 
     private val _regularWebsiteBehavior = MutableStateFlow(loadRegularWebsiteBehavior())
     val regularWebsiteBehavior: StateFlow<RegularWebsiteBehavior> = _regularWebsiteBehavior.asStateFlow()
-
-    private val _preferredExternalBrowserPackage = MutableStateFlow(loadPreferredExternalBrowserPackage())
-    val preferredExternalBrowserPackage: StateFlow<String?> = _preferredExternalBrowserPackage.asStateFlow()
 
     private val _dismissedDefaultBrowserBanner = MutableStateFlow(loadDismissedDefaultBrowserBanner())
     val dismissedDefaultBrowserBanner: StateFlow<Boolean> = _dismissedDefaultBrowserBanner.asStateFlow()
@@ -209,24 +205,7 @@ class HistoryStore(
         }
     }
 
-    fun getRegularWebsiteBehavior(): RegularWebsiteBehavior = _regularWebsiteBehavior.value
-
-    fun setRegularWebsiteBehavior(behavior: RegularWebsiteBehavior) {
-        synchronized(lock) {
-            storage.putString(KEY_REGULAR_WEBSITE_BEHAVIOR, behavior.name)
-            _regularWebsiteBehavior.value = behavior
-        }
-    }
-
-    fun getPreferredExternalBrowserPackage(): String? = _preferredExternalBrowserPackage.value
-
-    fun setPreferredExternalBrowserPackage(packageName: String?) {
-        val clean = packageName?.trim()?.takeIf { it.isNotEmpty() }
-        synchronized(lock) {
-            storage.putString(KEY_PREFERRED_EXTERNAL_BROWSER_PACKAGE, clean)
-            _preferredExternalBrowserPackage.value = clean
-        }
-    }
+    fun getRegularWebsiteBehavior(): RegularWebsiteBehavior = RegularWebsiteBehavior.INSIDE_GATOLANA
 
     fun isDefaultBrowserBannerDismissed(): Boolean = _dismissedDefaultBrowserBanner.value
 
@@ -276,14 +255,12 @@ class HistoryStore(
     }
 
     private fun loadRegularWebsiteBehavior(): RegularWebsiteBehavior {
-        val raw = storage.getString(KEY_REGULAR_WEBSITE_BEHAVIOR)
-            ?: return RegularWebsiteBehavior.EXTERNAL_BROWSER
-        return runCatching { RegularWebsiteBehavior.valueOf(raw) }
-            .getOrDefault(RegularWebsiteBehavior.EXTERNAL_BROWSER)
+        // Regular websites always open inside Gatolana; ignore any legacy "EXTERNAL_BROWSER" preference.
+        if (storage.getString(KEY_REGULAR_WEBSITE_BEHAVIOR) != RegularWebsiteBehavior.INSIDE_GATOLANA.name) {
+            storage.putString(KEY_REGULAR_WEBSITE_BEHAVIOR, RegularWebsiteBehavior.INSIDE_GATOLANA.name)
+        }
+        return RegularWebsiteBehavior.INSIDE_GATOLANA
     }
-
-    private fun loadPreferredExternalBrowserPackage(): String? =
-        storage.getString(KEY_PREFERRED_EXTERNAL_BROWSER_PACKAGE)?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun loadDismissedDefaultBrowserBanner(): Boolean {
         val raw = storage.getString(KEY_DISMISSED_DEFAULT_BROWSER_BANNER) ?: return false

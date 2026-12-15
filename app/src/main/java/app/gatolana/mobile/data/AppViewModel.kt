@@ -22,7 +22,6 @@ import app.gatolana.mobile.browser.ConnectReviewInfo
 import app.gatolana.mobile.browser.DefaultBrowserManager
 import app.gatolana.mobile.browser.DomainRiskLabel
 import app.gatolana.mobile.browser.EconomicImpactLine
-import app.gatolana.mobile.browser.ExternalBrowserOption
 import app.gatolana.mobile.browser.MessageReviewInfo
 import app.gatolana.mobile.browser.PendingBrowserRequest
 import app.gatolana.mobile.browser.ProtectedBrowserUiState
@@ -97,9 +96,6 @@ data class AppUiState(
     val walletSummary: WalletConnectionSummary = WalletConnectionSummary(),
     val linkReviewStatus: LinkReviewStatus = LinkReviewStatus(),
     val isDefaultBrowser: Boolean = false,
-    val externalBrowsers: List<ExternalBrowserOption> = emptyList(),
-    val regularWebsiteBehavior: RegularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-    val preferredExternalBrowserPackage: String? = null,
     val dismissedDefaultBrowserBanner: Boolean = false,
     val devnetTestModeEnabled: Boolean = false,
     val submissionState: SubmissionState = SubmissionState.IDLE,
@@ -187,8 +183,6 @@ class AppViewModel(
         AppUiState(
             wallet = walletManager.walletState.value,
             walletSummary = buildWalletSummary(walletManager.walletState.value, emptyList()),
-            regularWebsiteBehavior = historyStore.regularWebsiteBehavior.value,
-            preferredExternalBrowserPackage = historyStore.preferredExternalBrowserPackage.value,
             dismissedDefaultBrowserBanner = historyStore.dismissedDefaultBrowserBanner.value,
             submissionState = walletManager.submissionState.value,
             history = historyStore.entries.value,
@@ -299,18 +293,6 @@ class AppViewModel(
                         browserState = current.browserState.copy(recentSites = sites),
                     )
                 }
-            }
-            .launchIn(scope)
-
-        historyStore.regularWebsiteBehavior
-            .onEach { behavior ->
-                _uiState.update { it.copy(regularWebsiteBehavior = behavior) }
-            }
-            .launchIn(scope)
-
-        historyStore.preferredExternalBrowserPackage
-            .onEach { pkg ->
-                _uiState.update { it.copy(preferredExternalBrowserPackage = pkg) }
             }
             .launchIn(scope)
 
@@ -463,21 +445,9 @@ class AppViewModel(
 
     fun refreshDefaultBrowserStatus(context: Context) {
         val isDefault = DefaultBrowserManager.isDefaultBrowser(context)
-        val externalBrowsers = DefaultBrowserManager.listExternalBrowsers(context)
         _uiState.update { current ->
-            current.copy(
-                isDefaultBrowser = isDefault,
-                externalBrowsers = externalBrowsers,
-            )
+            current.copy(isDefaultBrowser = isDefault)
         }
-    }
-
-    fun setRegularWebsiteBehavior(behavior: RegularWebsiteBehavior) {
-        historyStore.setRegularWebsiteBehavior(behavior)
-    }
-
-    fun setPreferredExternalBrowser(packageName: String?) {
-        historyStore.setPreferredExternalBrowserPackage(packageName)
     }
 
     fun dismissDefaultBrowserBanner() {
@@ -508,6 +478,33 @@ class AppViewModel(
         val clean = url.trim()
         if (clean.isEmpty()) return
         val cleanDecisionKey = approvedDecisionKey?.trim()?.takeIf { it.isNotEmpty() }
+        val decision = UnifiedUrlRouter.route(clean, GateInvocationSource.LINK_CLICK)
+        if (decision.destination == RouteDestination.SECURITY_WARNING &&
+            decision.classification == UrlClassification.SUSPICIOUS &&
+            UnifiedUrlRouter.isSameDecision(cleanDecisionKey, decision.decisionKey)
+        ) {
+            val analysis = decision.domainAnalysis
+            clearApprovedTokenDecision()
+            pendingProceedSuspiciousUrl = null
+            allowedSuspiciousUrlOnce = decision.normalizedUrl
+            _uiState.update { current ->
+                current.copy(
+                    currentDestination = AppDestination.BROWSER,
+                    isQrScannerOpen = false,
+                    scanSuspiciousSiteSheet = null,
+                    scanUnsupportedInputError = null,
+                    tokenSheet = current.tokenSheet.copy(isVisible = false),
+                    browserState = current.browserState.copy(
+                        currentUrl = decision.normalizedUrl,
+                        currentHost = analysis.normalizedHost.ifBlank { decision.normalizedHost },
+                        domainLabel = analysis.trustLabel.toBrowserLabel(),
+                        suspiciousSiteSheet = null,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            return
+        }
         if (cleanDecisionKey != null) {
             approvedTokenDecisionKey = cleanDecisionKey
         }

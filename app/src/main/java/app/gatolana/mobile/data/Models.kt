@@ -401,7 +401,6 @@ data class WalletConnectionSummary(
 
 @Serializable
 enum class RegularWebsiteBehavior {
-    EXTERNAL_BROWSER,
     INSIDE_GATOLANA,
 }
 

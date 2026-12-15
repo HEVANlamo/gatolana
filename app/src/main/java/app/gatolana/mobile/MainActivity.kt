@@ -66,11 +66,12 @@ import app.gatolana.mobile.data.AppUiState
 import app.gatolana.mobile.data.AppViewModel
 import app.gatolana.mobile.data.HistoryEntry
 import app.gatolana.mobile.data.InstantTokenSheetState
-import app.gatolana.mobile.data.RegularWebsiteBehavior
 import app.gatolana.mobile.data.SgtVerificationStatus
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SubmissionState
 import app.gatolana.mobile.data.VoteAction
+import app.gatolana.mobile.security.RouteDestination
+import app.gatolana.mobile.security.UnifiedUrlRouter
 import app.gatolana.mobile.ui.components.ExposedTokenRowUi
 import app.gatolana.mobile.ui.components.GatolanaLaunchOverlay
 import app.gatolana.mobile.ui.components.GatolanaSymbolCanvas
@@ -208,8 +209,6 @@ class MainActivity : ComponentActivity() {
                         onRefreshDefaultBrowserStatus = {
                             appViewModel.refreshDefaultBrowserStatus(this@MainActivity)
                         },
-                        onSelectRegularWebsiteBehavior = appViewModel::setRegularWebsiteBehavior,
-                        onSelectPreferredExternalBrowser = appViewModel::setPreferredExternalBrowser,
                         onDismissDefaultBrowserBanner = appViewModel::dismissDefaultBrowserBanner,
                         onToggleDevnetTestMode = appViewModel::setDevnetTestModeEnabled,
                         onOpenAndroidLinkSettings = { appViewModel.openAndroidLinkSettings(this@MainActivity) },
@@ -302,17 +301,21 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Opens an external URL in a non-self external browser via [DefaultBrowserManager],
-     * respecting the user's preferred external browser and preventing recursive self-routing.
+     * Opens an HTTP(S) URL cleanly inside Gatolana Browser tab, or dispatches non-HTTP schemes
+     * via Android `ACTION_VIEW`.
      */
     private fun openExternalUrl(url: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         if (DefaultBrowserManager.isHttpOrHttpsUrl(clean)) {
-            val preferred = appViewModel.uiState.value.preferredExternalBrowserPackage
-            if (DefaultBrowserManager.openInExternalBrowser(this, clean, preferred)) {
-                return
+            val decision = UnifiedUrlRouter.route(clean)
+            val approvedKey = decision.decisionKey.takeIf {
+                decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW
             }
+            appViewModel.openBrowserUrlFromExternalRouter(
+                url = clean,
+                approvedDecisionKey = approvedKey,
+            )
             return
         }
         val parsed = runCatching { Uri.parse(clean) }.getOrNull() ?: return
@@ -351,8 +354,6 @@ fun GatolanaNavigationHost(
     onContinueTokenToWebsite: (String?) -> Unit = {},
     onRequestDefaultBrowser: () -> Unit = {},
     onRefreshDefaultBrowserStatus: () -> Unit = {},
-    onSelectRegularWebsiteBehavior: (RegularWebsiteBehavior) -> Unit = {},
-    onSelectPreferredExternalBrowser: (String?) -> Unit = {},
     onDismissDefaultBrowserBanner: () -> Unit = {},
     onToggleDevnetTestMode: (Boolean) -> Unit = {},
     onOpenAndroidLinkSettings: () -> Unit = {},
@@ -588,9 +589,6 @@ fun GatolanaNavigationHost(
                 AppDestination.SETTINGS -> {
                     val settingsState = SettingsUiState(
                         isDefaultBrowser = state.isDefaultBrowser,
-                        regularWebsiteBehavior = state.regularWebsiteBehavior,
-                        externalBrowsers = state.externalBrowsers,
-                        preferredExternalBrowserPackage = state.preferredExternalBrowserPackage,
                         saveBrowsingHistory = state.saveBrowsingHistory,
                         browsingHistoryCount = state.recentBrowsingUrls.size,
                         selectedCluster = state.wallet.activeCluster,
@@ -602,10 +600,6 @@ fun GatolanaNavigationHost(
                         state = settingsState,
                         onBack = onNavigateBack,
                         onRequestDefaultBrowser = onRequestDefaultBrowser,
-                        onSelectRegularWebsiteBehavior = onSelectRegularWebsiteBehavior,
-                        onSelectPreferredExternalBrowser = { pkg ->
-                            onSelectPreferredExternalBrowser(pkg)
-                        },
                         onOpenAndroidLinkSettings = onOpenAndroidLinkSettings,
                         onToggleSaveBrowsingHistory = onToggleSaveBrowsingHistory,
                         onClearBrowsingHistory = onClearBrowsingHistory,

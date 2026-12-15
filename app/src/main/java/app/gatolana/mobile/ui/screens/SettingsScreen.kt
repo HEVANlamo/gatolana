@@ -4,7 +4,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,24 +22,18 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PrivacyTip
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -52,25 +45,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.gatolana.mobile.BuildConfig
 import app.gatolana.mobile.browser.BrowserFirewallBridge
-import app.gatolana.mobile.browser.DefaultBrowserManager
-import app.gatolana.mobile.browser.ExternalBrowserOption
-import app.gatolana.mobile.data.RegularWebsiteBehavior
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.ui.components.SunlitCard
 import app.gatolana.mobile.ui.components.SunlitPillBadge
@@ -84,9 +71,6 @@ private val SettingsSecondaryButtonContainer = Color(0xFFF3F4F6)
  */
 data class SettingsUiState(
     val isDefaultBrowser: Boolean = false,
-    val regularWebsiteBehavior: RegularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-    val externalBrowsers: List<ExternalBrowserOption> = emptyList(),
-    val preferredExternalBrowserPackage: String? = null,
     val saveBrowsingHistory: Boolean = true,
     val browsingHistoryCount: Int = 0,
     val selectedCluster: SolanaCluster = SolanaCluster.MAINNET_BETA,
@@ -98,7 +82,6 @@ data class SettingsUiState(
 /**
  * Consumer production Settings screen:
  * - Default browser (`ROLE_BROWSER`) status + 1-tap setup
- * - Regular websites handling (External browser picker excluding Gatolana vs Inside Gatolana)
  * - Third-party app links guidance + Android link settings shortcut
  * - Privacy controls (Save browsing history toggle + Clear history)
  * - Network selector (Mainnet / Devnet)
@@ -110,8 +93,6 @@ fun SettingsScreen(
     state: SettingsUiState,
     onBack: () -> Unit,
     onRequestDefaultBrowser: () -> Unit,
-    onSelectRegularWebsiteBehavior: (RegularWebsiteBehavior) -> Unit,
-    onSelectPreferredExternalBrowser: (String) -> Unit,
     onOpenAndroidLinkSettings: () -> Unit,
     onToggleSaveBrowsingHistory: (Boolean) -> Unit,
     onClearBrowsingHistory: () -> Unit,
@@ -122,7 +103,6 @@ fun SettingsScreen(
     onToggleDevnetTestMode: ((Boolean) -> Unit)? = null,
     onRefreshDefaultBrowserStatus: (() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Refresh ROLE_BROWSER status automatically when returning from Android Settings / Role dialog
@@ -136,23 +116,6 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val installedExternalBrowsers = remember(state.externalBrowsers, context) {
-        if (state.externalBrowsers.isNotEmpty()) {
-            DefaultBrowserManager.filterExternalBrowserOptions(
-                candidates = state.externalBrowsers,
-                selfPackage = context.packageName,
-            )
-        } else {
-            DefaultBrowserManager.listExternalBrowsers(context)
-        }
-    }
-
-    val selectedBrowser = remember(installedExternalBrowsers, state.preferredExternalBrowserPackage) {
-        installedExternalBrowsers.firstOrNull { it.packageName == state.preferredExternalBrowserPackage }
-            ?: installedExternalBrowsers.firstOrNull()
-    }
-
-    var browserDropdownExpanded by remember { mutableStateOf(false) }
     var historyClearedNotice by rememberSaveable { mutableStateOf(false) }
     var localDevnetTestMode by rememberSaveable { mutableStateOf(state.devnetTestModeEnabled) }
     val effectiveDevnetTestMode = if (onToggleDevnetTestMode != null) {
@@ -261,125 +224,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Regular websites (External browser vs Inside Gatolana)
-            SunlitCard {
-                SunlitSectionHeader(
-                    title = "Regular websites",
-                    subtitle = "Choose how everyday non-Web3 links open",
-                    icon = Icons.Rounded.Public,
-                    iconTint = SunlitPalette.Action,
-                )
-
-                RegularWebsiteOptionRow(
-                    title = "Open in external browser",
-                    subtitle = "Hand off regular websites directly to your chosen browser.",
-                    selected = state.regularWebsiteBehavior == RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                    onClick = { onSelectRegularWebsiteBehavior(RegularWebsiteBehavior.EXTERNAL_BROWSER) },
-                )
-
-                AnimatedVisibility(visible = state.regularWebsiteBehavior == RegularWebsiteBehavior.EXTERNAL_BROWSER) {
-                    Box(modifier = Modifier.fillMaxWidth().padding(start = 36.dp, top = 2.dp, bottom = 4.dp)) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = SunlitPalette.SurfaceSubtle,
-                            border = BorderStroke(1.dp, SunlitPalette.BorderStrong),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable(enabled = installedExternalBrowsers.isNotEmpty()) {
-                                    browserDropdownExpanded = true
-                                },
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        text = "External browser",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            color = SunlitPalette.TextSecondary,
-                                        ),
-                                    )
-                                    Text(
-                                        text = selectedBrowser?.appLabel ?: "No other browser installed",
-                                        style = MaterialTheme.typography.titleSmall.copy(
-                                            color = if (selectedBrowser != null) SunlitPalette.TextPrimary else SunlitPalette.TextSecondary,
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                if (installedExternalBrowsers.isNotEmpty()) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = "Choose external browser",
-                                        tint = SunlitPalette.TextPrimary,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        DropdownMenu(
-                            expanded = browserDropdownExpanded,
-                            onDismissRequest = { browserDropdownExpanded = false },
-                            containerColor = SunlitPalette.Surface,
-                        ) {
-                            installedExternalBrowsers.forEach { browser ->
-                                val isCurrent = browser.packageName == selectedBrowser?.packageName
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(
-                                                text = browser.appLabel,
-                                                style = MaterialTheme.typography.bodyMedium.copy(
-                                                    color = SunlitPalette.TextPrimary,
-                                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                                ),
-                                            )
-                                            if (isCurrent) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CheckCircle,
-                                                    contentDescription = null,
-                                                    tint = SunlitPalette.Positive,
-                                                    modifier = Modifier.size(16.dp),
-                                                )
-                                            }
-                                        }
-                                    },
-                                    onClick = {
-                                        browserDropdownExpanded = false
-                                        onSelectPreferredExternalBrowser(browser.packageName)
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = SunlitPalette.Border)
-
-                RegularWebsiteOptionRow(
-                    title = "Open inside Gatolana",
-                    subtitle = "Load regular websites inside Gatolana Browser with no prompt.",
-                    selected = state.regularWebsiteBehavior == RegularWebsiteBehavior.INSIDE_GATOLANA,
-                    onClick = { onSelectRegularWebsiteBehavior(RegularWebsiteBehavior.INSIDE_GATOLANA) },
-                )
-            }
-
-            // 3. Third-party app links guidance + Android link settings
+            // 2. Third-party app links guidance + Android link settings
             SunlitCard {
                 SunlitSectionHeader(
                     title = "Third-party app links",
@@ -639,46 +484,6 @@ fun SettingsScreen(
             )
 
             Spacer(modifier = Modifier.height(8.dp))
-        }
-    }
-}
-
-@Composable
-private fun RegularWebsiteOptionRow(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        RadioButton(
-            selected = selected,
-            onClick = onClick,
-            colors = RadioButtonDefaults.colors(
-                selectedColor = SunlitPalette.Action,
-                unselectedColor = SunlitPalette.TextSecondary,
-            ),
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.TextPrimary),
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextSecondary),
-            )
         }
     }
 }

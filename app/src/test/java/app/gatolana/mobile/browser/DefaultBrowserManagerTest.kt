@@ -2,6 +2,8 @@ package app.gatolana.mobile.browser
 
 import app.gatolana.mobile.BrowserRouterActivity
 import app.gatolana.mobile.BrowserRouterActivity.RouterDispatchTarget
+import app.gatolana.mobile.data.HistoryStore
+import app.gatolana.mobile.data.InMemoryKeyValueStorage
 import app.gatolana.mobile.data.RegularWebsiteBehavior
 import app.gatolana.mobile.security.RouteDestination
 import app.gatolana.mobile.security.UnifiedUrlRouter
@@ -201,9 +203,6 @@ class DefaultBrowserManagerTest {
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = phishingDecision.destination,
                 url = phishingDecision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = true,
-                bypassExternalHandoff = true,
             ),
         )
 
@@ -214,8 +213,6 @@ class DefaultBrowserManagerTest {
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = blocklistDecision.destination,
                 url = blocklistDecision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = true,
             ),
         )
 
@@ -226,8 +223,6 @@ class DefaultBrowserManagerTest {
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = tokenDecision.destination,
                 url = tokenDecision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = true,
             ),
         )
 
@@ -238,56 +233,28 @@ class DefaultBrowserManagerTest {
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = knownDappDecision.destination,
                 url = knownDappDecision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = true,
             ),
         )
 
+        // Regular NORMAL website opens unconditionally in Gatolana MainActivity Browser tab
         val web2Decision = UnifiedUrlRouter.route("https://youtube.com/watch?v=123")
         assertEquals(RouteDestination.EXTERNAL_OR_NORMAL_WEB, web2Decision.destination)
-
-        // Option A default: hand off silently to preferred external browser
-        assertEquals(
-            RouterDispatchTarget.EXTERNAL_BROWSER,
-            BrowserRouterActivity.resolveDispatchTarget(
-                destination = web2Decision.destination,
-                url = web2Decision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = true,
-            ),
-        )
-
-        // Fallback to Gatolana Browser tab when no external browser is installed
         assertEquals(
             RouterDispatchTarget.MAIN_BROWSER,
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = web2Decision.destination,
                 url = web2Decision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = false,
             ),
         )
 
-        // Anti-loop bypass flag prevents recursive external dispatch
+        // Regular non-suspicious UNKNOWN website also opens unconditionally in Gatolana Browser tab
+        val unknownWebDecision = UnifiedUrlRouter.route("https://some-reading-blog.example/post/42")
+        assertEquals(RouteDestination.EXTERNAL_OR_NORMAL_WEB, unknownWebDecision.destination)
         assertEquals(
             RouterDispatchTarget.MAIN_BROWSER,
             BrowserRouterActivity.resolveDispatchTarget(
-                destination = web2Decision.destination,
-                url = web2Decision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.EXTERNAL_BROWSER,
-                hasExternalBrowser = true,
-                bypassExternalHandoff = true,
-            ),
-        )
-
-        // User selected INSIDE_GATOLANA: open directly in MainActivity Browser tab
-        assertEquals(
-            RouterDispatchTarget.MAIN_BROWSER,
-            BrowserRouterActivity.resolveDispatchTarget(
-                destination = web2Decision.destination,
-                url = web2Decision.normalizedUrl,
-                regularWebsiteBehavior = RegularWebsiteBehavior.INSIDE_GATOLANA,
-                hasExternalBrowser = true,
+                destination = unknownWebDecision.destination,
+                url = unknownWebDecision.normalizedUrl,
             ),
         )
 
@@ -297,9 +264,18 @@ class DefaultBrowserManagerTest {
             BrowserRouterActivity.resolveDispatchTarget(
                 destination = RouteDestination.EXTERNAL_OR_NORMAL_WEB,
                 url = "javascript:alert(1)",
-                regularWebsiteBehavior = RegularWebsiteBehavior.INSIDE_GATOLANA,
-                hasExternalBrowser = true,
             ),
         )
+    }
+
+    @Test
+    fun historyStoreAlwaysResolvesInsideGatolanaEvenWhenLegacyExternalBrowserWasSaved() {
+        val storage = InMemoryKeyValueStorage()
+        storage.putString("regular_website_behavior", "EXTERNAL_BROWSER")
+
+        val store = HistoryStore(storage)
+        assertEquals(RegularWebsiteBehavior.INSIDE_GATOLANA, store.getRegularWebsiteBehavior())
+        assertEquals(RegularWebsiteBehavior.INSIDE_GATOLANA, store.regularWebsiteBehavior.value)
+        assertEquals("INSIDE_GATOLANA", storage.getString("regular_website_behavior"))
     }
 }

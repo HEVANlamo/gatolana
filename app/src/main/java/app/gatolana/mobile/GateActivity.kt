@@ -87,13 +87,11 @@ import app.gatolana.mobile.data.GateIntentParser
 import app.gatolana.mobile.data.GateInvocationSource
 import app.gatolana.mobile.data.GateTarget
 import app.gatolana.mobile.data.GatolanaContract
-import app.gatolana.mobile.data.HistoryStore
 import app.gatolana.mobile.data.MarketQualityInfo
 import app.gatolana.mobile.data.NormalizedReviewModel
 import app.gatolana.mobile.data.PermissionItem
 import app.gatolana.mobile.data.PermissionScope
 import app.gatolana.mobile.data.ProxyApiClient
-import app.gatolana.mobile.data.RegularWebsiteBehavior
 import app.gatolana.mobile.data.RiskSeverity
 import app.gatolana.mobile.data.SolanaCluster
 import app.gatolana.mobile.data.SolanaRpcClient
@@ -503,7 +501,7 @@ class GateActivity : ComponentActivity() {
                                     sheetState = loadTargetPreview(parsedTarget)
                                 }
                             },
-                            onOpenUrl = { url -> openUrlInExternalBrowser(url) },
+                            onOpenUrl = { url -> openUrlInGatolanaBrowser(url) },
                             onContinueToWebsite = if (httpOriginalUrl != null) {
                                 { continueToApprovedWebsite(httpOriginalUrl, routedDecision) }
                             } else {
@@ -592,7 +590,7 @@ class GateActivity : ComponentActivity() {
                         }
                     },
                     onOpenExternalUrl = { url ->
-                        openUrlInExternalBrowser(url)
+                        openUrlInGatolanaBrowser(url)
                     },
                     onDismiss = { finish() },
                 )
@@ -1433,17 +1431,9 @@ class GateActivity : ComponentActivity() {
     }
 
     /**
-     * Opens an approved URL after user confirmation in [GateActivity] without ever looping
-     * back into [GateActivity] or [BrowserRouterActivity].
-     *
-     * Routing rule:
-     * - Listed dApp root (`RouteDestination.INTERNAL_DAPP_BROWSER`) -> opens in [MainActivity] Browser tab.
-     * - Regular/non-dApp/reviewed external links -> respects [RegularWebsiteBehavior]:
-     *   - [RegularWebsiteBehavior.EXTERNAL_BROWSER] (default): hands off via
-     *     [DefaultBrowserManager.openInExternalBrowser] excluding `app.gatolana.mobile`
-     *     (falling back to [MainActivity] Browser tab only if no external browser is installed).
-     *   - [RegularWebsiteBehavior.INSIDE_GATOLANA]: opens in [MainActivity] Browser tab with
-     *     the approved decision key attached so it does not loop back into [GateActivity].
+     * Opens an approved URL after user confirmation in [GateActivity] cleanly inside
+     * [MainActivity]'s Browser tab without looping back into [GateActivity] or
+     * [BrowserRouterActivity] and without handing off to an external browser.
      */
     private fun continueToApprovedWebsite(url: String, routed: RoutedUrlDecision?) {
         val cleanUrl = url.trim()
@@ -1452,59 +1442,36 @@ class GateActivity : ComponentActivity() {
             return
         }
         val decision = routed ?: UnifiedUrlRouter.route(cleanUrl, GateInvocationSource.LINK_CLICK)
-        val historyStore = HistoryStore(applicationContext)
-        val behavior = historyStore.getRegularWebsiteBehavior()
-        val preferredPkg = historyStore.getPreferredExternalBrowserPackage()
-
-        val preferInternalBrowser = decision.destination == RouteDestination.INTERNAL_DAPP_BROWSER ||
-            (decision.isKnownDappHost && decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW) ||
-            (behavior == RegularWebsiteBehavior.INSIDE_GATOLANA && decision.classification != UrlClassification.SUSPICIOUS)
-
-        if (preferInternalBrowser) {
-            startActivity(
-                GateHandoffContract.buildMainBrowserHandoffIntent(
-                    context = this,
-                    url = cleanUrl,
-                    approvedDecisionKey = decision.decisionKey,
-                ),
-            )
-            finish()
-            return
-        }
-
-        val openedExternal = DefaultBrowserManager.openInExternalBrowser(
-            context = this,
-            url = cleanUrl,
-            preferredPackage = preferredPkg,
+        startActivity(
+            GateHandoffContract.buildMainBrowserHandoffIntent(
+                context = this,
+                url = cleanUrl,
+                approvedDecisionKey = decision.decisionKey,
+            ),
         )
-        if (!openedExternal) {
-            startActivity(
-                GateHandoffContract.buildMainBrowserHandoffIntent(
-                    context = this,
-                    url = cleanUrl,
-                    approvedDecisionKey = decision.decisionKey,
-                ),
-            )
-        }
         finish()
     }
 
     /**
-     * Opens an HTTPS/HTTP URL in an external browser while strictly excluding
-     * `app.gatolana.mobile` so tapping external attribution/explorer links NEVER loops back into GateActivity.
+     * Opens an HTTPS/HTTP attribution or explorer URL inside [MainActivity]'s Browser tab
+     * without looping back through [BrowserRouterActivity] or an external browser.
      */
-    private fun openUrlInExternalBrowser(url: String): Boolean {
+    private fun openUrlInGatolanaBrowser(url: String): Boolean {
         val cleanUrl = url.trim()
         if (!DefaultBrowserManager.isHttpOrHttpsUrl(cleanUrl)) return false
-        val preferredPkg = HistoryStore(applicationContext).getPreferredExternalBrowserPackage()
-        val opened = DefaultBrowserManager.openInExternalBrowser(
-            context = this,
-            url = cleanUrl,
-            preferredPackage = preferredPkg,
-        )
-        if (opened) return true
+        val decision = UnifiedUrlRouter.route(cleanUrl, GateInvocationSource.LINK_CLICK)
+        val approvedKey = decision.decisionKey.takeIf {
+            decision.destination == RouteDestination.TOKEN_OR_TX_REVIEW
+        }
         return runCatching {
-            startActivity(GateHandoffContract.buildMainBrowserHandoffIntent(this, cleanUrl))
+            startActivity(
+                GateHandoffContract.buildMainBrowserHandoffIntent(
+                    context = this,
+                    url = cleanUrl,
+                    approvedDecisionKey = approvedKey,
+                ),
+            )
+            finish()
             true
         }.getOrDefault(false)
     }
