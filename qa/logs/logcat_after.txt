@@ -1,0 +1,40 @@
+﻿
+12-15 14:20:55.340  1418  1418 I GoogleInputMethodService: GoogleInputMethodService.onStartInput():1293 
+onStartInput(EditorInfo{EditorInfo{packageName=app.gatolana.mobile, inputType=0, inputTypeString=NULL, 
+enableLearning=false, autoCorrection=false, autoComplete=false, imeOptions=0, privateImeOptions=null, 
+actionName=UNSPECIFIED, actionLabel=null, initialSelStart=-1, initialSelEnd=-1, initialCapsMode=0, label=null, 
+fieldId=0, fieldName=null, extras=null, hintText=null, hintLocales=[]}}, false)
+12-15 14:20:55.356   680  2920 W PackageConfigPersister: App-specific configuration not found for packageName: 
+app.gatolana.mobile and userId: 0
+12-15 14:20:55.761   680  1778 D CoreBackPreview: Window{f8615f5 u0 
+app.gatolana.mobile/app.gatolana.mobile.MainActivity}: Setting back callback null
+12-15 14:20:55.791  1418  1418 I GoogleInputMethodService: GoogleInputMethodService.onStartInput():1293 
+onStartInput(EditorInfo{EditorInfo{packageName=app.gatolana.mobile, inputType=0, inputTypeString=NULL, 
+enableLearning=false, autoCorrection=false, autoComplete=false, imeOptions=0, privateImeOptions=null, 
+actionName=UNSPECIFIED, actionLabel=null, initialSelStart=-1, initialSelEnd=-1, initialCapsMode=0, label=null, 
+fieldId=0, fieldName=null, extras=null, hintText=null, hintLocales=[]}}, true)
+12-15 14:20:55.800   680  1070 W PackageConfigPersister: App-specific configuration not found for packageName: 
+app.gatolana.mobile and userId: 0
+12-15 14:20:55.877   680  2920 D CoreBackPreview: Window{3b65fd6 u0 
+app.gatolana.mobile/app.gatolana.mobile.MainActivity}: Setting back callback 
+OnBackInvokedCallbackInfo{mCallback=android.window.IOnBackInvokedCallback$Stub$Proxy@b9da429, mPriority=0, 
+mIsAnimationCallback=false, mOverrideBehavior=0}
+12-15 14:20:56.039  1418  1418 I GoogleInputMethodService: GoogleInputMethodService.onStartInput():1293 
+onStartInput(EditorInfo{EditorInfo{packageName=app.gatolana.mobile, inputType=0, inputTypeString=NULL, 
+enableLearning=false, autoCorrection=false, autoComplete=false, imeOptions=0, privateImeOptions=null, 
+actionName=UNSPECIFIED, actionLabel=null, initialSelStart=-1, initialSelEnd=-1, initialCapsMode=0, label=null, 
+fieldId=0, fieldName=null, extras=null, hintText=null, hintLocales=[]}}, true)
+12-15 14:20:56.051   680  1070 W PackageConfigPersister: App-specific configuration not found for packageName: 
+app.gatolana.mobile and userId: 0
+12-15 14:20:56.157  8657  8662 I gatolana.mobile: Compiler allocated 5428KB to compile kotlin.Unit 
+app.gatolana.mobile.ui.screens.HomeScanScreenKt.WalletSwitcherCard$lambda$3(kotlin.jvm.functions.Function0, boolean, 
+app.gatolana.mobile.ui.screens.HomeScanUiState, kotlin.jvm.functions.Function1, boolean, 
+androidx.compose.runtime.MutableState, android.content.Context, kotlin.jvm.functions.Function0, 
+kotlin.jvm.functions.Function0, kotlin.jvm.functions.Function0, app.gatolana.mobile.data.SeekerVerifyResponse, 
+androidx.compose.foundation.layout.ColumnScope, androidx.compose.runtime.Composer, int)
+12-15 14:20:56.341   680  1055 I WindowManager: finishDrawing of relaunch: Window{3b65fd6 u0 
+app.gatolana.mobile/app.gatolana.mobile.MainActivity} 353ms
+12-15 14:20:56.869   680  1055 D CoreBackPreview: Window{3b65fd6 u0 
+app.gatolana.mobile/app.gatolana.mobile.MainActivity}: Setting back callback null
+
+

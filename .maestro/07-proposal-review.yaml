@@ -1,0 +1,8 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- tapOn: "Review"
+- assertVisible: "Review transaction"
+- assertVisible: "Assets"
+- assertVisible: "Risks & permissions"
+- assertVisible: "Technical details"

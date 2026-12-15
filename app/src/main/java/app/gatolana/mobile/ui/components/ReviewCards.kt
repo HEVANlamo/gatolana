@@ -338,31 +338,31 @@ fun TransactionCategoryPill(
 ) {
     val (label, fg, bg, icon) = when (category) {
         TransactionCategory.TRANSFER -> Quad(
-            "TRANSFER",
+            "Transfer",
             SunlitPalette.Action,
             SunlitPalette.ActionSoft,
             Icons.AutoMirrored.Rounded.CallMade,
         )
         TransactionCategory.SWAP -> Quad(
-            "SWAP",
+            "Swap",
             SunlitPalette.Positive,
             SunlitPalette.PositiveSoft,
             Icons.Rounded.SwapHoriz,
         )
         TransactionCategory.PERMISSION_CHANGE -> Quad(
-            "PERMISSION_CHANGE",
+            "Permission change",
             SunlitPalette.Critical,
             SunlitPalette.CriticalSoft,
             Icons.Rounded.Security,
         )
         TransactionCategory.MULTI_ACTION -> Quad(
-            "MULTI_ACTION",
+            "Multi-step",
             SunlitPalette.Warning,
             SunlitPalette.WarningSoft,
             Icons.Rounded.GppMaybe,
         )
         TransactionCategory.UNKNOWN -> Quad(
-            "UNKNOWN",
+            "Other",
             SunlitPalette.TextSecondary,
             SunlitPalette.SurfaceSubtle,
             Icons.Rounded.Info,
@@ -430,13 +430,13 @@ fun SubmissionStateBadge(
     modifier: Modifier = Modifier,
 ) {
     val (label, fg, bg) = when (state) {
-        SubmissionState.IDLE -> Triple("IDLE", SunlitPalette.TextSecondary, SunlitPalette.SurfaceSubtle)
-        SubmissionState.AWAITING_WALLET -> Triple("AWAITING WALLET", SunlitPalette.Action, SunlitPalette.ActionSoft)
-        SubmissionState.SUBMITTED -> Triple("SUBMITTED", SunlitPalette.Action, SunlitPalette.ActionSoft)
-        SubmissionState.CONFIRMED -> Triple("CONFIRMED", SunlitPalette.Positive, SunlitPalette.PositiveSoft)
-        SubmissionState.USER_CANCELLED -> Triple("USER CANCELLED", SunlitPalette.Warning, SunlitPalette.WarningSoft)
-        SubmissionState.CONFIRMATION_UNKNOWN -> Triple("CONFIRMATION UNKNOWN", SunlitPalette.Warning, SunlitPalette.WarningSoft)
-        SubmissionState.FAILED -> Triple("FAILED", SunlitPalette.Critical, SunlitPalette.CriticalSoft)
+        SubmissionState.IDLE -> Triple("Ready", SunlitPalette.TextSecondary, SunlitPalette.SurfaceSubtle)
+        SubmissionState.AWAITING_WALLET -> Triple("Waiting for wallet", SunlitPalette.Action, SunlitPalette.ActionSoft)
+        SubmissionState.SUBMITTED -> Triple("Submitted", SunlitPalette.Action, SunlitPalette.ActionSoft)
+        SubmissionState.CONFIRMED -> Triple("Confirmed", SunlitPalette.Positive, SunlitPalette.PositiveSoft)
+        SubmissionState.USER_CANCELLED -> Triple("Cancelled", SunlitPalette.Warning, SunlitPalette.WarningSoft)
+        SubmissionState.CONFIRMATION_UNKNOWN -> Triple("Unconfirmed", SunlitPalette.Warning, SunlitPalette.WarningSoft)
+        SubmissionState.FAILED -> Triple("Failed", SunlitPalette.Critical, SunlitPalette.CriticalSoft)
     }
     SunlitPillBadge(text = label, textColor = fg, containerColor = bg, modifier = modifier)
 }
@@ -503,32 +503,17 @@ fun AssetChangesCard(
 ) {
     SunlitCard(modifier = modifier) {
         SunlitSectionHeader(
-            title = "Asset changes",
-            subtitle = when (category) {
-                TransactionCategory.TRANSFER -> "Outgoing transfer"
-                TransactionCategory.SWAP -> "Swap"
-                TransactionCategory.PERMISSION_CHANGE -> "Authority update"
-                else -> null
-            },
+            title = "Assets",
             icon = Icons.Rounded.AccountBalanceWallet,
             iconTint = SunlitPalette.Action,
-            trailing = { TransactionCategoryPill(category = category) },
         )
 
         if (assetChanges.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = SunlitPalette.SurfaceSubtle,
-                border = BorderStroke(1.dp, SunlitPalette.Border),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "No token balance changes detected.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SunlitPalette.TextSecondary,
-                    modifier = Modifier.padding(12.dp),
-                )
-            }
+            Text(
+                text = "No token balance changes.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = SunlitPalette.TextSecondary,
+            )
             return@SunlitCard
         }
 
@@ -541,6 +526,12 @@ fun AssetChangesCard(
     }
 }
 
+private fun formatReadableTokenName(
+    symbol: String?,
+    isDevnetDemo: Boolean,
+): String = symbol?.takeIf { it.isNotBlank() }
+    ?: if (isDevnetDemo) "Demo token" else "Unverified token"
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AssetChangeItemRow(
@@ -548,105 +539,21 @@ private fun AssetChangeItemRow(
     category: TransactionCategory,
     parentIsDevnetDemo: Boolean,
 ) {
-    val (dirLabel, dirColor, dirBg, dirIcon) = when (item.direction) {
-        AssetChangeDirection.OUTGOING -> Quad(
-            if (category == TransactionCategory.TRANSFER) "Outgoing Transfer" else "Outgoing",
-            SunlitPalette.TextPrimary,
-            SunlitPalette.SurfaceSubtle,
-            Icons.AutoMirrored.Rounded.CallMade,
-        )
-        AssetChangeDirection.INCOMING -> Quad(
-            "Incoming",
-            SunlitPalette.Positive,
-            SunlitPalette.PositiveSoft,
-            Icons.AutoMirrored.Rounded.CallReceived,
-        )
-        AssetChangeDirection.BURN -> Quad(
-            "Burn",
-            SunlitPalette.Critical,
-            SunlitPalette.CriticalSoft,
-            Icons.Rounded.LocalFireDepartment,
-        )
-        AssetChangeDirection.CLOSE_ACCOUNT -> Quad(
-            "Close Account",
-            SunlitPalette.Warning,
-            SunlitPalette.WarningSoft,
-            Icons.Rounded.LockOpen,
-        )
-        AssetChangeDirection.UNKNOWN -> Quad(
-            "Movement",
-            SunlitPalette.TextSecondary,
-            SunlitPalette.SurfaceSubtle,
-            Icons.Rounded.Info,
-        )
+    val dirLabel = when (item.direction) {
+        AssetChangeDirection.OUTGOING -> "You send"
+        AssetChangeDirection.INCOMING -> "You receive"
+        AssetChangeDirection.BURN -> "Burn"
+        AssetChangeDirection.CLOSE_ACCOUNT -> "Close account"
+        AssetChangeDirection.UNKNOWN -> "Transfer"
     }
 
-    val tokenDisplay = item.symbol?.takeIf { it.isNotBlank() } ?: truncateAddress(item.mint, 5, 4)
+    val isDemo = item.isDevnetDemoAsset || parentIsDevnetDemo
+    val tokenDisplay = formatReadableTokenName(item.symbol, isDemo)
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Header row: direction + token + Devnet / Mainnet Ref badges
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                SunlitPillBadge(
-                    text = dirLabel,
-                    textColor = dirColor,
-                    containerColor = dirBg,
-                    icon = dirIcon,
-                )
-                Text(
-                    text = tokenDisplay,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = "${item.requestedAmountUi} $tokenDisplay",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    color = when (item.direction) {
-                        AssetChangeDirection.INCOMING -> SunlitPalette.Positive
-                        AssetChangeDirection.BURN -> SunlitPalette.Critical
-                        else -> SunlitPalette.TextPrimary
-                    },
-                ),
-            )
-        }
-
-        // Honest Devnet vs Mainnet Reference tagging
-        if (item.isDevnetDemoAsset || parentIsDevnetDemo || item.marketReferenceCluster != null) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (item.isDevnetDemoAsset || parentIsDevnetDemo) {
-                    SunlitPillBadge(
-                        text = "Devnet Demo Asset",
-                        textColor = SunlitPalette.Warning,
-                        containerColor = SunlitPalette.WarningSoft,
-                    )
-                }
-                if (item.marketReferenceCluster == SolanaCluster.MAINNET_BETA) {
-                    SunlitPillBadge(
-                        text = "Mainnet Reference Price",
-                        textColor = SunlitPalette.Action,
-                        containerColor = SunlitPalette.ActionSoft,
-                    )
-                }
-            }
-        }
-
-        // Strict 5-value separation box
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = SunlitPalette.SurfaceSubtle,
@@ -654,76 +561,77 @@ private fun AssetChangeItemRow(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                FiveValueMetricRow(
-                    label = "Requested",
-                    value = "${item.requestedAmountUi} $tokenDisplay",
-                    valueColor = SunlitPalette.TextPrimary,
-                    emphasize = true,
+                Text(
+                    text = dirLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SunlitPalette.TextSecondary,
                 )
-                FiveValueMetricRow(
-                    label = "Minimum received",
-                    value = item.minimumReceivedUi?.let { "$it $tokenDisplay" }
-                        ?: "Not specified in instruction",
-                    valueColor = if (item.minimumReceivedUi != null) {
-                        SunlitPalette.TextPrimary
-                    } else {
-                        SunlitPalette.TextSecondary
-                    },
-                )
-                FiveValueMetricRow(
-                    label = "Simulated",
-                    value = item.simulatedReceivedUi?.let { "$it $tokenDisplay" }
-                        ?: "Not simulated (RPC delta unavailable)",
-                    valueColor = if (item.simulatedReceivedUi != null) {
-                        SunlitPalette.Action
-                    } else {
-                        SunlitPalette.TextSecondary
-                    },
+                Text(
+                    text = "${item.requestedAmountUi} $tokenDisplay",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        color = when (item.direction) {
+                            AssetChangeDirection.INCOMING -> SunlitPalette.Positive
+                            AssetChangeDirection.BURN -> SunlitPalette.Critical
+                            else -> SunlitPalette.TextPrimary
+                        },
+                    ),
                 )
                 val referenceDisplay = item.referenceUsdValue?.let { usd ->
-                    val clusterNote = if (item.marketReferenceCluster == SolanaCluster.MAINNET_BETA) {
+                    val suffix = if (item.marketReferenceCluster == SolanaCluster.MAINNET_BETA) {
                         " (Mainnet ref)"
                     } else {
                         ""
                     }
-                    "~${formatUsdPrice(usd)}$clusterNote"
-                } ?: item.priceUnavailableReason?.takeIf { it.isNotBlank() }
-                    ?: GatolanaContract.PRICE_UNAVAILABLE_MESSAGE
+                    "≈ ${formatUsdPrice(usd)}$suffix"
+                } ?: "Price unavailable"
+                Text(
+                    text = referenceDisplay,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = if (item.referenceUsdValue != null) {
+                            SunlitPalette.TextSecondary
+                        } else {
+                            SunlitPalette.Warning
+                        },
+                    ),
+                )
 
-                FiveValueMetricRow(
-                    label = "CoinGecko reference",
-                    value = referenceDisplay,
-                    valueColor = if (item.referenceUsdValue != null) {
-                        SunlitPalette.TextPrimary
-                    } else {
-                        SunlitPalette.Warning
-                    },
-                )
-                FiveValueMetricRow(
-                    label = "Confirmed",
-                    value = item.confirmedReceivedUi?.let { "$it $tokenDisplay" }
-                        ?: "Pending on-chain confirmation",
-                    valueColor = if (item.confirmedReceivedUi != null) {
-                        SunlitPalette.Positive
-                    } else {
-                        SunlitPalette.TextSecondary
-                    },
-                )
+                // Show extra verified values ONLY when populated
+                if (item.minimumReceivedUi != null || item.simulatedReceivedUi != null || item.confirmedReceivedUi != null) {
+                    HorizontalDivider(
+                        color = SunlitPalette.Border,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                    item.minimumReceivedUi?.let { minVal ->
+                        FiveValueMetricRow(
+                            label = "Minimum received",
+                            value = "$minVal $tokenDisplay",
+                            valueColor = SunlitPalette.TextPrimary,
+                        )
+                    }
+                    item.simulatedReceivedUi?.let { simVal ->
+                        FiveValueMetricRow(
+                            label = "Simulated",
+                            value = "$simVal $tokenDisplay",
+                            valueColor = SunlitPalette.Action,
+                        )
+                    }
+                    item.confirmedReceivedUi?.let { confVal ->
+                        FiveValueMetricRow(
+                            label = "Confirmed",
+                            value = "$confVal $tokenDisplay",
+                            valueColor = SunlitPalette.Positive,
+                        )
+                    }
+                }
             }
         }
 
-        // Addresses
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            CopyableAddressRow(label = "Mint", address = item.mint)
-            item.sourceAccount?.takeIf { it.isNotBlank() }?.let { src ->
-                CopyableAddressRow(label = "From", address = src)
-            }
-            item.destinationAccount?.takeIf { it.isNotBlank() }?.let { dst ->
-                CopyableAddressRow(label = "To", address = dst)
-            }
+        // Only show recipient on the main review card; Mint & From remain in Technical details
+        item.destinationAccount?.takeIf { it.isNotBlank() }?.let { dst ->
+            CopyableAddressRow(label = "To", address = dst)
         }
     }
 }
@@ -821,11 +729,6 @@ fun MarketQualityCard(
             }
             MarketQualityTokenBlock(info = info, onOpenUrl = onOpenUrl)
         }
-
-        Text(
-            text = "Presence on CoinGecko provides market context only and does not guarantee token safety.",
-            style = MaterialTheme.typography.bodySmall,
-        )
     }
 }
 
@@ -836,10 +739,17 @@ fun MarketQualityTokenBlock(
     modifier: Modifier = Modifier,
     onOpenUrl: ((String) -> Unit)? = null,
 ) {
+    val hasKnownName = !info.symbol.isNullOrBlank() || !info.name.isNullOrBlank()
     val displayTitle = listOfNotNull(
         info.symbol?.takeIf { it.isNotBlank() },
         info.name?.takeIf { it.isNotBlank() },
-    ).joinToString(" · ").ifBlank { truncateAddress(info.mint, 6, 4) }
+    ).joinToString(" · ").ifBlank {
+        if (info.sourceCluster == SolanaCluster.DEVNET) "Demo token" else "Unverified token"
+    }
+    val hasAnyMetrics = info.largestPoolLiquidityUsd != null ||
+        info.poolAgeDays != null ||
+        info.volume24hUsd != null ||
+        info.top10HolderSharePct != null
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -862,12 +772,14 @@ fun MarketQualityTokenBlock(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = truncateAddress(info.mint, 8, 6),
-                    style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (!hasKnownName) {
+                    Text(
+                        text = truncateAddress(info.mint, 4, 4),
+                        style = SunlitMonoStyle.copy(color = SunlitPalette.TextSecondary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             ClusterBadge(
                 cluster = info.sourceCluster,
@@ -890,7 +802,7 @@ fun MarketQualityTokenBlock(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Reference Price",
+                            text = "Reference price",
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Text(
@@ -928,8 +840,8 @@ fun MarketQualityTokenBlock(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = info.priceStatusMessage.ifBlank { GatolanaContract.PRICE_UNAVAILABLE_MESSAGE },
-                        style = MaterialTheme.typography.bodyMedium.copy(
+                        text = "Reference price unavailable — not listed on CoinGecko",
+                        style = MaterialTheme.typography.bodySmall.copy(
                             color = SunlitPalette.Warning,
                             fontWeight = FontWeight.Medium,
                         ),
@@ -938,49 +850,44 @@ fun MarketQualityTokenBlock(
             }
         }
 
-        // 2x2 Metric Grid
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            MarketMetricTile(
-                label = "Largest Pool Liquidity",
-                value = info.largestPoolLiquidityUsd?.let { formatCompactUsd(it) } ?: "Unavailable",
-                highlightWarning = info.largestPoolLiquidityUsd != null && info.largestPoolLiquidityUsd < 10_000.0,
-                modifier = Modifier.weight(1f),
-            )
-            MarketMetricTile(
-                label = "Pool Age",
-                value = info.poolAgeDays?.let { formatPoolAgeDays(it) } ?: "Unavailable",
-                highlightWarning = info.poolAgeDays != null && info.poolAgeDays < 7.0,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            MarketMetricTile(
-                label = "24h Volume",
-                value = info.volume24hUsd?.let { formatCompactUsd(it) } ?: "Unavailable",
-                highlightWarning = false,
-                modifier = Modifier.weight(1f),
-            )
-            MarketMetricTile(
-                label = "Top 10 Holder Share",
-                value = info.top10HolderSharePct?.let {
-                    String.format(Locale.US, "%.1f%%", it)
-                } ?: "Unavailable",
-                highlightWarning = info.top10HolderSharePct != null && info.top10HolderSharePct >= 50.0,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        if (info.recentTradeCount24h != null) {
-            Text(
-                text = "24h trades observed: ${info.recentTradeCount24h}",
-                style = MaterialTheme.typography.bodySmall,
-            )
+        // 2x2 Metric Grid (only show when at least one metric is available — avoid 4 empty Unavailable tiles)
+        if (hasAnyMetrics) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MarketMetricTile(
+                    label = "Liquidity",
+                    value = info.largestPoolLiquidityUsd?.let { formatCompactUsd(it) } ?: "—",
+                    highlightWarning = info.largestPoolLiquidityUsd != null && info.largestPoolLiquidityUsd < 10_000.0,
+                    modifier = Modifier.weight(1f),
+                )
+                MarketMetricTile(
+                    label = "Pool age",
+                    value = info.poolAgeDays?.let { formatPoolAgeDays(it) } ?: "—",
+                    highlightWarning = info.poolAgeDays != null && info.poolAgeDays < 7.0,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MarketMetricTile(
+                    label = "24h volume",
+                    value = info.volume24hUsd?.let { formatCompactUsd(it) } ?: "—",
+                    highlightWarning = false,
+                    modifier = Modifier.weight(1f),
+                )
+                MarketMetricTile(
+                    label = "Top 10 holders",
+                    value = info.top10HolderSharePct?.let {
+                        String.format(Locale.US, "%.1f%%", it)
+                    } ?: "—",
+                    highlightWarning = info.top10HolderSharePct != null && info.top10HolderSharePct >= 50.0,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
 
         FlowRow(
@@ -1071,7 +978,7 @@ fun PermissionChangesCard(
         PermissionSubsection(
             heading = "Changes in this transaction",
             count = proposalPermissionChanges.size,
-            emptyText = "No delegate approvals or authority changes.",
+            emptyText = "None",
             items = proposalPermissionChanges,
         )
 
@@ -1079,9 +986,9 @@ fun PermissionChangesCard(
 
         // Subsection 2: Existing token permissions
         PermissionSubsection(
-            heading = "Existing token permissions",
+            heading = "Existing token risks",
             count = existingTokenPermissions.size,
-            emptyText = "No active mint/freeze authority or elevated Token-2022 extensions.",
+            emptyText = "None",
             items = existingTokenPermissions,
         )
     }
@@ -1210,49 +1117,6 @@ fun PermissionItemCard(
                 text = item.detail,
                 style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
             )
-
-            // Optional Token-2022 extension & transfer fee metadata chips
-            val hasMetadataChips = item.extensionTag != null ||
-                item.transferFeeBps != null ||
-                !item.maximumFeeRaw.isNullOrBlank()
-            if (hasMetadataChips) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    item.extensionTag?.let { tag ->
-                        SunlitPillBadge(
-                            text = "ExtensionType #$tag",
-                            textColor = SunlitPalette.TextPrimary,
-                            containerColor = SunlitPalette.Surface,
-                            borderColor = SunlitPalette.Border,
-                        )
-                    }
-                    item.transferFeeBps?.let { bps ->
-                        SunlitPillBadge(
-                            text = "Transfer Fee: ${formatBpsAsPercent(bps)} ($bps bps)",
-                            textColor = SunlitPalette.Critical,
-                            containerColor = SunlitPalette.Surface,
-                            borderColor = SunlitPalette.Critical.copy(alpha = 0.35f),
-                        )
-                    }
-                    item.maximumFeeRaw?.takeIf { it.isNotBlank() }?.let { maxFee ->
-                        SunlitPillBadge(
-                            text = "Max fee raw: $maxFee",
-                            textColor = SunlitPalette.TextSecondary,
-                            containerColor = SunlitPalette.Surface,
-                            borderColor = SunlitPalette.Border,
-                        )
-                    }
-                }
-            }
-
-            item.authorityAddress?.takeIf { it.isNotBlank() }?.let { authority ->
-                CopyableAddressRow(label = "Authority / Delegate", address = authority)
-            }
-            item.mint?.takeIf { it.isNotBlank() }?.let { mint ->
-                CopyableAddressRow(label = "Mint", address = mint)
-            }
         }
     }
 }

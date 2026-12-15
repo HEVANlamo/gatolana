@@ -1,0 +1,11 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- tapOn: "USDC"
+- extendedWaitUntil:
+    visible: "Data by CoinGecko.*"
+    timeout: 10000
+- assertVisible: "MAINNET"
+- assertVisible: "Liquidity"
+- assertVisible: "24h volume"
+- assertVisible: "Scan again"

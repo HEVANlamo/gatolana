@@ -1,0 +1,26 @@
+﻿
+12-15 14:02:58.780   680   858 E WifiStaIfaceAidlImpl: setDtimMultiplier failed with service-specific exception: 
+android.os.ServiceSpecificException:  (code 4)
+12-15 14:02:58.849   680   858 E WifiStaIfaceAidlImpl: setRoamingMode failed with service-specific exception: 
+android.os.ServiceSpecificException:  (code 4)
+12-15 14:02:58.858   680   858 E WifiStaIfaceAidlImpl: stopRssiMonitoring failed with service-specific exception: 
+android.os.ServiceSpecificException:  (code 5)
+12-15 14:02:58.869  1384  1393 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote 
+TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+12-15 14:02:58.911   680   858 E WifiChipAidlImpl: getUsableChannels failed with service-specific exception: 
+android.os.ServiceSpecificException:  (code 4)
+12-15 14:02:58.911  1384  5227 I NearbyMediums: (REDACTED) Querying wifi usable channels failed with exception
+12-15 14:02:58.911  1384  5227 I NearbyMediums: java.lang.UnsupportedOperationException
+12-15 14:02:58.911  1384  5227 I NearbyMediums: 	at android.os.Parcel.createExceptionOrNull(Parcel.java:3352)
+12-15 14:02:58.911  1384  5227 I NearbyMediums: 	at android.os.Parcel.createException(Parcel.java:3324)
+12-15 14:02:58.911  1384  5227 I NearbyMediums: 	at android.os.Parcel.readException(Parcel.java:3307)
+12-15 14:02:58.911  1384  5227 I NearbyMediums: 	at android.os.Parcel.readException(Parcel.java:3249)
+12-15 14:02:58.911  1384  5227 I NearbyMediums: Caused by: android.os.RemoteException: Remote stack trace:
+12-15 14:02:59.296  1384  1594 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote 
+TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+12-15 14:02:59.559   680   858 E WifiStaIfaceAidlImpl: setDtimMultiplier failed with service-specific exception: 
+android.os.ServiceSpecificException:  (code 4)
+12-15 14:03:01.742  1384  1594 I NullBinder: NullBinder for android.net.action.RECOMMEND_NETWORKS triggering remote 
+TransactionTooLargeException due to Service without Chimera impl, calling uid: 1000, calling pid: 0
+
+

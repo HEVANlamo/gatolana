@@ -1,0 +1,7 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- tapOn: "Scan QR"
+- assertVisible: "Scan QR"
+- back
+- assertVisible: "Token details"

@@ -136,14 +136,12 @@ val SunlitTypography = Typography(
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
         lineHeight = 22.sp,
-        color = SunlitPalette.TextPrimary,
     ),
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 13.sp,
         lineHeight = 19.sp,
-        color = SunlitPalette.TextPrimary,
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -157,7 +155,6 @@ val SunlitTypography = Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
-        color = SunlitPalette.TextPrimary,
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -165,7 +162,6 @@ val SunlitTypography = Typography(
         fontSize = 12.sp,
         lineHeight = 16.sp,
         letterSpacing = 0.2.sp,
-        color = SunlitPalette.TextPrimary,
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,

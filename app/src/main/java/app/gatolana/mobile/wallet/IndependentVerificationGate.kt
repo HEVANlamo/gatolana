@@ -886,13 +886,18 @@ class IndependentVerificationGate(
                         4 -> if (ix.data.size >= 9) {
                             val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
                             val delegate = ixAccounts.getOrNull(1)
+                            val spendDesc = if (raw == ULong.MAX_VALUE) {
+                                "Allows another wallet to spend unlimited tokens from this account."
+                            } else {
+                                "Allows another wallet to spend tokens from this account."
+                            }
                             permissionChanges.add(
                                 PermissionItem(
                                     scope = PermissionScope.PROPOSAL_CHANGE,
                                     kind = "DELEGATE_APPROVAL",
                                     severity = RiskSeverity.CRITICAL,
-                                    title = "Grants token delegate approval",
-                                    detail = "Approves delegate ${delegate ?: "unknown"} to spend raw amount $raw from ${ixAccounts.getOrNull(0) ?: "token account"}.",
+                                    title = "Spender approval",
+                                    detail = spendDesc,
                                     authorityAddress = delegate,
                                 ),
                             )
@@ -904,13 +909,18 @@ class IndependentVerificationGate(
                             val mint = ixAccounts.getOrNull(1)
                             val delegate = ixAccounts.getOrNull(2)
                             if (mint != null) mintsToInspect.add(mint)
+                            val spendDesc = if (raw == ULong.MAX_VALUE) {
+                                "Allows another wallet to spend unlimited tokens from this account."
+                            } else {
+                                "Allows another wallet to spend up to ${formatUnits(raw, decimals)} tokens from this account."
+                            }
                             permissionChanges.add(
                                 PermissionItem(
                                     scope = PermissionScope.PROPOSAL_CHANGE,
                                     kind = "DELEGATE_APPROVAL",
                                     severity = RiskSeverity.CRITICAL,
-                                    title = "Grants token delegate approval",
-                                    detail = "Approves delegate ${delegate ?: "unknown"} for ${formatUnits(raw, decimals)} tokens.",
+                                    title = "Spender approval",
+                                    detail = spendDesc,
                                     mint = mint,
                                     authorityAddress = delegate,
                                 ),
@@ -918,7 +928,6 @@ class IndependentVerificationGate(
                         }
                         // SetAuthority (6): u8 tag + u8 authorityType + Option<Pubkey> newAuthority
                         6 -> if (ix.data.size >= 3) {
-                            val authType = ix.data[1].toInt() and 0xFF
                             val hasNewAuth = ix.data[2].toInt() != 0
                             val newAuth = if (hasNewAuth && ix.data.size >= 35) {
                                 Base58.encodeToString(ix.data.copyOfRange(3, 35))
@@ -930,8 +939,12 @@ class IndependentVerificationGate(
                                     scope = PermissionScope.PROPOSAL_CHANGE,
                                     kind = "SET_AUTHORITY",
                                     severity = RiskSeverity.CRITICAL,
-                                    title = "Changes account/mint authority (type $authType)",
-                                    detail = if (newAuth != null) "Reassigns authority to $newAuth" else "Revokes authority (set to None)",
+                                    title = if (newAuth != null) "Transfers account authority" else "Revokes account authority",
+                                    detail = if (newAuth != null) {
+                                        "Reassigns account control to another address."
+                                    } else {
+                                        "Permanently removes this authority."
+                                    },
                                     authorityAddress = newAuth,
                                 ),
                             )
@@ -1907,13 +1920,18 @@ class IndependentVerificationGate(
                         4 -> if (ix.data.size >= 9) {
                             val raw = LocalSolanaPrimitives.readU64Le(ix.data, 1)
                             val delegate = ixAccounts.getOrNull(1)
+                            val spendDesc = if (raw == ULong.MAX_VALUE) {
+                                "Allows another wallet to spend unlimited tokens from this vault."
+                            } else {
+                                "Allows another wallet to spend tokens from this vault."
+                            }
                             proposalChanges.add(
                                 PermissionItem(
                                     scope = PermissionScope.PROPOSAL_CHANGE,
                                     kind = "DELEGATE_APPROVAL",
                                     severity = RiskSeverity.CRITICAL,
-                                    title = "Grants token delegate approval",
-                                    detail = "Approves delegate ${delegate ?: "unknown"} to spend raw amount $raw from ${ixAccounts.getOrNull(0) ?: "vault account"}.",
+                                    title = "Spender approval",
+                                    detail = spendDesc,
                                     authorityAddress = delegate,
                                 ),
                             )
@@ -1925,13 +1943,18 @@ class IndependentVerificationGate(
                             val mint = ixAccounts.getOrNull(1)
                             val delegate = ixAccounts.getOrNull(2)
                             if (mint != null) mintsToInspect.add(mint)
+                            val spendDesc = if (raw == ULong.MAX_VALUE) {
+                                "Allows another wallet to spend unlimited tokens from this vault."
+                            } else {
+                                "Allows another wallet to spend up to ${formatUnits(raw, decimals)} tokens from this vault."
+                            }
                             proposalChanges.add(
                                 PermissionItem(
                                     scope = PermissionScope.PROPOSAL_CHANGE,
                                     kind = "DELEGATE_APPROVAL",
                                     severity = RiskSeverity.CRITICAL,
-                                    title = "Grants token delegate approval",
-                                    detail = "Approves delegate ${delegate ?: "unknown"} for ${formatUnits(raw, decimals)} tokens.",
+                                    title = "Spender approval",
+                                    detail = spendDesc,
                                     mint = mint,
                                     authorityAddress = delegate,
                                 ),
@@ -1939,7 +1962,6 @@ class IndependentVerificationGate(
                         }
                         // SetAuthority (6): u8 tag + u8 authorityType + Option<Pubkey> newAuthority
                         6 -> if (ix.data.size >= 3) {
-                            val authType = ix.data[1].toInt() and 0xFF
                             val hasNewAuth = ix.data[2].toInt() != 0
                             val newAuth = if (hasNewAuth && ix.data.size >= 35) {
                                 com.funkatronics.encoders.Base58.encodeToString(ix.data.copyOfRange(3, 35))
@@ -1951,8 +1973,12 @@ class IndependentVerificationGate(
                                     scope = PermissionScope.PROPOSAL_CHANGE,
                                     kind = "SET_AUTHORITY",
                                     severity = RiskSeverity.CRITICAL,
-                                    title = "Changes account/mint authority (type $authType)",
-                                    detail = if (newAuth != null) "Reassigns authority to $newAuth" else "Revokes authority (set to None)",
+                                    title = if (newAuth != null) "Transfers account authority" else "Revokes account authority",
+                                    detail = if (newAuth != null) {
+                                        "Reassigns account control to another address."
+                                    } else {
+                                        "Permanently removes this authority."
+                                    },
                                     authorityAddress = newAuth,
                                 ),
                             )
@@ -2023,16 +2049,16 @@ class IndependentVerificationGate(
         val summary = buildSummary(cluster, assetChanges, proposalChanges, existingPermissions)
 
         if (existingPermissions.any { it.kind == "PERMANENT_DELEGATE" }) {
-            warnings.add("Token-2022 PermanentDelegate extension is active on a referenced mint.")
+            warnings.add("Token issuer can transfer or burn tokens from any wallet.")
         }
         if (existingPermissions.any { it.kind == "TRANSFER_FEE_CONFIG" }) {
-            warnings.add("Token-2022 TransferFeeConfig charges a transfer fee on this mint.")
+            warnings.add("This token deducts a fee on every transfer.")
         }
         if (proposalChanges.isNotEmpty()) {
-            warnings.add("This proposal modifies wallet permissions or grants a token delegate.")
+            warnings.add("This proposal grants spending or authority permissions.")
         }
         if (lifecycle.isStale && lifecycle.proposalStatus == ProposalStatus.ACTIVE) {
-            warnings.add("Proposal is stale on-chain and cannot accept new votes.")
+            warnings.add("Proposal has expired and can no longer receive votes.")
         }
 
         val review = NormalizedReviewModel(
@@ -2080,7 +2106,7 @@ class IndependentVerificationGate(
                     kind = "MINT_AUTHORITY_ACTIVE",
                     severity = RiskSeverity.MEDIUM,
                     title = "Mint authority active",
-                    detail = "Mint authority ${mint.mintAuthority} can mint additional supply.",
+                    detail = "Issuer can mint additional token supply.",
                     mint = mintAddress,
                     authorityAddress = mint.mintAuthority,
                 ),
@@ -2093,21 +2119,25 @@ class IndependentVerificationGate(
                     kind = "FREEZE_AUTHORITY_ACTIVE",
                     severity = RiskSeverity.MEDIUM,
                     title = "Freeze authority active",
-                    detail = "Freeze authority ${mint.freezeAuthority} can freeze token accounts.",
+                    detail = "Issuer can freeze holder token accounts.",
                     mint = mintAddress,
                     authorityAddress = mint.freezeAuthority,
                 ),
             )
         }
         if (mint.transferFeeBps != null && mint.transferFeeBps > 0) {
-            val pct = String.format(java.util.Locale.US, "%.2f%%", mint.transferFeeBps / 100.0)
+            val pct = if (mint.transferFeeBps % 100 == 0) {
+                "${mint.transferFeeBps / 100}%"
+            } else {
+                String.format(java.util.Locale.US, "%.2f%%", mint.transferFeeBps / 100.0)
+            }
             items.add(
                 PermissionItem(
                     scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
                     kind = "TRANSFER_FEE_CONFIG",
                     severity = if (mint.transferFeeBps >= 500) RiskSeverity.HIGH else RiskSeverity.MEDIUM,
-                    title = "Transfer fee active ($pct)",
-                    detail = "${mint.transferFeeBps} bps fee, max raw fee ${mint.transferFeeMaximumRaw ?: 0UL}",
+                    title = "Transfer fee ($pct)",
+                    detail = "$pct fee is deducted on every transfer.",
                     mint = mintAddress,
                     extensionTag = LocalSolanaPrimitives.EXT_TRANSFER_FEE_CONFIG,
                     transferFeeBps = mint.transferFeeBps,
@@ -2121,8 +2151,8 @@ class IndependentVerificationGate(
                     scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
                     kind = "DEFAULT_ACCOUNT_STATE_FROZEN",
                     severity = RiskSeverity.HIGH,
-                    title = "Default account state is Frozen",
-                    detail = "Newly created accounts for this mint start frozen (AccountState = 2).",
+                    title = "Accounts start frozen",
+                    detail = "New accounts for this token are frozen until thawed by the issuer.",
                     mint = mintAddress,
                     extensionTag = LocalSolanaPrimitives.EXT_DEFAULT_ACCOUNT_STATE,
                 ),
@@ -2135,7 +2165,7 @@ class IndependentVerificationGate(
                     kind = "NON_TRANSFERABLE",
                     severity = RiskSeverity.MEDIUM,
                     title = "Non-transferable token",
-                    detail = "Tokens cannot be transferred once received.",
+                    detail = "Tokens cannot be sent to another wallet once received.",
                     mint = mintAddress,
                     extensionTag = LocalSolanaPrimitives.EXT_NON_TRANSFERABLE,
                 ),
@@ -2148,7 +2178,7 @@ class IndependentVerificationGate(
                     kind = "PERMANENT_DELEGATE",
                     severity = RiskSeverity.CRITICAL,
                     title = "Permanent delegate active",
-                    detail = "External authority ${mint.permanentDelegate} can transfer or burn tokens from any holder.",
+                    detail = "Issuer can transfer or burn tokens from any wallet without approval.",
                     mint = mintAddress,
                     authorityAddress = mint.permanentDelegate,
                     extensionTag = LocalSolanaPrimitives.EXT_PERMANENT_DELEGATE,
@@ -2161,8 +2191,8 @@ class IndependentVerificationGate(
                     scope = PermissionScope.EXISTING_TOKEN_PERMISSION,
                     kind = "TRANSFER_HOOK",
                     severity = RiskSeverity.HIGH,
-                    title = "External transfer hook configured",
-                    detail = "Every transfer invokes external program ${mint.transferHookProgramId}.",
+                    title = "External transfer hook",
+                    detail = "Runs an external program on every transfer.",
                     mint = mintAddress,
                     authorityAddress = mint.transferHookProgramId,
                     extensionTag = LocalSolanaPrimitives.EXT_TRANSFER_HOOK,
@@ -2258,21 +2288,24 @@ class IndependentVerificationGate(
         TransactionCategory.TRANSFER -> {
             val first = assets.firstOrNull()
             if (first != null) {
-                "Transfer ${first.requestedAmountUi} ${first.symbol ?: first.mint.take(6)}"
+                val tokenName = first.symbol?.takeIf { it.isNotBlank() }
+                    ?: if (first.isDevnetDemoAsset) "Demo token" else "Token"
+                "Send ${first.requestedAmountUi} $tokenName"
             } else {
-                "Vault Transfer"
+                "Send assets"
             }
         }
         TransactionCategory.PERMISSION_CHANGE ->
-            permissionChanges.firstOrNull()?.title ?: "Permission Change"
+            permissionChanges.firstOrNull()?.title ?: "Permission change"
         TransactionCategory.MULTI_ACTION ->
             if (permissionChanges.isNotEmpty()) {
-                "Transfer & Permission Change"
+                val permTitle = permissionChanges.first().title.lowercase()
+                "Transfer & $permTitle"
             } else {
-                "Multi-Action Vault Transaction"
+                "Multi-step transaction"
             }
-        TransactionCategory.SWAP -> "Token Swap"
-        TransactionCategory.UNKNOWN -> "Squads Vault Proposal"
+        TransactionCategory.SWAP -> "Token swap"
+        TransactionCategory.UNKNOWN -> "Vault proposal"
     }
 
     private fun buildSummary(

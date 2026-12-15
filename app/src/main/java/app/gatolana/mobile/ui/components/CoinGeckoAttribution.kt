@@ -213,16 +213,9 @@ fun CoinGeckoAttributionFooter(
                 }
             }
 
-            if (!fetchedAtIso.isNullOrBlank()) {
-                Text(
-                    text = "Reference snapshot: $fetchedAtIso",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-
             if (showSafetyDisclaimer) {
                 Text(
-                    text = "Market metrics are informational reference data only. Listing on CoinGecko does not guarantee token safety.",
+                    text = "Market metrics are reference data only.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

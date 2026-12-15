@@ -1,0 +1,5 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- assertVisible: "DEVNET"
+- assertVisible: "Signing key"

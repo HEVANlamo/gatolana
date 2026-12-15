@@ -576,13 +576,22 @@ private fun HistoryEntryRowCard(
             )
         }
 
+        val displayAction = when (item.actionTaken.uppercase()) {
+            "APPROVE_AND_EXECUTE" -> "Approved & executed"
+            "APPROVE" -> "Approved"
+            "REJECT" -> "Rejected"
+            "EXECUTE" -> "Executed"
+            "INSPECT" -> "Token check"
+            "TRANSFER" -> "Transfer"
+            else -> item.actionTaken.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() }
+        }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             ClusterBadge(cluster = item.cluster)
             SunlitPillBadge(
-                text = item.actionTaken,
+                text = displayAction,
                 textColor = when {
                     item.actionTaken.contains("REJECT", ignoreCase = true) -> SunlitPalette.Critical
                     item.actionTaken.contains("APPROVE", ignoreCase = true) ||
@@ -596,14 +605,8 @@ private fun HistoryEntryRowCard(
                     else -> SunlitPalette.ActionSoft
                 },
             )
-            SubmissionStateBadge(state = item.submissionState)
-            if (item.verifiedLocallyOnDevice) {
-                SunlitPillBadge(
-                    text = "Verified Locally",
-                    textColor = SunlitPalette.Positive,
-                    containerColor = SunlitPalette.PositiveSoft,
-                    icon = Icons.Rounded.VerifiedUser,
-                )
+            if (item.submissionState != SubmissionState.IDLE) {
+                SubmissionStateBadge(state = item.submissionState)
             }
         }
 
@@ -630,11 +633,7 @@ private fun HistoryEntryRowCard(
 
         val explorerUrl = item.resolvedExplorerUrl()
         if (!explorerUrl.isNullOrBlank()) {
-            val linkText = if (item.cluster == SolanaCluster.DEVNET) {
-                "View on Solana Explorer (?cluster=devnet)"
-            } else {
-                "View on Solana Explorer"
-            }
+            val linkText = "View on Explorer"
             TextButton(
                 onClick = { onOpenExplorer(explorerUrl) },
                 contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),

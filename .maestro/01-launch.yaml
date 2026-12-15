@@ -1,0 +1,7 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- assertVisible: "Gatolana"
+- assertVisible: "Link review"
+- assertVisible: "Token details"
+- assertVisible: "Scan QR"

@@ -1,0 +1,8 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- tapOn: "History"
+- assertVisible: "Activity"
+- assertVisible: "All"
+- assertVisible: "Devnet"
+- assertVisible: "Mainnet"

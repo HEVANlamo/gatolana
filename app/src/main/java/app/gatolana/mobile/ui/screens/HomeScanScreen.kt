@@ -1370,10 +1370,11 @@ private fun SquadsCoSignerSectionCard(
                             } else {
                                 Text(
                                     text = if (session?.ready == true) {
-                                        "Restart Devnet Demo Session"
+                                        "New Devnet demo"
                                     } else {
-                                        "Start Devnet Demo Session"
+                                        "Start Devnet demo"
                                     },
+                                    color = Color.White,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -1445,13 +1446,6 @@ private fun SquadsCoSignerSectionCard(
                     HorizontalDivider(color = SunlitPalette.Border)
                     DemoProvisionStepper(session = session)
 
-                    session.multisigPda?.let { msig ->
-                        CopyableAddressRow(label = "Multisig PDA", address = msig)
-                    }
-                    session.vaultPda?.let { vault ->
-                        CopyableAddressRow(label = "Vault PDA", address = vault)
-                    }
-
                     if (session.ready && session.stage == DemoProvisionStage.READY_FOR_JUDGE && session.proposals.isNotEmpty()) {
                         HorizontalDivider(color = SunlitPalette.Border)
                         Text(
@@ -1486,8 +1480,13 @@ private fun DemoProvisionStepper(session: DemoSessionStatus) {
                 text = "Session status",
                 style = MaterialTheme.typography.labelMedium,
             )
+            val stageLabel = when {
+                session.ready && session.stage == DemoProvisionStage.READY_FOR_JUDGE -> "Ready"
+                isFailed -> "Failed"
+                else -> "Setting up"
+            }
             SunlitPillBadge(
-                text = session.stage.name,
+                text = stageLabel,
                 textColor = when {
                     session.ready && session.stage == DemoProvisionStage.READY_FOR_JUDGE -> SunlitPalette.Positive
                     isFailed -> SunlitPalette.Critical
@@ -1572,7 +1571,17 @@ private fun DemoProposalLauncherCard(
     val isTrap = proposal.recommendedAction == DemoRecommendedAction.REJECT
     val accent = if (isTrap) SunlitPalette.Critical else SunlitPalette.Positive
     val softBg = if (isTrap) SunlitPalette.CriticalSoft else SunlitPalette.PositiveSoft
-    val tagLabel = if (isTrap) "Proposal A · Risks" else "Proposal B · Clean"
+    val tagLabel = if (isTrap) "High risk" else "Standard"
+    val displayTitle = if (isTrap) {
+        "Token transfer & spender approval"
+    } else {
+        "Send 0.05 SOL"
+    }
+    val displaySubtitle = if (isTrap) {
+        "Grants spender access · 5% transfer fee"
+    } else {
+        "No permission changes"
+    }
 
     Surface(
         modifier = Modifier
@@ -1610,8 +1619,12 @@ private fun DemoProposalLauncherCard(
                     )
                 }
                 Text(
-                    text = proposal.title,
+                    text = displayTitle,
                     style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = displaySubtitle,
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))

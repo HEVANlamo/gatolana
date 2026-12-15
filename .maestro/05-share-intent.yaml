@@ -1,0 +1,9 @@
+appId: app.gatolana.mobile
+---
+- openLink: "https://solscan.io/token/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"
+- extendedWaitUntil:
+    visible: "Continue to website"
+    timeout: 10000
+- assertVisible: "JUP.*"
+- assertVisible: "MAINNET"
+- tapOn: "Cancel"

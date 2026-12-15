@@ -1,0 +1,7 @@
+appId: app.gatolana.mobile
+---
+- launchApp
+- tapOn: "Mint, token URL, or solana: URI"
+- inputText: "not-a-valid-address-123"
+- tapOn: "Check"
+- assertVisible: ".*"

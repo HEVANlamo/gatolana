@@ -264,38 +264,20 @@ fun TransactionReviewScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    // Header Summary Card: Devnet vs Mainnet + Category + Verification + Lifecycle
+                    // Clean Header Summary Card: Title + Network + Approval Status
                     SunlitCard {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            Text(
+                                text = if (isSquadsFlow) "Proposal #${review.transactionIndex}" else "Transaction",
+                                style = MaterialTheme.typography.labelLarge.copy(color = SunlitPalette.TextSecondary),
+                            )
                             ClusterBadge(
                                 cluster = review.cluster,
-                                isDevnetDemo = review.isDevnetDemo,
-                            )
-                            TransactionCategoryPill(category = review.category)
-                            SunlitPillBadge(
-                                text = if (review.verifiedLocallyOnDevice) {
-                                    "Verified on Device"
-                                } else {
-                                    "Server Snapshot"
-                                },
-                                textColor = if (review.verifiedLocallyOnDevice) {
-                                    SunlitPalette.Positive
-                                } else {
-                                    SunlitPalette.Warning
-                                },
-                                containerColor = if (review.verifiedLocallyOnDevice) {
-                                    SunlitPalette.PositiveSoft
-                                } else {
-                                    SunlitPalette.WarningSoft
-                                },
-                                icon = if (review.verifiedLocallyOnDevice) {
-                                    Icons.Rounded.VerifiedUser
-                                } else {
-                                    Icons.Rounded.WarningAmber
-                                },
+                                isDevnetDemo = false,
                             )
                         }
 
@@ -303,39 +285,44 @@ fun TransactionReviewScreen(
                             text = review.headline,
                             style = MaterialTheme.typography.headlineSmall,
                         )
-                        Text(
-                            text = review.summary,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = SunlitPalette.TextSecondary,
-                        )
 
                         if (isSquadsFlow) {
-                            HorizontalDivider(color = SunlitPalette.Border)
-
-                            // Independent Squads v4 lifecycle badges
                             val lc = review.lifecycle
+                            val statusText = when (lc.proposalStatus) {
+                                ProposalStatus.EXECUTED -> "Executed"
+                                ProposalStatus.REJECTED -> "Rejected"
+                                ProposalStatus.CANCELLED -> "Cancelled"
+                                ProposalStatus.APPROVED -> "Approved (${lc.approvalsCount}/${lc.threshold})"
+                                ProposalStatus.ACTIVE -> "${lc.approvalsCount} of ${lc.threshold} approvals"
+                                ProposalStatus.DRAFT -> "Draft"
+                                ProposalStatus.UNKNOWN -> "Unknown status"
+                            }
+                            val (statusFg, statusBg) = when (lc.proposalStatus) {
+                                ProposalStatus.EXECUTED, ProposalStatus.APPROVED ->
+                                    SunlitPalette.Positive to SunlitPalette.PositiveSoft
+                                ProposalStatus.REJECTED, ProposalStatus.CANCELLED ->
+                                    SunlitPalette.Critical to SunlitPalette.CriticalSoft
+                                else -> SunlitPalette.Action to SunlitPalette.ActionSoft
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                ProposalStatusBadge(status = lc.proposalStatus)
-                                ExecutionStateBadge(state = lc.executionState)
                                 SunlitPillBadge(
-                                    text = "Approvals ${lc.approvalsCount}/${lc.threshold}",
-                                    textColor = SunlitPalette.TextPrimary,
-                                    containerColor = SunlitPalette.SurfaceSubtle,
-                                    borderColor = SunlitPalette.Border,
+                                    text = statusText,
+                                    textColor = statusFg,
+                                    containerColor = statusBg,
                                 )
                                 if (lc.rejectionsCount > 0) {
                                     SunlitPillBadge(
-                                        text = "Rejections ${lc.rejectionsCount}",
+                                        text = "${lc.rejectionsCount} rejected",
                                         textColor = SunlitPalette.Critical,
                                         containerColor = SunlitPalette.CriticalSoft,
                                     )
                                 }
                                 if (lc.isStale) {
                                     SunlitPillBadge(
-                                        text = "STALE",
+                                        text = "Expired",
                                         textColor = SunlitPalette.Warning,
                                         containerColor = SunlitPalette.WarningSoft,
                                     )
@@ -350,21 +337,24 @@ fun TransactionReviewScreen(
                                 }
                                 if (!lc.memberPermissions.canExecute && lc.memberPermissions.canVote) {
                                     SunlitPillBadge(
-                                        text = "Vote-Only Member",
+                                        text = "Vote only",
                                         textColor = SunlitPalette.Warning,
                                         containerColor = SunlitPalette.WarningSoft,
                                     )
                                 }
                             }
-
-                            CopyableAddressRow(label = "Multisig PDA", address = review.multisigPda)
-                            CopyableAddressRow(label = "Proposal #${review.transactionIndex}", address = review.proposalPda)
                         }
                     }
 
-                    // Risks Callout Card (Review warnings + Local validation warnings)
-                    val combinedWarnings = (state.localValidationWarnings + review.warnings).distinct()
-                    if (combinedWarnings.isNotEmpty()) {
+                    // Show top Risks card only for non-permission warnings (local verification / unknown program / stale)
+                    val permissionAlreadyShown = review.existingTokenPermissions.isNotEmpty() ||
+                        review.proposalPermissionChanges.isNotEmpty()
+                    val filteredWarnings = if (permissionAlreadyShown) {
+                        state.localValidationWarnings.distinct()
+                    } else {
+                        (state.localValidationWarnings + review.warnings).distinct()
+                    }
+                    if (filteredWarnings.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = SunlitPalette.CriticalSoft,
@@ -386,11 +376,11 @@ fun TransactionReviewScreen(
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Text(
-                                        text = "Risks (${combinedWarnings.size})",
+                                        text = "Risks (${filteredWarnings.size})",
                                         style = MaterialTheme.typography.titleSmall.copy(color = SunlitPalette.Critical),
                                     )
                                 }
-                                combinedWarnings.forEach { warning ->
+                                filteredWarnings.forEach { warning ->
                                     Text(
                                         text = "• $warning",
                                         style = MaterialTheme.typography.bodySmall.copy(color = SunlitPalette.TextPrimary),
@@ -400,12 +390,25 @@ fun TransactionReviewScreen(
                         }
                     }
 
-                    // A. Asset Changes (5 strictly separated values; never -100% on outgoing transfer)
+                    // A. Asset Changes
                     AssetChangesCard(
                         category = review.category,
                         assetChanges = review.assetChanges,
                         isDevnetDemo = review.isDevnetDemo,
                     )
+
+                    // Show Risks & Permissions right after Assets when proposal has permission changes or critical risks
+                    val hasUrgentPermissions = review.proposalPermissionChanges.isNotEmpty() ||
+                        review.existingTokenPermissions.any {
+                            it.severity == app.gatolana.mobile.data.RiskSeverity.CRITICAL ||
+                                it.severity == app.gatolana.mobile.data.RiskSeverity.HIGH
+                        }
+                    if (hasUrgentPermissions) {
+                        PermissionChangesCard(
+                            existingTokenPermissions = review.existingTokenPermissions,
+                            proposalPermissionChanges = review.proposalPermissionChanges,
+                        )
+                    }
 
                     // B. Market Quality (CoinGecko — honest missing price, clickable attribution)
                     MarketQualityCard(
@@ -414,11 +417,13 @@ fun TransactionReviewScreen(
                         onOpenUrl = onOpenUrl,
                     )
 
-                    // C. Permission Changes (Strictly split Existing vs Changes in this proposal)
-                    PermissionChangesCard(
-                        existingTokenPermissions = review.existingTokenPermissions,
-                        proposalPermissionChanges = review.proposalPermissionChanges,
-                    )
+                    // C. Permission Changes (when no urgent risks, keep below Market Data)
+                    if (!hasUrgentPermissions) {
+                        PermissionChangesCard(
+                            existingTokenPermissions = review.existingTokenPermissions,
+                            proposalPermissionChanges = review.proposalPermissionChanges,
+                        )
+                    }
 
                     // Link to Technical Details screen
                     Surface(
@@ -507,7 +512,6 @@ private fun DecisionActionBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -609,21 +613,21 @@ private fun DecisionActionBar(
                 // Helper notice when actions are constrained by Squads v4 rules
                 val constraintNote = when {
                     lc.proposalStatus == ProposalStatus.EXECUTED ->
-                        "This proposal has already been executed on-chain."
+                        "Already executed on chain."
                     lc.proposalStatus == ProposalStatus.REJECTED ->
-                        "This proposal has been rejected on-chain."
+                        "Already rejected on chain."
                     lc.proposalStatus == ProposalStatus.CANCELLED ->
-                        "This proposal was cancelled."
+                        "Cancelled."
                     lc.executionState == ExecutionState.TIMELOCK_PENDING ->
-                        "Approved — waiting for timelock (${lc.timeLockSeconds}s) before execution."
+                        "Approved — unlocks in ${lc.timeLockSeconds}s."
                     lc.proposalStatus == ProposalStatus.APPROVED && !lc.memberPermissions.canExecute ->
-                        "Proposal is approved, but your wallet is a vote-only member without Execute permission."
+                        "Approved. Your wallet cannot execute proposals."
                     lc.isStale && lc.executionState == ExecutionState.EXECUTABLE ->
-                        "Proposal is stale for new votes, but was approved beforehand and remains executable under Squads v4 rules."
+                        "Approved before expiry — still executable."
                     lc.isStale ->
-                        "This proposal is stale (index <= staleTransactionIndex) and can no longer receive new votes."
+                        "Expired — can no longer receive votes."
                     !lc.memberPermissions.canVote && lc.proposalStatus == ProposalStatus.ACTIVE ->
-                        "Connected wallet does not have Vote permission on this multisig."
+                        "Connected wallet cannot vote on this vault."
                     else -> null
                 }
 
@@ -689,6 +693,7 @@ private fun DecisionActionBar(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Reject",
+                                color = if (canVoteNow) SunlitPalette.Critical else SunlitPalette.TextSecondary,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
@@ -709,6 +714,7 @@ private fun DecisionActionBar(
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
                                 contentDescription = null,
+                                tint = if (canVoteNow) Color.White else SunlitPalette.TextSecondary,
                                 modifier = Modifier.size(17.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
@@ -718,6 +724,7 @@ private fun DecisionActionBar(
                                 } else {
                                     "Approve"
                                 },
+                                color = if (canVoteNow) Color.White else SunlitPalette.TextSecondary,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
